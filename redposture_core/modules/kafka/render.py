@@ -5,7 +5,13 @@ from __future__ import annotations
 import re
 
 from ...console import Console
-from ...rendering import BooleanColorRule, CountColorRule, RegexColorRule, render_colored_marker_line
+from ...rendering import (
+    BooleanColorRule,
+    CountColorRule,
+    RegexColorRule,
+    format_count_value,
+    render_colored_marker_line,
+)
 from ..execution_api import render as render_execution
 from . import actions
 from .http_surfaces import product_name
@@ -60,7 +66,7 @@ def _render_colored_kafka_line(console: Console, line: str) -> bool:
             ),
             booleans=(BooleanColorRule("rce", true_color="true_red", false_color="bright_green"),),
             counts=tuple(
-                CountColorRule(name, "true_red", zero_color="bright_green")
+                CountColorRule(name, "true_red", unknown_color="orange", zero_color="bright_green")
                 for name in ("clusters", "brokers", "topics", "groups", "messages")
             ),
             extra_spans=lambda marker, right: (
@@ -215,7 +221,9 @@ def _format_ui_detail_records(record: dict, output_format: str) -> list[str]:
         if not isinstance(items, list):
             continue
         label = field.removeprefix("ui_").replace("consumer_groups", "groups")
-        lines.append(f"{prefix} [*] {heading} ({label}:{len(items)})")
+        partial = bool(record.get(f"{field}_partial"))
+        count = format_count_value(len(items) if items or not partial else None, state="partial" if partial else None)
+        lines.append(f"{prefix} [*] {heading} ({label}:{count})")
         for item in items:
             if not isinstance(item, dict):
                 continue

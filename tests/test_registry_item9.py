@@ -553,8 +553,9 @@ def test_show_tags_empty_catalog_and_failed_repository_are_distinct() -> None:
         ),
         "txt",
     )
-    assert any("Tags Enumeration team/app (tags:unknown)" in line for line in failed)
+    assert any("Tags Enumeration team/app (tags:unknown partial)" in line for line in failed)
     assert not any("<no tags>" in line for line in failed)
+    assert any("authentication required" in line for line in failed)
 
 
 def test_show_tags_bulk_colors_follow_airflow_convention() -> None:

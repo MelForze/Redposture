@@ -253,6 +253,11 @@ def test_opensearch_auth_uses_vendor_endpoint_and_confirms_identity(
     ) -> tuple[int, bytes, dict[str, str], str | None]:
         paths.append(path)
         if path == "/_plugins/_security/authinfo":
+            expected = actions._elastic_headers(username="elastic", password="password", api_token=None)[
+                "Authorization"
+            ]
+            if (_kwargs.get("headers") or {}).get("Authorization") != expected:
+                return 401, b"Unauthorized", {"WWW-Authenticate": 'Basic realm="OpenSearch Security"'}, None
             return (
                 200,
                 b'{"user_name":"elastic","backend_roles":["admin"],"user_requested_tenant":null}',
@@ -292,6 +297,11 @@ def test_opensearch_auth_resolves_version_hidden_from_anonymous_probe(
     ) -> tuple[int, bytes, dict[str, str], str | None]:
         paths.append(path)
         if path == "/_plugins/_security/authinfo":
+            expected = actions._elastic_headers(username="logstash", password="logstash", api_token=None)[
+                "Authorization"
+            ]
+            if (_kwargs.get("headers") or {}).get("Authorization") != expected:
+                return 401, b"Unauthorized", {"WWW-Authenticate": 'Basic realm="OpenSearch Security"'}, None
             return 200, b'{"user_name":"logstash"}', {"Content-Type": "application/json"}, None
         if path == "/":
             return (
@@ -317,7 +327,7 @@ def test_opensearch_auth_resolves_version_hidden_from_anonymous_probe(
         {},
     )
 
-    assert paths == ["/_plugins/_security/authinfo", "/"]
+    assert paths == ["/_plugins/_security/authinfo"] * 3 + ["/"]
     assert record["auth_valid"] is True
     assert record["server_version"] == "2.19.1"
     assert record["server_version_source"] == "authenticated"

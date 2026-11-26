@@ -1783,23 +1783,30 @@ def _probe_znode_create_delete(client: _ZkClient, host: str, port: int) -> tuple
         f"/redposture_probe_{host.replace('.', '_').replace(':', '_')}_{port}_"
         f"{int(time.time() * 1000)}_{secrets.token_hex(6)}"
     )
+    created: bool | None = None
+    denied_codes = {_ZK_ERR_NOAUTH, _ZK_ERR_AUTHFAILED, _ZK_ERR_SESSION_CLOSED_REQUIRES_AUTH}
     try:
         for index in range(3):
             probe_path = base_name if index == 0 else f"{base_name}_{index}"
-            create_err = int(client.create(probe_path))
+            create_err = client.create(probe_path)
+            if type(create_err) is not int:
+                return None, None, "invalid create response code"
             if create_err == _ZK_ERR_NODEEXISTS:
                 continue
             if create_err != _ZK_ERR_OK:
-                return False, None, _zk_error_name(create_err)
+                return False if create_err in denied_codes else None, None, _zk_error_name(create_err)
 
-            delete_err = int(client.delete(probe_path, -1))
+            created = True
+            delete_err = client.delete(probe_path, -1)
+            if type(delete_err) is not int:
+                return True, None, "invalid delete response code"
             if delete_err == _ZK_ERR_OK:
                 return True, True, None
-            return True, False, _zk_error_name(delete_err)
+            return True, False if delete_err in denied_codes else None, _zk_error_name(delete_err)
     except AttributeError:
-        return None, None, "capability probe unsupported"
+        return created, None, "capability probe unsupported"
     except (TimeoutError, ConnectionError, OSError, ValueError) as exc:
-        return None, None, _friendly_error_from_exception(exc)
+        return created, None, _friendly_error_from_exception(exc)
 
     return None, None, "NODEEXISTS"
 
@@ -1818,9 +1825,9 @@ def _znode_detail_entry(path: str, meta: dict[str, Any] | None) -> dict[str, Any
         else:
             raw_children = meta.get("children")
             raw_bytes = meta.get("bytes")
-            if isinstance(raw_children, int):
+            if type(raw_children) is int and raw_children >= 0:
                 children_value = raw_children
-            if isinstance(raw_bytes, int):
+            if type(raw_bytes) is int and raw_bytes >= 0:
                 bytes_value = raw_bytes
             if children_value is not None and bytes_value is not None:
                 state = "empty" if children_value == 0 and bytes_value == 0 else "readable"

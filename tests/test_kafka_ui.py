@@ -888,7 +888,9 @@ def test_direct_ui_detection_preserves_prefix_and_requires_product_evidence() ->
         (_response(403, b"CAPTCHA required"), "rate_limited"),
     ],
 )
-def test_direct_ui_login_needs_verified_identity(post_response: HttpResponse, expected: str) -> None:
+def test_direct_ui_login_needs_verified_identity(
+    post_response: HttpResponse, expected: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     pool = _Pool(
         {
             ("GET", "/login"): _response(
@@ -903,6 +905,16 @@ def test_direct_ui_login_needs_verified_identity(post_response: HttpResponse, ex
     state = SimpleNamespace(
         ui_http=pool, ui_base="http://example.test:8080/prefix", ui_auth_type="LOGIN_FORM", ui_cookie=""
     )
+    request = pool.request
+
+    def scoped_request(method: str, url: str, **kwargs: object) -> HttpResponse:
+        headers = kwargs.get("headers") or {}
+        if url.endswith("/api/authorization") and isinstance(headers, dict) and not headers.get("Cookie"):
+            pool.calls.append((method, url, kwargs))
+            return _response(200, {"rbacEnabled": False, "userInfo": None})
+        return request(method, url, **kwargs)
+
+    monkeypatch.setattr(pool, "request", scoped_request)
     result = ui.authenticate_ui(_ui_context(), {"status": "auth_required"}, state)
     assert result["status"] == expected
     expected_credential_result = (

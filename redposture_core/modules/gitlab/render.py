@@ -7,10 +7,17 @@ from typing import Any
 from ...auth_detection import auth_required_text
 from ...console import Console
 from ...discovery_rendering import discovery_color_spans
-from ...rendering import BooleanColorRule, CountColorRule, render_colored_marker_line, render_tagged_detail_line
+from ...rendering import (
+    BooleanColorRule,
+    CountColorRule,
+    collect_boolean_spans,
+    format_count_value,
+    render_colored_marker_line,
+    render_tagged_detail_line,
+)
 from ..registry import product_render as oci_render
+from .actions import _clip, _format_gitlab_text, _project_summary_line, _token_access_summary_line
 from .actions import _format_detail_records as _format_web_details
-from .actions import _format_gitlab_text
 from .actions import _format_record as _format_web_record
 
 
@@ -47,6 +54,15 @@ def _format_record(record: dict[str, Any], output_format: str) -> str:
         return _format_web_record(record, output_format)
     verified = record.get("provided_credentials_ok")
     if not isinstance(verified, bool):
+        if record.get("http_auth_context") and (
+            record.get("token_provided") or record.get("provided_username") is not None
+        ):
+            if record.get("provided_username") is not None:
+                password = record.get("provided_password")
+                pair = f"{record['provided_username']}:{'<empty>' if password == '' else str(password or '')}"
+                return f"{_nxc_prefix(record)} [*] {pair} (unverified:custom HTTP authentication headers)"
+            label = "token auth" if record.get("token_provided") else "authentication"
+            return f"{_nxc_prefix(record)} [*] {label} unverified (reason:custom HTTP authentication headers)"
         return ""
     username = record.get("provided_username")
     if username is not None:
@@ -65,9 +81,13 @@ def _format_detail_records(record: dict[str, Any], output_format: str) -> list[s
     prefix = _nxc_prefix(record)
     lines: list[str] = []
     if surface in {"web", "web_and_registry"}:
+        header_endpoints = record.get("custom_header_endpoints")
+        if isinstance(header_endpoints, list) and header_endpoints:
+            lines.append(f"{prefix} [*] HTTP Header Endpoints (endpoints:{len(header_endpoints)})")
+            for endpoint in header_endpoints:
+                if isinstance(endpoint, dict):
+                    lines.append(f"{prefix} {endpoint.get('path') or '-'} status={endpoint.get('status')}")
         display_record = dict(record)
-        public_count = display_record.get("public_projects_count")
-        token_count = display_record.get("token_projects_count")
         stages = record.get("stages")
         data_ran = isinstance(stages, list) and any(
             isinstance(stage, dict) and stage.get("stage_name") == "data" for stage in stages
@@ -81,20 +101,69 @@ def _format_detail_records(record: dict[str, Any], output_format: str) -> list[s
             if len(parts) != 4:
                 continue
             payload = parts[3]
+            public_partial = str(record.get("public_projects_error") or "").startswith("partial:")
+            token_partial = str(record.get("token_projects_error") or "").startswith("partial:")
+            if public_partial and "public access (projects:" in payload:
+                projects = record.get("public_projects")
+                displayed_count = len(projects) if isinstance(projects, list) else 0
+                payload = payload.replace(f"(projects:{displayed_count}", f"(projects:{displayed_count}+", 1)
             if payload == " [*] Public Projects":
                 projects = record.get("public_projects")
-                payload += f" (projects:{len(projects) if isinstance(projects, list) else 0})"
+                displayed_count = len(projects) if isinstance(projects, list) else 0
+                payload += (
+                    f" (projects:{format_count_value(displayed_count, state='partial' if public_partial else None)})"
+                )
             elif payload == " [*] Open Endpoints":
                 endpoints = record.get("open_endpoints")
                 payload += f" (endpoints:{len(endpoints) if isinstance(endpoints, list) else 0})"
             elif payload == " [*] Token Project Access":
                 access = record.get("token_access")
-                payload += f" (projects:{len(access) if isinstance(access, list) else 0})"
+                displayed_count = len(access) if isinstance(access, list) else 0
+                payload += (
+                    f" (projects:{format_count_value(displayed_count, state='partial' if token_partial else None)})"
+                )
             lines.append(f"{prefix}{payload}")
-        if isinstance(public_count, int) and not isinstance(public_count, bool):
-            lines.append(f"{prefix} [*] Public Projects (projects:{public_count})")
-        if isinstance(token_count, int) and not isinstance(token_count, bool) and record.get("token_valid") is True:
-            lines.append(f"{prefix} [*] Token Projects (projects:{token_count})")
+        for scope, heading in (
+            ("public", "Public Projects"),
+            ("token", "Token Projects"),
+            ("custom_header", "HTTP Header Projects"),
+        ):
+            if scope == "public" and record.get("public_projects_source") == "custom_headers":
+                heading += " (context:custom HTTP headers)"
+            count_field = f"{scope}_projects_count"
+            if scope == "token" and record.get("token_valid") is not True:
+                continue
+            error = record.get(f"{scope}_projects_error")
+            if count_field not in record and not (error and record.get(f"{scope}_projects") is None):
+                if error and isinstance(record.get(f"{scope}_projects"), list):
+                    lines.append(f"{prefix} [!] {heading}: {_clip(str(error), 96)}")
+                continue
+            count = record.get(count_field)
+            partial = isinstance(error, str) and error.startswith("partial:")
+            text = format_count_value(count, state="partial" if partial else None)
+            lines.append(f"{prefix} [*] {heading} (projects:{text})")
+            if error:
+                lines.append(f"{prefix} [!] {heading} count: {_clip(str(error), 96)}")
+        header_projects = record.get("custom_header_projects")
+        header_partial = str(record.get("custom_header_projects_error") or "").startswith("partial:")
+        if isinstance(header_projects, list):
+            count_text = format_count_value(len(header_projects), state="partial" if header_partial else None)
+            lines.append(f"{prefix} [*] HTTP Header Projects (projects:{count_text})")
+            if record.get("custom_header_projects_error"):
+                lines.append(
+                    f"{prefix} [!] HTTP Header Projects: {_clip(str(record['custom_header_projects_error']), 96)}"
+                )
+            for project in sorted(
+                (p for p in header_projects if isinstance(p, dict)),
+                key=lambda p: str(p.get("path_with_namespace") or ""),
+            ):
+                lines.append(f"{prefix} {_project_summary_line(project)}")
+        header_access = record.get("custom_header_access")
+        if isinstance(header_access, list) and header_access:
+            lines.append(f"{prefix} [*] HTTP Header Project Access (projects:{len(header_access)})")
+            for item in header_access:
+                if isinstance(item, dict):
+                    lines.append(f"{prefix} {_token_access_summary_line(item)}")
     nested = _registry_payload(record)
     if nested is not None:
         if surface == "web_and_registry":
@@ -112,7 +181,20 @@ def _render_colored_gitlab_line(console: Console, line: str) -> bool:
         line,
         tag="GITLAB",
         include_auth_required=False,
-        booleans=(BooleanColorRule("auth required", true_color="bright_green", false_color="true_red"),),
+        booleans=(
+            BooleanColorRule(
+                "auth required", true_color="bright_green", false_color="true_red", unknown_color="orange"
+            ),
+            *(
+                BooleanColorRule(field, true_color="true_red", false_color="bright_green", unknown_color="orange")
+                for field in ("repo", "issues", "members", "mr", "wiki", "snippets", "archived")
+            ),
+        ),
+        regexes=(
+            (r"\(projects:0\+(?:,filtered:True)?\)", "orange"),
+            (r"(?:token auth|authentication) unverified.*", "orange"),
+            (r".*\(unverified:custom HTTP authentication headers\)", "orange"),
+        ),
         counts=tuple(
             CountColorRule(name, "true_red", unknown_color="orange", zero_color="bright_green")
             for name in ("images", "projects", "endpoints", "repositories", "tags")
@@ -129,6 +211,13 @@ def _render_colored_gitlab_line(console: Console, line: str) -> bool:
             console,
             line,
             tag="GITLAB",
+            spans=collect_boolean_spans(
+                line.rsplit("\t", 1)[-1],
+                (
+                    BooleanColorRule(field, true_color="true_red", false_color="bright_green", unknown_color="orange")
+                    for field in ("repo", "issues", "members", "mr", "wiki", "snippets", "archived")
+                ),
+            ),
             default_color="orange",
             resource_counts=("images", "projects", "endpoints", "repositories", "tags"),
         )

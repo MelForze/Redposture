@@ -347,9 +347,11 @@ def test_opensearch_dashboard_auth_uses_matching_identity(monkeypatch: pytest.Mo
     monkeypatch.setattr(web_panels, "HttpSessionPool", lambda **_kw: SimpleNamespace(close=lambda: None))
     seen: list[dict[str, str]] = []
 
-    def get(_pool: object, _base: str, path: str, *, headers: dict[str, str]) -> HttpResponse:
-        seen.append(headers)
+    def get(_pool: object, _base: str, path: str, *, headers: dict[str, str] | None = None) -> HttpResponse:
+        seen.append(headers or {})
         if path == "/api/v1/configuration/account":
+            if not headers or headers.get("Authorization") != web_panels._basic("admin", "right"):
+                return _response(401, {"message": "Authentication Exception"})
             return _response(200, {"data": {"user_name": "admin"}})
         return _response(200, {"version": {"number": "2.14.0"}})
 
@@ -357,11 +359,42 @@ def test_opensearch_dashboard_auth_uses_matching_identity(monkeypatch: pytest.Mo
     result = web_panels.authenticate_panel(ctx, record)
     assert result["credential_state"] == "valid"
     assert result["ui"]["version"] == "2.14.0"
-    assert all(value.get("Authorization", "").startswith("Basic ") for value in seen)
+    assert seen[0].get("Authorization", "").startswith("Basic ")
+    assert seen[1] == {}
+    assert seen[-1].get("Authorization", "").startswith("Basic ")
     monkeypatch.setattr(
         web_panels, "_get", lambda *_args, **_kw: _response(401, {"message": "Authentication Exception"})
     )
     assert web_panels.authenticate_panel(ctx, record)["credential_state"] == "invalid"
+
+
+@pytest.mark.parametrize(
+    "product,path,identity_key",
+    [
+        ("kibana", "/api/security/v1/me", "username"),
+        ("opensearch_dashboards", "/api/v1/configuration/account", "user_name"),
+    ],
+)
+def test_ui_identity_public_response_does_not_validate_credentials(monkeypatch, product, path, identity_key):
+    record = {"ui_product": product, "ui": {"endpoint": "http://qa", "version": None}}
+    ctx = SimpleNamespace(
+        credential=AuditCredentialRun(username="admin", password="wrong"),
+        args=SimpleNamespace(timeout=1, secure=False, _proxy_config=None),
+    )
+    monkeypatch.setattr(web_panels, "HttpSessionPool", lambda **_kw: SimpleNamespace(close=lambda: None))
+    requests = []
+
+    def get(_pool, _base, requested_path, *, headers=None):
+        requests.append((requested_path, headers))
+        return _response(200, {identity_key: "admin"})
+
+    monkeypatch.setattr(web_panels, "_get", get)
+    result = web_panels.authenticate_panel(ctx, record)
+    assert result["credential_state"] == "unverified"
+    assert result["provided_credentials_ok"] is None
+    assert len(requests) == 2
+    assert requests[0][0] == path and requests[0][1]["Authorization"].startswith("Basic ")
+    assert requests[1] == (path, None)
 
 
 def test_minio_empty_bucket_dict_is_zero_not_one(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -13,6 +13,22 @@
         "credential_cluster_access": "allowed",
         "credential_delete_access": "allowed",
         "credential_documents_access": "allowed",
+        "credential_documents_scope": {
+          "catalogue_known": true,
+          "exhaustive_visible": true,
+          "global_access_inferred": false,
+          "indices": [
+            ".opendistro_security",
+            ".opensearch-observability",
+            ".opensearch-sap-log-types-config",
+            "finance-transactions-2026.05",
+            "redposture-discover-corpus-v2",
+            "redposture-logs-2026.05",
+            "redposture-secrets-2026.05",
+            "security-auditlog-2026.11.18"
+          ],
+          "kind": "visible_indices"
+        },
         "credential_indices_access": "allowed",
         "credential_indices_count": 8,
         "credential_nodes_access": "allowed",
@@ -25,7 +41,7 @@
         "credential_write_access": "allowed",
         "error": null,
         "network_attempted": true,
-        "password": "<redacted>",
+        "password": "R3dPosture-Lab!2026",
         "source": "provided",
         "status": "valid_credentials",
         "username": "admin",
@@ -255,6 +271,22 @@
     "credential_cluster_access": "allowed",
     "credential_delete_access": "allowed",
     "credential_documents_access": "allowed",
+    "credential_documents_scope": {
+      "catalogue_known": true,
+      "exhaustive_visible": true,
+      "global_access_inferred": false,
+      "indices": [
+        ".opendistro_security",
+        ".opensearch-observability",
+        ".opensearch-sap-log-types-config",
+        "finance-transactions-2026.05",
+        "redposture-discover-corpus-v2",
+        "redposture-logs-2026.05",
+        "redposture-secrets-2026.05",
+        "security-auditlog-2026.11.18"
+      ],
+      "kind": "visible_indices"
+    },
     "credential_indices_access": "allowed",
     "credential_indices_count": 8,
     "credential_nodes_access": "allowed",
@@ -697,6 +729,7 @@
     "plugins_error": null,
     "port": 29201,
     "provided_credentials": true,
+    "provided_password": "R3dPosture-Lab!2026",
     "provided_token": false,
     "provided_username": "admin",
     "rights_error": "privilege verification unsupported for OpenSearch",

@@ -64,8 +64,17 @@ def test_config_logs_env_and_catalog_are_explicit_independent_sources(monkeypatc
         "jenkins.build_logs",
         "jenkins.build_envs",
         "jenkins.artifact_contents",
+        "jenkins.agent_catalog",
+        "jenkins.agent_configs",
+        "jenkins.controller_config",
     }
-    assert all(rows[k]["read"] == 1 and rows[k]["complete"] for k in rows if k != "jenkins.artifact_contents")
+    assert all(
+        rows[k]["read"] == 1 and rows[k]["complete"]
+        for k in ("jenkins.job_catalog", "jenkins.job_configs", "jenkins.build_logs", "jenkins.build_envs")
+    )
+    for name in ("jenkins.agent_catalog", "jenkins.agent_configs", "jenkins.controller_config"):
+        assert rows[name]["requested"] == rows[name]["read"] == 0
+        assert rows[name]["complete"] is False  # This direct hook has no confirmed product proof.
     assert rows["jenkins.artifact_contents"]["read"] == 0 and rows["jenkins.artifact_contents"]["complete"]
     assert {f["value"] for f in result["findings"]} == {"inactive-config!42", "inactive-log!42", "inactive-env!42"}
 

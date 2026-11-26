@@ -25,6 +25,7 @@ from ...stage_runtime import (
 from ..execution_api import run_os_shell
 from ..rce_probe import probe_execution
 from . import actions, execution, policy, render
+from .completed_discovery import PRIVATE_CONTEXT, close_checkpoint, materialize_checkpoint
 
 _DEFAULT_PORTS = (8080, 8443, 18080)
 
@@ -221,7 +222,14 @@ def build_jenkins_spec(args: Any) -> ModuleAuditSpec:
             "credential_stop_reason",
             "credential_jobs_access",
             "credential_jobs_count",
+            "credential_jobs_partial",
+            "credential_jobs_error_detail",
+            "credential_control",
+            "authenticated_identity",
             "credential_source",
+            "http_auth_context",
+            "request_capabilities",
+            "observed_identity",
         ),
         logical_target_key=lambda record: str(record.extra.get("api_endpoint") or "").rstrip("/") or None,
         phase_output_key=lambda record, line: (
@@ -233,6 +241,10 @@ def build_jenkins_spec(args: Any) -> ModuleAuditSpec:
         continue_after_credential_success=bool(getattr(args, "defcreds", False)),
         defer_detect_output_until_auth=True,
         live_phase_output=True,
+        preserve_completed_frontier=bool(getattr(args, "discover", False)),
+        materialize_completed_data_checkpoint=materialize_checkpoint,
+        close_completed_data_checkpoint=close_checkpoint,
+        structured_output_redact_fields=(PRIVATE_CONTEXT,),
     )
 
     return with_async_http_detection(

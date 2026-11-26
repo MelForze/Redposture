@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import re
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
 
 from ...clients.http_api import HttpApiClient, HttpClientConfig, HttpResponse, http_response_requires_https
 from ...clients.http_session import HttpSessionPool
-from ...clients.scoped_http import ScopedHttpClient
+from ...clients.scoped_http import HttpLifecycleState, ScopedHttpClient
 from ...detection_steps import DetectionRequests, run_requests
+from ...http_headers import http_auth_header_context, merge_custom_http_headers
 
 host_stage = None  # The module uses phase-aware audit hooks.
 
@@ -50,6 +54,113 @@ _MAX_REALMS = 12
 _MAX_REALM_CANDIDATES = 32
 _MAX_CLIENT_ENDPOINT_VALUES = 20
 _MAX_CLIENT_ENDPOINT_LENGTH = 512
+
+
+@dataclass
+class KeycloakLifecycleState(HttpLifecycleState):
+    # Keys contain the effective request credentials; keep them internal and
+    # out of dataclass repr/records, and clear them with the target lifecycle.
+    observations: dict[tuple[Any, ...], list[str]] = field(default_factory=dict, repr=False)
+
+    def close(self) -> None:
+        self.observations.clear()
+        super().close()
+
+
+def _candidate_token(ctx: Any) -> str | None:
+    credential = getattr(ctx, "credential", None)
+    candidate = getattr(credential, "token", None)
+    if candidate and candidate != "<redacted>":
+        return str(candidate)
+    if candidate is None and getattr(credential, "source", None) == "anonymous":
+        return None
+    prepared = getattr(ctx.args, "_keycloak_token", None)
+    return str(prepared) if prepared else None
+
+
+def _header_context(token: str | None = None) -> dict[str, Any] | None:
+    context = http_auth_header_context({"Authorization": "Bearer " + token} if token else None)
+    if not context.custom_header_names:
+        return None
+    return {
+        "source": "custom_headers",
+        "header_names": list(context.custom_header_names),
+        "replaced_header_names": list(context.replaced_header_names),
+        "reason": "custom HTTP authentication headers ("
+        + ", ".join(context.custom_header_names)
+        + "); no independent anonymous credential control",
+    }
+
+
+def _scope(response: HttpResponse, valid: bool, phase: str) -> dict[str, Any]:
+    access = (
+        None
+        if response.error or response.truncated
+        else True
+        if response.status == 200 and valid
+        else False
+        if response.status in {401, 403}
+        else None
+    )
+    error = (
+        None
+        if access is True
+        else "; ".join(
+            str(value)
+            for value in (
+                response.error,
+                "response truncated" if response.truncated else None,
+                f"HTTP {response.status}",
+                next((value for name, value in response.headers.items() if name.lower() == "www-authenticate"), None),
+                response.body.decode("utf-8", errors="replace"),
+            )
+            if value
+        )
+    )
+    return {"access": access, "status": response.status, "error": error, "phase": phase}
+
+
+def _realm_names(response: HttpResponse) -> list[str] | None:
+    rows = _json_list(response)
+    if rows is None or any(
+        not isinstance(row, dict) or not isinstance(row.get("realm"), str) or not row["realm"].strip() for row in rows
+    ):
+        return None
+    return sorted({row["realm"] for row in rows})
+
+
+def _observation_key(ctx: Any, base: str, token: str | None) -> tuple[Any, ...]:
+    headers = merge_custom_http_headers({"Authorization": "Bearer " + token} if token else None)
+    return (base, tuple(sorted((name.lower(), value) for name, value in headers.items())))
+
+
+def _remember_realms(ctx: Any, base: str, token: str | None, names: list[str]) -> None:
+    state = getattr(ctx, "lifecycle_state", None)
+    if isinstance(state, KeycloakLifecycleState):
+        state.observations[_observation_key(ctx, base, token)] = list(names)
+
+
+def _previous_realms(ctx: Any, base: str, token: str | None) -> list[str] | None:
+    state = getattr(ctx, "lifecycle_state", None)
+    return (
+        state.observations.get(_observation_key(ctx, base, token))
+        if isinstance(state, KeycloakLifecycleState)
+        else None
+    )
+
+
+def _token_realm_hint(token: str) -> str | None:
+    """Untrusted routing hint can suppress a false rejection, never prove auth."""
+    parts = token.split(".")
+    if len(parts) != 3 or len(parts[1]) > 16384:
+        return None
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+        issuer = payload.get("iss") if isinstance(payload, dict) else None
+        match = _REALM_PATH.match(urlsplit(issuer).path) if isinstance(issuer, str) else None
+        return unquote(match.group("realm")) if match is not None else None
+    except (ValueError, UnicodeError):
+        return None
 
 
 def _json_object(response: HttpResponse) -> dict[str, Any] | None:
@@ -343,22 +454,42 @@ def detect_requests(ctx: Any) -> DetectionRequests:
                 admin_data = _json_object(admin)
                 version = _server_version(admin_data)
                 admin_access = admin_data is not None and isinstance(admin_data.get("systemInfo"), dict)
+                admin_scope = _scope(admin, admin_access, "detect")
+                context = _header_context()
                 return {
                     "host": ctx.host,
                     "port": ctx.port,
                     "service": "keycloak",
-                    "status": "auth_required"
-                    if admin.status in {401, 403}
+                    "status": "detected"
+                    if context is not None
+                    else "auth_required"
+                    if admin_scope["access"] is False
                     else "open_no_auth"
                     if admin_access
                     else "detected",
                     "is_keycloak": True,
                     "detection_status": "confirmed",
                     "detection_signals": list(dict.fromkeys(signals)),
-                    "auth_required": True if admin.status in {401, 403} else False if admin_access else None,
+                    "auth_required": None
+                    if context is not None
+                    else True
+                    if admin_scope["access"] is False
+                    else False
+                    if admin_access
+                    else None,
                     "version": version,
                     "api_endpoint": resolved_base,
                     "detected_realm": realm,
+                    "request_scopes": {"serverinfo": admin_scope},
+                    **(
+                        {
+                            "http_auth_context": context,
+                            "inventory_source": "custom_headers",
+                            "auth_inference_error": context["reason"],
+                        }
+                        if context is not None
+                        else {}
+                    ),
                 }
         if scheme != schemes[-1] and not retry_alternate_scheme:
             break
@@ -384,52 +515,114 @@ def _server_version(data: dict[str, Any] | None) -> str | None:
 
 def auth_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
     result = dict(prior)
-    token = getattr(ctx.args, "_keycloak_token", None) or getattr(ctx.credential, "token", None)
+    token = _candidate_token(ctx)
     if not token:
         return result
     base = str(prior.get("api_endpoint") or "")
+    realm = str(prior.get("detected_realm") or "master")
     client = _client(ctx)
+    context = _header_context(token)
+    ownership = http_auth_header_context({"Authorization": "Bearer " + token})
     server = _get(client, f"{base}/admin/serverinfo", token)
-    server_data = _json_object(server)
-    version = _server_version(server_data)
+    version = _server_version(_json_object(server))
     if version:
         result["version"] = version
     realms = _get(client, f"{base}/admin/realms", token)
-    try:
-        realm_items = realms.json() if realms.status == 200 and not realms.error else None
-    except ValueError:
-        realm_items = None
-    protected_access = prior.get("auth_required") is True and (
-        bool(version) or (isinstance(realm_items, list) and all(isinstance(item, dict) for item in realm_items))
-    )
-    realm = str(prior.get("detected_realm") or "master")
-    identity_response = _get(client, f"{base}/realms/{quote(realm, safe='')}/protocol/openid-connect/userinfo", token)
+    names = _realm_names(realms)
+    if names is not None:
+        _remember_realms(ctx, base, token, names)
+    info_url = f"{base}/realms/{quote(realm, safe='')}/protocol/openid-connect/userinfo"
+    identity_response = _get(client, info_url, token)
     identity = _json_object(identity_response)
     subject = identity.get("sub") if identity else None
-    identity_verified = isinstance(subject, str) and bool(subject)
-    confirmed = protected_access or identity_verified
+    has_subject = isinstance(subject, str) and bool(subject.strip())
+    scopes = {
+        "serverinfo": _scope(server, version is not None, "auth"),
+        "realms": _scope(realms, names is not None, "auth"),
+        "userinfo": _scope(identity_response, has_subject, "auth"),
+    }
+    result["request_scopes"] = scopes
+    for key in ("token_subject", "whoami_username", "request_subject", "request_whoami_username"):
+        result.pop(key, None)
+    if has_subject:
+        result["request_subject"] = subject
+    identity_verified = False
+    realm_verified = False
+    # A denial of serverinfo says nothing about the separate realm catalogue
+    # or UserInfo endpoint. Each positive differential needs its own control.
+    if context is None:
+        if names is not None and version is None:
+            control = _get(client, f"{base}/admin/realms", None)
+            result["anonymous_realms_scope"] = _scope(control, _realm_names(control) is not None, "auth_control")
+            realm_verified = result["anonymous_realms_scope"]["access"] is False
+        if has_subject:
+            control = _get(client, info_url, None)
+            control_identity = _json_object(control)
+            control_subject = control_identity.get("sub") if control_identity else None
+            result["anonymous_userinfo_scope"] = _scope(
+                control, isinstance(control_subject, str) and bool(control_subject.strip()), "auth_control"
+            )
+            identity_verified = result["anonymous_userinfo_scope"]["access"] is False
+    server_verified = (
+        context is None
+        and prior.get("auth_required") is True
+        and version is not None
+        and not server.error
+        and not server.truncated
+    )
+    confirmed = server_verified or realm_verified or identity_verified
     if identity_verified:
         result["token_subject"] = subject
     whoami_response = _get(client, f"{base}/admin/{quote(realm, safe='')}/console/whoami", token)
     whoami = _json_object(whoami_response)
-    if whoami is not None:
-        username = whoami.get("username")
-        if isinstance(username, str) and username:
-            result["whoami_username"] = username
-    credential_state = (
-        "valid"
-        if confirmed
-        else "invalid"
-        if server.status == realms.status == identity_response.status == 401
-        else "unknown"
+    username = whoami.get("username") if whoami else None
+    if isinstance(username, str) and username:
+        result["request_whoami_username"] = username
+        # This is an observation of the named whoami API, not token_subject
+        # or an independently verified identity. Retain the existing key.
+        result["whoami_username"] = username
+    challenge = next(
+        (value for name, value in identity_response.headers.items() if name.lower() == "www-authenticate"), ""
     )
-    result["provided_credentials_ok"] = True if confirmed else False if credential_state == "invalid" else None
+    rejected = (
+        not identity_response.error
+        and not identity_response.truncated
+        and identity_response.status == 401
+        and re.match(r"^Bearer\b", challenge, re.I) is not None
+        and re.search(r'(?:^|,)\s*error="invalid_token"(?:,|$)', challenge, re.I) is not None
+        and ownership.matches_intended_credentials
+    )
+    hint = _token_realm_hint(token)
+    wrong_realm = hint is not None and hint != realm
+    contradictory_read = any(scope["access"] is True for scope in scopes.values())
+    credential_state = (
+        "valid" if confirmed else "invalid" if rejected and not wrong_realm and not contradictory_read else "unknown"
+    )
+    reason = None
+    if credential_state == "unknown":
+        parts = [str(context["reason"])] if context is not None else []
+        if wrong_realm:
+            parts.append("untrusted token realm hint differs from selected verifier realm; not an invalid-token proof")
+        parts.extend(
+            f"{name}: {scope['error'] or 'readable response without an independent credential control'}"
+            for name, scope in scopes.items()
+        )
+        reason = "; ".join(parts)
+        debug = getattr(ctx, "debug_emit", None)
+        if callable(debug):
+            debug("keycloak token verification unavailable reason=" + reason)
+    result.update(
+        provided_credentials_ok=True if confirmed else False if credential_state == "invalid" else None,
+        credential_state=credential_state,
+        credential_verification_reason=reason,
+        token_access="allowed" if confirmed else "denied" if credential_state == "invalid" else "unknown",
+    )
     if confirmed:
         result["status"] = "valid_credentials"
-    result["credential_state"] = credential_state
-    result["token_access"] = (
-        "allowed" if confirmed else "denied" if result["credential_state"] == "invalid" else "unknown"
-    )
+    elif context is not None or any(scope["access"] is True for scope in scopes.values()):
+        result["status"] = "detected"
+    if context is not None:
+        result.update(http_auth_context=context, inventory_source="custom_headers", auth_required=None)
     return result
 
 
@@ -446,7 +639,7 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
             result["content_discovery"] = discover(ctx, result)
         return result
     base = str(prior.get("api_endpoint") or "")
-    token = getattr(ctx.args, "_keycloak_token", None)
+    token = _candidate_token(ctx)
     client = _client(ctx)
     if enum_realms:
         selected = _realms(ctx.args, str(getattr(ctx.target, "path", "") or ""))
@@ -476,36 +669,77 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
         result["public_realms"] = sorted(found)
         result["public_realm_candidates_checked"] = len(selected)
     if show_realms:
+        for key in (
+            "visible_realms",
+            "realms_partial",
+            "realms_error",
+            "realms_access",
+            "realms_latest_access",
+            "realms_observation_phase",
+            "realms_truncated",
+            "realm_settings",
+            "realm_settings_access",
+            "realm_settings_errors",
+        ):
+            result.pop(key, None)
         response = _get(client, f"{base}/admin/realms", token)
-        data = _json_list(response)
-        if data is not None:
-            realm_names = sorted(
-                {str(item["realm"]) for item in data if isinstance(item, dict) and isinstance(item.get("realm"), str)}
-            )
+        realm_names = _realm_names(response)
+        observation = _scope(response, realm_names is not None, "data")
+        result["realms_latest_access"] = (
+            "allowed" if observation["access"] is True else "denied" if observation["access"] is False else "unknown"
+        )
+        if realm_names is None:
+            realm_names = _previous_realms(ctx, base, token)
+            if realm_names is not None:
+                result["realms_partial"] = True
+                result["realms_observation_phase"] = "auth"
+            result["realms_error"] = observation["error"]
+        if realm_names is not None:
+            result["realms_access"] = "allowed"
+            result.setdefault("realms_observation_phase", "data")
             result["visible_realms"] = realm_names[:1000]
             result["realms_truncated"] = len(realm_names) > 1000
             settings: list[dict[str, Any]] = []
             settings_access: dict[str, str] = {}
+            settings_errors: dict[str, str] = {}
             for realm in realm_names[:1000]:
                 detail = _get(client, f"{base}/admin/realms/{quote(realm, safe='')}", token)
                 parsed = _realm_settings(_json_object(detail), realm)
                 if parsed is not None:
                     settings.append(parsed)
                 else:
-                    settings_access[realm] = "denied" if detail.status in {401, 403} else "unknown"
+                    scope = _scope(detail, False, "data")
+                    settings_access[realm] = "denied" if scope["access"] is False else "unknown"
+                    settings_errors[realm] = str(scope["error"])
             result["realm_settings"] = settings
             if settings_access:
                 result["realm_settings_access"] = settings_access
+                result["realm_settings_errors"] = settings_errors
         else:
-            result["realms_access"] = "denied" if response.status in {401, 403} else "unknown"
+            result.pop("visible_realms", None)
+            result["realms_access"] = result["realms_latest_access"]
     if show_clients:
+        for key in (
+            "visible_clients",
+            "client_settings",
+            "clients_access",
+            "clients_errors",
+            "clients_error_details",
+            "clients_partial",
+            "clients_truncated",
+            "clients_latest_access",
+        ):
+            result.pop(key, None)
         names: list[str] = []
         settings_by_name: dict[str, dict[str, Any]] = {}
         clients_access: dict[str, str] = {}
         clients_errors: dict[str, str] = {}
+        clients_error_details: dict[str, str] = {}
+        clients_latest_access: dict[str, str] = {}
         limit = getattr(ctx.args, "show_clients", None)
         max_count = int(limit) if isinstance(limit, int) and not isinstance(limit, bool) else 10_000
         any_access = False
+        clients_truncated = False
         client_realms = (
             tuple(result["public_realms"])
             if enum_realms and isinstance(result.get("public_realms"), list)
@@ -522,45 +756,64 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
                     token,
                 )
                 if response.status != 200 or response.error:
+                    scope = _scope(response, False, "data")
+                    clients_latest_access[realm] = "denied" if scope["access"] is False else "unknown"
                     if offset == 0:
-                        clients_access[realm] = "denied" if response.status in {401, 403} else "unknown"
+                        clients_access[realm] = clients_latest_access[realm]
                     clients_errors[realm] = "transport error" if response.error else f"HTTP {response.status}"
+                    clients_error_details[realm] = str(scope["error"])
                     break
                 data = _json_list(response)
                 if data is None:
+                    clients_latest_access[realm] = "unknown"
                     if offset == 0:
                         clients_access[realm] = "unknown"
                     clients_errors[realm] = "response truncated" if response.truncated else "invalid collection"
+                    clients_error_details[realm] = str(_scope(response, False, "data")["error"])
                     break
-                any_access = True
-                page_names = tuple(
-                    str(item["clientId"])
+                valid_rows = [
+                    item
                     for item in data
-                    if isinstance(item, dict) and isinstance(item.get("clientId"), str)
-                )
+                    if isinstance(item, dict) and isinstance(item.get("clientId"), str) and item["clientId"].strip()
+                ]
+                if len(valid_rows) != len(data):
+                    clients_errors[realm] = "invalid client row in HTTP 200 collection"
+                    if offset == 0:
+                        clients_access[realm] = "unknown"
+                clients_latest_access[realm] = "allowed" if len(valid_rows) == len(data) else "unknown"
+                any_access |= bool(valid_rows) or not data
+                page_names = tuple(str(item["clientId"]) for item in valid_rows)
                 if page_names in seen_pages:
                     clients_errors[realm] = "pagination repeated a page"
                     break
                 seen_pages.add(page_names)
                 names.extend(f"{realm}/{name}" for name in page_names)
-                for item in data:
-                    if not isinstance(item, dict):
-                        continue
+                for item in valid_rows:
                     parsed = _client_settings(item, realm)
                     if parsed is not None:
                         settings_by_name[f"{realm}/{parsed['client_id']}"] = parsed
                 if len(data) < page_size:
                     break
                 offset += page_size
+            else:
+                # A full last page is a lower bound; do not request beyond the
+                # user's limit just to distinguish an exact fit from more rows.
+                clients_truncated = True
         if any_access:
             selected_names = sorted(set(names))[:max_count]
+            clients_truncated |= len(set(names)) > len(selected_names)
             result["visible_clients"] = selected_names
             result["client_settings"] = [settings_by_name[name] for name in selected_names if name in settings_by_name]
         if clients_access:
             result["clients_access"] = clients_access
         result["clients_partial"] = bool(clients_errors)
+        result["clients_truncated"] = clients_truncated
+        result["clients_latest_access"] = clients_latest_access
         if clients_errors:
             result["clients_errors"] = clients_errors
+            result["clients_error_details"] = {
+                realm: clients_error_details.get(realm, reason) for realm, reason in clients_errors.items()
+            }
     if discovery:
         ready = getattr(ctx, "emit_ready_inventory", None)
         if callable(ready):
@@ -568,4 +821,12 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
         from .discover import discover
 
         result["content_discovery"] = discover(ctx, result)
+    debug = getattr(ctx, "debug_emit", None)
+    if callable(debug):
+        if result.get("realms_error"):
+            debug("keycloak realms verification unavailable reason=" + str(result["realms_error"]))
+        for realm, reason in (result.get("realm_settings_errors") or {}).items():
+            debug(f"keycloak realm settings realm={realm} verification unavailable reason={reason}")
+        for realm, reason in (result.get("clients_error_details") or result.get("clients_errors") or {}).items():
+            debug(f"keycloak clients realm={realm} verification unavailable reason={reason}")
     return result

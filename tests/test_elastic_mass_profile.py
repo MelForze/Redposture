@@ -149,7 +149,9 @@ def test_exact_90k_synthetic_plan_uses_bounded_mass_profile_without_network(
 ) -> None:
     args = parse_args(["elastic", "-t", "synthetic.invalid"])
     synthetic_plan = AuditCommandPlan(
-        targets_by_port={9200: ("synthetic.invalid",) * 90_000},
+        # The shared plan now deduplicates endpoint identities. Exercise 90k
+        # distinct endpoints rather than 90k aliases of a single endpoint.
+        targets_by_port={9200: tuple(f"synthetic-{index}.invalid" for index in range(90_000))},
         ports=(9200,),
         workers=args.workers,
     )

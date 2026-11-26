@@ -647,6 +647,7 @@ def test_gitlab_discover_reads_repository_history_variables_and_job_logs(monkeyp
         "/api/v4/projects/7/wikis?with_content=1&per_page=100&page=1": [],
         "/api/v4/projects/7/snippets?per_page=100&page=1": [],
         "/api/v4/projects/7/packages?per_page=100&page=1": [],
+        "/api/v4/projects/7/pipeline_schedules?per_page=100&page=1": [],
     }
 
     def fake_request(_host, _port, _method, path, _timeout, **_kwargs):
@@ -1007,6 +1008,7 @@ def test_gitlab_discover_lists_projects_with_its_own_network_budget(monkeypatch)
         "/api/v4/projects/7/wikis?with_content=1&per_page=100&page=1": [],
         "/api/v4/projects/7/snippets?per_page=100&page=1": [],
         "/api/v4/projects/7/packages?per_page=100&page=1": [],
+        "/api/v4/projects/7/pipeline_schedules?per_page=100&page=1": [],
     }
 
     def fake(_host, _port, _method, path, _timeout, **kwargs):
@@ -1719,6 +1721,8 @@ def test_nexus_asset_continues_verified_ranges(monkeypatch) -> None:
                 ],
                 "continuationToken": None,
             }
+        elif path == "/service/rest/v1/repositories/raw/hosted/raw-hosted":
+            value = {"name": "raw-hosted", "format": "raw", "type": "hosted"}
         elif path == "/repository/raw-hosted/release.zip":
             header = kwargs["headers"].get("Range")
             assert header is not None
@@ -1758,7 +1762,7 @@ def test_nexus_asset_advertised_internal_host_reads_through_selected_proxy(monke
         assert (host, port) == ("proxy.qa", 18081)
         paths.append(path)
         if path == "/service/rest/v1/repositories":
-            value = [{"name": "raw-hosted"}]
+            value = [{"name": "raw-hosted", "format": "raw", "type": "hosted"}]
         elif path == "/service/rest/v1/components?repository=raw-hosted":
             value = {
                 "items": [
@@ -1769,6 +1773,8 @@ def test_nexus_asset_advertised_internal_host_reads_through_selected_proxy(monke
                     }
                 ]
             }
+        elif path == "/service/rest/v1/repositories/raw/hosted/raw-hosted":
+            value = {"name": "raw-hosted", "format": "raw", "type": "hosted"}
         elif path == "/repository/raw-hosted/qa.env":
             return 200, b"API_TOKEN=glpat-abcdefghijklmnopqrst", {}, None
         else:
@@ -1848,12 +1854,15 @@ def test_nexus_asset_selector_excludes_other_component_metadata(monkeypatch) -> 
 
 
 def test_harbor_discover_uses_project_repository_when_catalog_is_unavailable(monkeypatch) -> None:
+    from urllib.parse import urlsplit
+
+    from redposture_core.clients.http_api import HttpResponse
     from redposture_core.modules.registry import actions
     from redposture_core.storage_discovery import discover_registry_sources
 
     paths: list[str] = []
     payloads = {
-        "/api/v2.0/projects?page_size=100&page=1": [{"name": "team"}],
+        "/api/v2.0/projects?page_size=100&page=1": [{"name": "team", "project_id": 7}],
         "/api/v2.0/projects/team/repositories?page_size=100&page=1": [{"name": "team/app"}],
         "/v2/team/app/tags/list?n=100": {"tags": ["v1"]},
         "/v2/team/app/manifests/v1": {"config": {"digest": "sha256:cfg"}, "layers": []},
@@ -1867,6 +1876,21 @@ def test_harbor_discover_uses_project_repository_when_catalog_is_unavailable(mon
         raise AssertionError(path)
 
     monkeypatch.setattr(actions, "_http_request", fake)
+
+    class ConfigurationPool:
+        def request_stream(self, method, url, *, on_response, on_chunk, **kwargs):
+            parsed = urlsplit(url)
+            path = parsed.path + ("?" + parsed.query if parsed.query else "")
+            assert method == "GET" and parsed.hostname == "qa"
+            assert path in {
+                "/api/v2.0/registries?page_size=100&page=1",
+                "/api/v2.0/projects/team/webhook/policies?page_size=100&page=1",
+            }
+            paths.append(path)
+            on_response(200, {"content-type": "application/json"})
+            on_chunk(b"[]")
+            return HttpResponse(200, b"", {})
+
     ctx = SimpleNamespace(
         args=SimpleNamespace(
             discover_max_bytes=100000, discover_time=30, timeout=1, repository=None, image=None, tag=None, asset=None
@@ -1874,6 +1898,9 @@ def test_harbor_discover_uses_project_repository_when_catalog_is_unavailable(mon
         host="qa",
         port=80,
         credential=SimpleNamespace(username=None, password=None, token=None),
+        lifecycle_state=actions.RegistryLifecycleState(
+            http=ConfigurationPool(), scheme="http", host="qa", port=80, origin_resolved=True
+        ),
     )
     collector = DiscoveryCollector("harbor", ctx, {"status": "open_no_auth"})
     discover_registry_sources(

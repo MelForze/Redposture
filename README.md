@@ -26,7 +26,7 @@ For the current repository code, use `python -m venv .venv`, `source .venv/bin/a
 
 Run `redposture MODULE -t TARGET`; `TARGET` can be a host, `host:port`, URL, CIDR/range, comma-separated list, or file. Use `redposture MODULE -h` for flags. `-o FILE` saves output; `-f json` selects JSON instead of TXT. `--debug` shows diagnostics. TXT contains confirmed services; unconfirmed detections remain in debug/JSON. Saved files contain no ANSI colors. `-ot, --out-target` removes matching hosts before ports are expanded; for example, `--out-target exclusions.txt`.
 
-HTTP modules, their UI probes, `spray`, and exporters `collect`/`trigger` accept repeatable `-H 'Name: value'` (or `--header`). The header is sent during detection and subsequent HTTP requests; a supplied `Authorization` or `Cookie` takes priority over module defaults. For example: `redposture elastic -t https://example.test:9200 -H 'X-Tenant: audit' -H 'Authorization: Bearer TOKEN'`.
+Repeated targets are removed while retaining their first occurrence. URL fragments and equivalent root URLs do not create extra jobs. Confirmed aliases of the same product and endpoint share one authentication/action pipeline; different ports, transports, service mounts and meaningful queries remain separate.
 
 All 32 modules, their UI probes, `spray` discovery and exporters `collect/trigger` support native async detection for batches of at least 32 endpoints. Authentication, inventory, discovery and execution keep synchronous workers and the same checks. Exporters collect continuously without waiting for a whole batch to finish.
 
@@ -89,6 +89,8 @@ duplicates removed from the module catalog:
 | Redis Insight | No native UI password. `redis:password`, `admin:admin` apply only if a confirmed reverse proxy Basic challenge protects the UI. |
 
 `consul`, `keycloak`, `nomad`, `jupyter`, and `qdrant` have no `--defcreds`; use token/API-key options. KubeAPI tests pairs only if Basic is advertised. ZooKeeper/Keeper need a protected znode: `credentials unverified` does **not** mean a wrong password. Rate limiting or account lock stops further attempts.
+
+Kibana and OpenSearch Dashboards verify a matching user identity against an anonymous request and one control request with a random incorrect password. The control adds one authentication attempt for each new username on a target and is reused for that user's subsequent credential pairs during the run. If the control also authenticates, or its result is unavailable, the pair remains unverified. A rate-limited control stops further attempts. Full details are retained in JSON.
 
 ## Offline CVE coverage
 
@@ -169,17 +171,25 @@ Spray checkpoints preserve cooldowns and stopped origins on resume. Older checkp
 
 | Module | Sources | Scope selectors |
 | --- | --- | --- |
-| `gitlab` | Project files, branches/history, CI configuration, accessible project/group variables, job logs and artifacts | `--project` |
+| `gitlab` | Project files, branches/history, CI configuration, accessible project/group variables, readable pipeline-schedule definitions/variables/inputs, job logs and artifacts | `--project` |
 | `portainer` | Environment/container metadata, stack files, image configurations, container logs and readable Docker configs | `--endpoint` |
-| `harbor` | Accessible repositories, image configs and files in OCI layers | `--repository`, `--image`, `--tag` |
+| `harbor` | Accessible repositories, image configs, files in OCI layers, readable project webhook policies and global remote-registry configuration | `--repository`, `--image`, `--tag`; global registry config only without these selectors |
 | `nexus` | Accessible repositories/assets, image configs and files in OCI layers | `--repository`, `--image`, `--tag`, `--asset` |
 | `docker-registry` | Accessible images, configs and files in OCI layers | `--repository`, `--image`, `--tag` |
-| `docker` | Existing container/image configurations, environment variables and labels | `--container` (also reads its image) |
+| `docker` | Existing container/image configurations, environment variables, labels, daemon info already retained by `--system`, and readable Docker Swarm Config contents | `--container` (also reads its image; skips daemon-global sources) |
 | `rabbitmq` | Runtime parameters and definitions: connector URIs, policies, queue/exchange/binding arguments; user password hashes excluded | `--vhost` |
 | `grafana` | Visible dashboards, readable datasource configuration, permitted decrypted contact-point exports and stored alert rules | Current organization |
 | `keycloak` | Visible realm/client configuration, existing client secrets, identity-provider and component configuration | `--realm` or realm URL; otherwise visible realms |
+| `postgres` | Readable table/query rows, foreign-server options, visible user-mapping options, subscription connection strings and visible stored-function/procedure definitions | `--database`; explicit table/column/SQL selection excludes global catalogues |
+| `clickhouse` | Readable table content, returned table DDL/engine configuration and dictionary source descriptions; server-rendered `[HIDDEN]` is partial visibility, not a recovered password | Database/table `--discover-exclude` patterns apply to metadata; column exclusions apply to data scans |
+| `yarn` | Visible application metadata and typed properties returned by the confirmed ResourceManager's `/conf`; server-redacted values leave visibility partial | Confirmed ResourceManager origin and current access context |
+| `qdrant` | Selected collection point payloads and full returned collection configuration, including custom metadata | `--collection` |
+| `redis` | Readable key values and effective server parameters returned by read-only `CONFIG GET *` | Explicit `--key` selection excludes server configuration |
+| `mongodb` | Readable documents and server-returned startup options from read-only admin `getCmdLineOpts` | Selected database/collection scopes documents; server options use the selected client identity |
+| `kubeapi` | Readable Secrets/ConfigMaps and literal `env.value`, container command/args and annotations in accessible workload manifests; references are not expanded | `--namespace` limits workload and object lists |
 | `vault` | KV v1/v2 values and readable retained KV v2 versions; inaccessible metadata or deleted versions leave coverage partial | `--mount`, `--path` |
 | `kafka` HTTP surfaces | Kafka Connect configurations and Schema Registry schemas across retained versions, including readable soft-deleted versions | Detected Connect/Schema Registry API; broker topic selectors do not select these configurations |
+| `kafka` broker | Readable broker and topic configuration values from `DescribeConfigs`; sensitive or unset server values remain unavailable | Selected broker session and topic scope |
 
 With no selector, these modules traverse accessible sources until the target deadline. `--discover-time` caps the whole target (default 900 seconds); the CLI has no byte limit. Findings include the full value in TXT and JSON. Network reads and archive expansion use bounded internal portions. A source that cannot be fully streamed, a denied source or a malformed response is reported as `partial` or `unavailable`, never as complete. Hidden values and Swarm secret metadata are not treated as recovered secrets. Panel access and registry access are checked separately.
 
@@ -244,7 +254,10 @@ redposture clickhouse -t db.example -u auditor -p 'password' --show-databases --
 ```bash
 redposture consul -t http://consul.example:8500 --keys --services --agents
 redposture consul -t http://consul.example:8500 --token "$CONSUL_TOKEN" --key app/config --dump
+redposture consul -t http://consul.example:8500 --token "$CONSUL_TOKEN" --discover
 ```
+
+Unscoped `--discover` also reads service-mesh config entries and the selected local agent’s service/check definitions using the same request credentials. It scans returned metadata, notes, output and definition fields without following registered addresses or running health checks. An explicit `--key` keeps discovery within that KV selection. ACL-filtered lists, unsupported entry kinds and incomplete responses remain visible as partial coverage; completed findings are retained.
 
 ### Docker
 
@@ -295,6 +308,17 @@ redposture elastic -t https://search.example:9200 -u auditor -p 'password' --sho
 
 For each verified credential, Elastic shows resource access and tests document write/delete in a unique temporary index, then removes the index. `Unknown` means the probe could not prove that permission; a cleanup failure names the temporary index.
 
+`--show-capabilities` also measures an anonymous or supplied request context and runs the same owned write/delete checks. Completed checks for a verified credential are reused. Results in `request_capabilities` describe those operations separately from credential verification.
+
+```bash
+redposture elastic -t https://search.example:9200 --show-capabilities
+redposture elastic -t https://search.example:9200 -u auditor -p 'password' --endpoint '/_nodes/settings' --discover
+redposture elastic -t https://search.example:9200 -u auditor -p 'password' --endpoint '/_cluster/settings?include_defaults=true' --dump --discover
+redposture elastic -t https://dashboards.example:5601 -u auditor -p 'password' --endpoint '/_cluster/settings' --dump
+```
+
+`--endpoint` selects one API response: `--discover` scans only that response, while `--dump` prints its complete body. Combining them reuses the response; normal detection and identity checks still run. Manual endpoint requests use GET, including through the Kibana or OpenSearch Dashboards Console proxy. An unavailable verifier does not discard supplied credentials, and an API response never upgrades their verdict. Proxy login or route errors remain separate from backend permission evidence.
+
 ### etcd
 
 ```bash
@@ -308,6 +332,8 @@ redposture gitlab -t https://gitlab.example --token "$GITLAB_TOKEN" --registry-t
 ```
 
 `--token` authenticates to GitLab web/API; `--registry-token` authenticates to its Container Registry. SSO, CAPTCHA or rate limiting stops web credential attempts. `registry/2.0` identifies the OCI protocol, not the product version.
+
+GitLab `--discover` reads accessible pipeline schedules within the selected projects, including inactive schedules. It scans returned definitions, variables and version-supported inputs without running a pipeline. A role that can view a schedule may still receive no variables; that leaves discovery partial and does not make its token invalid.
 
 ### Grafana
 
@@ -342,7 +368,9 @@ redposture nomad -t http://nomad.example:4646 --token-file token.txt --namespace
 redposture jupyter -t http://notebooks.example:8888 --token-file token.txt --show-contents --show-sessions --show-kernels --discover --enum-cve
 ```
 
-Vault `--defcreds` checks the common development token `root`; acceptance does not prove dev mode. Nomad verifies tokens through ACL token-self; Jupyter requires a protected API becoming readable, so arbitrary tokens on an open server remain unverified. Inventory and discovery use read-only requests: KV v1/v2 secrets, Nomad job specs, and notebook contents. `RCE:potential` indicates an exposed capability surface, not confirmed command execution. Detection, inventory and discovery create no jobs or kernels. Explicit Nomad `--probe-submit` registers and purges a stopped job; `--execute` runs a command in a temporary `raw_exec` job, or in `--allocation` / `--task`. Jupyter `--execute` uses a new Python kernel, with `--execute-via terminal` available separately; `--show-terminals` lists existing terminals. Execution reports stdout, stderr and exit code and removes its own temporary resources. Use `--execute-timeout` and `--execute-max-bytes` to bound execution and captured output. Terminal output merges stdout/stderr. See the [local labs and commands](tests/fixtures/token_apis/README.md). Denied branches and safety limits mark discovery `partial`. Vault/Nomad CVE ranges distinguish Community and Enterprise editions; unresolved edition is not guessed.
+Vault `--defcreds` checks the common development token `root`; acceptance does not prove dev mode. Nomad verifies tokens through ACL token-self; Jupyter requires a protected API becoming readable, so arbitrary tokens on an open server remain unverified. Inventory and discovery readers use read-only requests: KV v1/v2 secrets, Nomad job specifications and Variables in the selected namespace, and Jupyter notebook or ordinary file contents within `--path`. Jupyter file models support UTF-8 text and MIME-wrapped base64; large bodies and the traversal queue are retained on temporary disk. Nomad Variables catalogue access and actual `Items` reads have separate coverage; an empty catalogue does not prove permission to read variable values. Explicit Nomad `--probe-submit` registers and purges a stopped job; `--execute` runs a command in a temporary `raw_exec` job, or in `--allocation` / `--task`. Jupyter `--execute` uses a new Python kernel, with `--execute-via terminal` available separately; `--show-terminals` lists existing terminals. Execution reports stdout, stderr and exit code and removes its own temporary resources. Use `--execute-timeout` and `--execute-max-bytes` to bound execution and captured output. Terminal output merges stdout/stderr. See the [local labs and commands](tests/fixtures/token_apis/README.md). Denied branches and safety limits mark discovery `partial`. Vault/Nomad CVE ranges distinguish Community and Enterprise editions; unresolved edition is not guessed.
+
+The Jupyter audit actively checks `(rce:...)` using a harmless marker command in a temporary kernel or terminal, then removes its own resource. Automatic probes discover available Python kernel specifications and honor an explicit `--kernel` or `--execute-via`. Their timeout follows `--execute-timeout` (default 30 seconds). `True` requires a successful correlated command result; `False` means access was denied or the supported execution surface was unavailable. Transport failures and incomplete results remain `unknown`, with full probe and cleanup diagnostics in `--debug` and JSON.
 
 ### gRPC
 
@@ -423,6 +451,8 @@ redposture postgres -t db.example -u auditor -p 'password' --show-databases --sh
 
 PostgreSQL and ClickHouse `--os-shell` separate stdout/stderr and preview binary output; `:hex`, `:base64` and `:save` expose captured bytes.
 
+PostgreSQL `--discover` also inspects visible connection catalogues through the same authenticated database connections. Hidden user-mapping options and denied subscription fields remain partial; a successful login does not imply permission to read them. Visible stored-function/procedure definitions are also scanned with `pg_get_functiondef` on already opened database connections; routines are never invoked. An explicit table, column or SQL command keeps these database-wide sources outside that selection.
+
 ### Proxmox
 
 ```bash
@@ -432,12 +462,16 @@ redposture proxmox -t https://pve.example:8006 -u auditor@pve -p 'password' --vm
 
 `--show-vms` lists QEMU VMs and LXC containers and runs a harmless marker to confirm `(execute:True)`. `False` means execution was not confirmed; the reason is shown. `--node` restricts guest selection. QEMU uses Guest Agent; LXC uses its shell console or a root@pam node console with `pct exec`. LXC consoles require a user ticket, not an API token. Guests are never started and their configuration is not changed. `--nodes` and `--users` remain aliases.
 
+Proxmox `--discover` also streams caller-visible global storage configuration and realm details using the same authenticated API context. Explicit `--node` or `--vm` skips these new global sources. Existing node reports may independently contain the same value. Completed findings survive cancellation with partial source accounting; private storage/realm files and server-hidden secrets are not read.
+
 ### Qdrant
 
 ```bash
 redposture qdrant -t http://qdrant.example:6333 --collections
 redposture qdrant -t http://qdrant.example:6333 --api-key "$QDRANT_API_KEY" --collection documents --dump 10
 ```
+
+Qdrant `--discover` streams full returned collection configuration and point payloads within the target's discovery deadline. Async detection is retained: a small successful response adds no request; a genuinely oversized response permits one full GET bound to the same target and credentials. An explicit `--collection` skips the full catalogue retry. Incomplete catalogues do not verify credentials or grant active probes. Large names, values and output remain on disk, including completed findings retained after cancellation. Optional metadata depends on the server version; denied, damaged or timed-out sources remain partial. Ordinary `--dump` without `--discover` retains its existing response limits.
 
 ### RabbitMQ
 
@@ -450,6 +484,8 @@ redposture rabbitmq -t http://rabbitmq.example:15672 -u auditor -p 'password' --
 
 For anonymous Redis/Valkey access, the detection line includes `(keys:N)` before the version. The count comes from read-only `DBSIZE` for the current database; denied or unconfirmed counts appear as `(keys:unknown)`.
 
+Redis `--discover` reads effective configuration after the key scan using the same authenticated connection. A denied or unsupported `CONFIG GET` leaves completed key findings intact and marks configuration coverage partial. Explicit `--key` selection reads only that key. The reader does not change configuration or recover values hidden by the server.
+
 ```bash
 redposture redis -t redis.example -u auditor -p 'password' --show-keys 20 --dump 10
 ```
@@ -460,12 +496,16 @@ redposture redis -t redis.example -u auditor -p 'password' --show-keys 20 --dump
 redposture harbor -t https://harbor.example -u auditor -p 'password' --show-images
 ```
 
+`--discover` also scans readable webhook policy models for visible or selected projects. Without repository/image/tag selectors it reads global remote-registry configuration when permitted. It does not trigger webhooks or follow their target URLs. Passwords masked by Harbor remain unavailable and produce a `server_redacted` partial reason; visible fields are scanned in full.
+
 ### Nexus
 
 ```bash
 redposture nexus -t https://nexus.example -u auditor -p 'password' --show-repositories --show-images --show-assets
 redposture nexus -t https://nexus.example -u auditor -p 'password' --asset '/team/app.jar'
 ```
+
+`nexus --discover` also reads returned repository configuration with the selected credentials. `--repository NAME` narrows this to that repository; asset/image/tag selectors do not expand into global configuration. Values and locations remain complete, while unreadable or malformed responses report partial coverage. Server-side write-only passwords cannot be recovered from the API.
 
 ### Docker Registry
 

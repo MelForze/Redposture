@@ -302,6 +302,8 @@ def test_consul_helper_decoders_and_flags() -> None:
     }
     assert consul._extract_consul_version(payload) == "1.17.3"
     assert consul._find_bool_recursive(payload, "EnableLocalScriptChecks") is True
+    assert consul._extract_script_check_flags(payload) == (None, None)
+    payload["DebugConfig"] = {"EnableLocalScriptChecks": True, "EnableRemoteScriptChecks": False}
     assert consul._extract_script_check_flags(payload) == (True, False)
 
 
@@ -2122,7 +2124,7 @@ def test_scope_probe_and_agent_self_error_paths(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(consul, "_consul_get_json_any", lambda *_a, **_k: (200, "bad", None, False, False))
     self_invalid = consul._agent_self_probe("127.0.0.1", 8500, 1.0, scheme="http", insecure=False, headers=None)
     assert self_invalid["ok"] is None
-    assert self_invalid["error"] == "unexpected status=200"
+    assert self_invalid["error"] == "unexpected status=200; bad"
 
 
 def test_consul_access_matrix_invokes_three_probes(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2952,7 +2954,7 @@ def test_consul_token_identity_needs_shaped_success_or_explicit_rejection(
     result = consul._acl_token_self_probe(
         "127.0.0.1", 8500, 1.0, scheme="http", insecure=True, headers={"X-Consul-Token": "candidate"}
     )
-    assert result["ok"] is (False if status == 401 else None)
+    assert result["ok"] is None
 
 
 @pytest.mark.parametrize(
@@ -3048,7 +3050,7 @@ def test_consul_probe_honors_explicit_insecure_mode(monkeypatch: pytest.MonkeyPa
         attempts.append((use_https, insecure))
         path = str(args[3])
         payload = b'["127.0.0.1:8300"]' if path == "/v1/status/peers" else b'"127.0.0.1:8300"'
-        return 200, payload, {}, None, insecure, False
+        return 200, payload, {"X-Consul-Default-Acl-Policy": "allow"}, None, insecure, False
 
     monkeypatch.setattr(consul, "_request_with_tls_fallback", _request)
     state = consul.ConsulLifecycleState(insecure=True)
@@ -3062,6 +3064,45 @@ def test_consul_probe_honors_explicit_insecure_mode(monkeypatch: pytest.MonkeyPa
         )
     assert detected[:5] == (True, "https", True, False, "127.0.0.1:8300")
     assert attempts == [(True, True), (True, True)]
+
+
+@pytest.mark.parametrize(
+    "member_body,expected",
+    [
+        (b'{"Members":[{"Tags":{"role":"nomad"}}]}', False),
+        (
+            b'[{"Name":"qa-consul","Addr":"127.0.0.1","Port":8301,"Status":1,"Tags":{"role":"consul","dc":"dc1","build":"1.17.3"}}]',
+            True,
+        ),
+        (
+            b'[{"Name":"qa-client","Addr":"127.0.0.1","Port":8301,"Status":1,"Tags":{"role":"node","dc":"dc1","build":"1.17.3"}}]',
+            True,
+        ),
+        (b'[{"Name":"fake","Tags":{"role":"consul"}}]', False),
+    ],
+)
+def test_consul_probe_distinguishes_nomad_shared_status_api(
+    monkeypatch: pytest.MonkeyPatch, member_body: bytes, expected: bool
+) -> None:
+    requested: list[str] = []
+
+    def request(*args: object, **_kwargs: object) -> tuple[int, bytes, dict[str, str], None, bool, bool]:
+        path = str(args[3])
+        requested.append(path)
+        payload = {
+            "/v1/status/leader": b'"127.0.0.1:4647"',
+            "/v1/status/peers": b'["127.0.0.1:4647"]',
+            "/v1/agent/members": member_body,
+            "/v1/agent/self": b'{"config":{"Version":{"Version":"1.17.3"}},"member":{"Tags":{"role":"nomad"}}}',
+        }[path]
+        return 200, payload, {}, None, False, False
+
+    monkeypatch.setattr(consul, "_request_with_tls_fallback", request)
+    detected = consul._probe_consul_scheme("127.0.0.1", 4646, 1.0, preferred_scheme="http", allow_scheme_fallback=False)
+    assert detected[0] is expected
+    assert requested == ["/v1/status/leader", "/v1/status/peers", "/v1/agent/members"] + (
+        [] if expected else ["/v1/agent/self"]
+    )
 
 
 def test_consul_default_plan_includes_https_and_uses_scheme_port() -> None:
@@ -3088,7 +3129,7 @@ def test_consul_https_default_ports_are_probed_with_https_first(
         attempts.append(bool(kwargs["use_https"]))
         path = str(args[3])
         payload = b'["127.0.0.1:8300"]' if path == "/v1/status/peers" else b'"127.0.0.1:8300"'
-        return 200, payload, {}, None, False, False
+        return 200, payload, {"X-Consul-Default-Acl-Policy": "allow"}, None, False, False
 
     monkeypatch.setattr(consul, "_request_with_tls_fallback", request)
 
@@ -3119,6 +3160,8 @@ def test_discover_kv_transport_caps_body_before_json_parse() -> None:
 
 
 def test_consul_discover_budget_is_bound_to_data_phase_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    from redposture_core.modules.consul import discover as config_discover
+
     state = consul.ConsulLifecycleState()
     seen: list[DiscoveryCollector | None] = []
 
@@ -3128,8 +3171,18 @@ def test_consul_discover_budget_is_bound_to_data_phase_only(monkeypatch: pytest.
         return {"kv_dump_items": []}
 
     monkeypatch.setattr(consul, "_consul_lifecycle_call", fake_collect)
+
+    # This unit test isolates collector creation/budget; configuration transport
+    # is exercised with actual response models in its dedicated regressions.
+    def config_reader(_ctx: Any, _state: Any, collector: DiscoveryCollector, **_kwargs: Any) -> None:
+        assert collector is seen[0]
+
+    monkeypatch.setattr(config_discover, "discover_config_entries", config_reader)
+    monkeypatch.setattr(config_discover, "discover_agent_definitions", config_reader)
     ctx = SimpleNamespace(
-        args=SimpleNamespace(discover=True, discover_time=7, discover_max_bytes=64), lifecycle_state=state
+        args=SimpleNamespace(discover=True, discover_time=7, discover_max_bytes=64),
+        lifecycle_state=state,
+        credential=SimpleNamespace(token=None, username=None, password=None),
     )
     result = consul.collect_consul_data(ctx, None, {"dump_requested": True})
     assert result["kv_dump_items"] == []

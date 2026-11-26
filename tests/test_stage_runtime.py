@@ -601,6 +601,79 @@ def test_rce_probe_runs_after_auth_and_before_first_live_service_line(tmp_path: 
     assert output_path.read_text(encoding="utf-8").splitlines() == emitted
 
 
+@pytest.mark.parametrize(
+    "probe_fields",
+    [
+        {"rce": True, "rce_probe_performed": True, "rce_probe_cleanup": "complete"},
+        {
+            "rce": None,
+            "rce_probe_performed": True,
+            "rce_probe_error": "HTTP 429: rate limited with full detail",
+            "rce_probe_cleanup": "failed",
+            "rce_probe_cleanup_error": "HTTP 503: cleanup unavailable",
+        },
+    ],
+)
+def test_runtime_retains_rce_probe_evidence_when_data_rebuilds_record(
+    tmp_path: Path, probe_fields: dict[str, object]
+) -> None:
+    output_path = tmp_path / "rce-evidence.json"
+
+    def detect(ctx) -> AuditRecord:
+        return AuditRecord.from_mapping(
+            {"host": ctx.host, "port": ctx.port, "status": "open_no_auth", "is_demo": True},
+            module="demo",
+            service="demo",
+        )
+
+    def probe(_ctx, record: AuditRecord) -> AuditRecord:
+        return AuditRecord.from_mapping({**record.to_dict(), **probe_fields}, module="demo", service="demo")
+
+    def rebuild_data(_ctx, record: AuditRecord) -> AuditRecord:
+        # A real module may build data from its lifecycle state, without
+        # copying the previous phase's diagnostic fields.
+        return AuditRecord.from_mapping(
+            {
+                "host": record.host,
+                "port": record.port,
+                "status": record.status,
+                "is_demo": True,
+                # Lifecycle data can contain an earlier passive estimate.
+                "rce": False if probe_fields["rce"] is True else True,
+                "data_done": True,
+            },
+            module="demo",
+            service="demo",
+        )
+
+    runner = AuditCommandRunner(
+        args=SimpleNamespace(discover=False, debug=False),
+        spec=ModuleAuditSpec(
+            module="demo",
+            label="DEMO",
+            default_port=1234,
+            detect=detect,
+            data=rebuild_data,
+            rce_probe=probe,
+            is_detected=lambda record: record.extra.get("is_demo") is True,
+        ),
+    )
+    runner.run_plan(
+        AuditCommandPlan(
+            targets_by_port={1234: ("host",)},
+            output_path=str(output_path),
+            output_format="json",
+            workers=1,
+        )
+    )
+    saved_text = output_path.read_text(encoding="utf-8")
+    assert "\x1b" not in saved_text
+    saved = json.loads(saved_text)
+    for field, expected in probe_fields.items():
+        assert saved[field] == expected
+    assert saved["data_done"] is True
+
+
 def test_discover_streams_detection_and_auth_before_data_and_avoids_final_duplicates(tmp_path: Path) -> None:
     emitted: list[str] = []
     output_path = tmp_path / "discover.txt"
@@ -792,7 +865,7 @@ def test_audit_runner_selects_command_nested_budget(
         spec=ModuleAuditSpec(module="demo", label="DEMO", default_port=1234),
         emit_line=lambda _line: None,
     )
-    plan = AuditCommandPlan(targets_by_port={1234: ("host",) * target_count}, workers=workers)
+    plan = AuditCommandPlan(targets_by_port={1234: tuple(f"host-{i}" for i in range(target_count))}, workers=workers)
     monkeypatch.setattr(
         runner,
         "_run_prepared_plan",

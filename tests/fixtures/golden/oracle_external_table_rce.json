@@ -3,12 +3,50 @@
     "auth_required": true,
     "banner": "Oracle AI Database 26ai Free Release 23.26.3.0.0 - Develop, Learn, and Run for Free\nVersion 23.26.3.0.0",
     "capabilities": {
-      "can_list_dblinks": false,
-      "can_list_tables": false,
-      "can_list_users": false,
-      "can_privesc_check": false,
+      "can_list_dblinks": null,
+      "can_list_tables": null,
+      "can_list_users": null,
+      "can_privesc_check": null,
       "can_query": true,
-      "can_read_hashes": false
+      "can_read_hashes": null
+    },
+    "capability_evidence": {
+      "can_list_dblinks": {
+        "complete": false,
+        "error": null,
+        "scope": null,
+        "state": "not_requested"
+      },
+      "can_list_tables": {
+        "complete": false,
+        "error": null,
+        "scope": null,
+        "state": "not_requested"
+      },
+      "can_list_users": {
+        "complete": false,
+        "error": null,
+        "scope": null,
+        "state": "not_requested"
+      },
+      "can_privesc_check": {
+        "complete": false,
+        "error": null,
+        "scope": null,
+        "state": "not_requested"
+      },
+      "can_query": {
+        "complete": true,
+        "error": null,
+        "scope": "completed USERENV query from DUAL",
+        "state": "allowed"
+      },
+      "can_read_hashes": {
+        "complete": false,
+        "error": null,
+        "scope": null,
+        "state": "not_requested"
+      }
     },
     "cdb_name": "FREE",
     "con_name": "FREEPDB1",

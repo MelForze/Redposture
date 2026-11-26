@@ -19,6 +19,7 @@ from ...detection_io import DetectCall, run_sync
 from ...discovery_options import DEFAULT_DISCOVER_MAX_BYTES, DEFAULT_DISCOVER_TIME
 from ...discovery_paths import concat_discovery_text
 from ...discovery_values import DiskBackedText, InlineDiskText
+from ...http_headers import http_auth_header_context, merge_custom_http_headers
 from ...product_markup import minio_console_application
 from .types import AdminCapability, AnonymousResult, CredentialResult, MinioDetection
 
@@ -248,11 +249,13 @@ def _detect_classify_anonymous_steps(client: MinioClient, *, known_bucket: str |
     if root.transport_error:
         return AnonymousResult(api_reachable=False, classification="verification_unavailable")
 
-    if root.http_status == 200 and b"ListAllMyBucketsResult" in (root.body or b""):
+    if not root.truncated and root.http_status == 200 and _is_service_bucket_listing(root.body or b""):
         buckets = _parse_bucket_names(root.body or b"")
         return AnonymousResult(api_reachable=True, classification="anonymous_list_ok", buckets=buckets)
 
-    if root.error is not None and root.error.code in {"AccessDenied", "InvalidAccessKeyId"}:
+    if root.truncated:
+        classification = "verification_unavailable"
+    elif root.error is not None and root.error.code in {"AccessDenied", "InvalidAccessKeyId"}:
         classification = "authentication_required"
     elif root.http_status in {401, 403}:
         classification = "authentication_required"
@@ -264,7 +267,7 @@ def _detect_classify_anonymous_steps(client: MinioClient, *, known_bucket: str |
     read_probe: str | None = None
     if known_bucket:
         listing = yield DetectCall(client.list_objects_v2, (known_bucket,), {"max_keys": 1, "signed": False})
-        if listing.transport_error:
+        if listing.transport_error or listing.truncated:
             read_probe = None
         elif listing.http_status == 200:
             read_probe = "anonymous_read_ok"
@@ -308,6 +311,12 @@ def _signed_credential_verdict(
 ) -> CredentialResult:
     if resp.transport_error:
         return CredentialResult(state="transient_failure", access_key=access_key)
+    if resp.truncated:
+        return CredentialResult(
+            state="verification_unavailable",
+            access_key=access_key,
+            error_code=resp.error.code if resp.error is not None else None,
+        )
     if 200 <= resp.http_status < 300:
         shape = expected_shape or (_is_admin_info_response if admin else _is_service_bucket_listing)
         state = (
@@ -325,6 +334,16 @@ def _signed_credential_verdict(
     return CredentialResult(state="verification_unavailable", access_key=access_key, error_code=code or None)
 
 
+def _diagnostic_text(client: Any, value: Any) -> str:
+    """Preserve the captured cause, retaining the existing auth-secret policy."""
+    text = str(value or "-")
+    for secret in (getattr(client, "secret_key", None), getattr(client, "session_token", None)):
+        if secret:
+            for variant in {str(secret), quote(str(secret), safe=""), quote_plus(str(secret))}:
+                text = text.replace(variant, "<redacted>")
+    return text
+
+
 def _credential_probe_debug(
     client: MinioClient,
     probe: str,
@@ -335,20 +354,15 @@ def _credential_probe_debug(
     if debug_emit is None:
         return
 
-    def safe(value: Any, limit: int = 256) -> str:
-        text = str(value or "-")
-        for secret in (getattr(client, "secret_key", None), getattr(client, "session_token", None)):
-            if secret:
-                for variant in {str(secret), quote(str(secret), safe=""), quote_plus(str(secret))}:
-                    text = text.replace(variant, "<redacted>")
+    def safe(value: Any) -> str:
         # JSON quoting keeps embedded newlines, terminal escapes and proxy error
         # pages on a single diagnostic line. Never log request auth headers.
-        return json.dumps(text[:limit], ensure_ascii=True)
+        return json.dumps(_diagnostic_text(client, value), ensure_ascii=True)
 
     content_type = next((v for k, v in resp.headers.items() if k.lower() == "content-type"), "-")
     details = (
-        f"minio auth probe={probe} HTTP={resp.http_status} content_type={safe(content_type, 80)} "
-        f"s3_code={safe(resp.error.code if resp.error else None, 80)} verdict={result.state} "
+        f"minio auth probe={probe} HTTP={resp.http_status} content_type={safe(content_type)} "
+        f"s3_code={safe(resp.error.code if resp.error else None)} verdict={result.state} "
         f"final_url={safe(resp.final_url or resp.request_url)} truncated={resp.truncated}"
     )
     if resp.transport_error:
@@ -407,12 +421,46 @@ def verify_credential(
         _credential_probe_debug(client, name, response, debug_result, debug_emit)
         return verdict
 
+    def signature_checked(
+        result: CredentialResult, name: str, method_name: str, shape: Callable[[bytes], bool]
+    ) -> CredentialResult:
+        # Even a typed response or AccessDenied can come from a proxy that
+        # ignores Authorization. Check the same endpoint with the same access
+        # key and a deliberately invalid signature before accepting the pair.
+        factory = getattr(client, "invalid_signature_client", None)
+        if callable(factory):
+            control_client = factory()
+            operation = getattr(control_client, method_name, None)
+            if callable(operation):
+                response = operation(signed=True)
+                control = _signed_credential_verdict(response, access_key, expected_shape=shape)
+                _credential_probe_debug(
+                    control_client, name + "_invalid_signature_control", response, control, debug_emit
+                )
+                if control.state == "invalid":
+                    return result
+        if debug_emit is not None:
+            debug_emit(
+                f"minio auth probe={name} verdict=verification_unavailable reason=signature_control_inconclusive"
+            )
+        return CredentialResult(
+            state="verification_unavailable", access_key=access_key, error_code="signature_control_inconclusive"
+        )
+
     result = probe("s3_root", client.get_service_root, _is_service_bucket_listing)
-    if result.state in {"valid", "valid_but_restricted", "invalid", "transient_failure"}:
+    if result.state in {"valid", "valid_but_restricted"}:
+        return signature_checked(result, "s3_root", "get_service_root", _is_service_bucket_listing)
+    if result.state in {"invalid", "transient_failure"} or (
+        result.state == "verification_unavailable" and result.error_code in _INVALID_CRED_CODES | {"AccessDenied"}
+    ):
         return result
     if callable(getattr(client, "admin_info", None)):
         result = probe("admin_info", client.admin_info, _is_admin_info_response)
-        if result.state in {"valid", "valid_but_restricted", "invalid"}:
+        if result.state in {"valid", "valid_but_restricted"}:
+            return signature_checked(result, "admin_info", "admin_info", _is_admin_info_response)
+        if result.state == "invalid" or (
+            result.state == "verification_unavailable" and result.error_code in _INVALID_CRED_CODES | {"AccessDenied"}
+        ):
             return result
 
     fallbacks: list[tuple[str, Callable[..., MinioResponse], Callable[[bytes], bool]]] = []
@@ -424,7 +472,9 @@ def verify_credential(
         )
     for name, operation, shape in fallbacks:
         result = probe(name, operation, shape)
-        if result.state == "invalid":
+        if result.state == "invalid" or (
+            result.state == "verification_unavailable" and result.error_code in _INVALID_CRED_CODES | {"AccessDenied"}
+        ):
             return result
         if result.state not in {"valid", "valid_but_restricted"}:
             continue
@@ -479,7 +529,7 @@ def _policies_shape(body: bytes) -> bool:
 
 
 def _probe_state(resp: MinioResponse, expected_shape: Callable[[bytes], bool]) -> str:
-    if resp.transport_error:
+    if resp.transport_error or resp.truncated:
         return "unknown"
     if 200 <= resp.http_status < 300:
         return "ok" if expected_shape(resp.body or b"") else "unknown"
@@ -493,6 +543,47 @@ def _probe_state(resp: MinioResponse, expected_shape: Callable[[bytes], bool]) -
 def _looks_admin_policy(body: bytes) -> bool:
     lowered = (body or b"").lower()
     return b"admin:" in lowered or b"consoleadmin" in lowered or b'"action":["*"]' in lowered.replace(b" ", b"")
+
+
+def _admin_unknown_diagnostic(client: Any, source: str, response: MinioResponse) -> dict[str, Any]:
+    if response.transport_error:
+        reason = "Admin API transport unavailable: " + str(response.transport_error)
+    elif response.truncated:
+        reason = "Admin API response incomplete: captured response was truncated"
+    elif 200 <= response.http_status < 300:
+        reason = "Unsupported or unrecognized Admin API response: expected " + source + " JSON object"
+        if source == "list_users":
+            reason += "; encrypted native MinIO list-users responses are unsupported by this reader"
+    else:
+        reason = f"Admin API verification unavailable: HTTP {response.http_status}"
+        if response.error is not None:
+            reason += f"; {response.error.code}: {response.error.message}"
+    diagnostic: dict[str, Any] = {
+        "http_status": response.http_status,
+        "truncated": response.truncated,
+        "reason": _diagnostic_text(client, reason),
+    }
+    if response.transport_error:
+        diagnostic["transport_error"] = _diagnostic_text(client, response.transport_error)
+    if response.final_url or response.request_url:
+        diagnostic["final_url"] = _diagnostic_text(client, response.final_url or response.request_url)
+    if response.body:
+        try:
+            body = response.body.decode("utf-8")
+        except UnicodeError:
+            # The native user catalogue can be encrypted. Preserve opaque
+            # bytes without guessing that every non-JSON body is encrypted.
+            diagnostic["body_base64"] = base64.b64encode(response.body).decode("ascii")
+        else:
+            diagnostic["body"] = _diagnostic_text(client, body)
+    return diagnostic
+
+
+def _admin_probe_debug(evidence: dict[str, Any], debug_emit: Callable[[str], None] | None) -> None:
+    if debug_emit is None:
+        return
+    for source, diagnostic in evidence.get("diagnostics", {}).items():
+        debug_emit("minio admin probe=" + source + " " + json.dumps(diagnostic, ensure_ascii=True))
 
 
 def classify_admin_capability(client: Any) -> AdminCapability:
@@ -529,7 +620,16 @@ def classify_admin_capability(client: Any) -> AdminCapability:
         # we never over-claim root from broad access.
         identity_kind = "delegated_admin" if _looks_admin_policy(account.body or b"") else "s3_user"
 
-    return AdminCapability(capability=capability, identity_kind=identity_kind, evidence=states)
+    evidence: dict[str, Any] = dict(states)
+    responses = {"accountinfo": account, "list_users": users, "list_canned_policies": policies}
+    diagnostics = {
+        source: _admin_unknown_diagnostic(client, source, responses[source])
+        for source, state in states.items()
+        if state == "unknown"
+    }
+    if diagnostics:
+        evidence["diagnostics"] = diagnostics
+    return AdminCapability(capability=capability, identity_kind=identity_kind, evidence=evidence)
 
 
 # Ports whose scheme is guessed as HTTPS before probing (the guess is a starting
@@ -572,21 +672,26 @@ def probe_write_capability(client: MinioClient, buckets: Any) -> tuple[dict[str,
     for bucket in buckets:
         key = f".redposture-probe-{secrets.token_hex(8)}"
         put = client.put_object(bucket, key, _WRITE_PROBE_BODY, signed=True)
-        if put.transport_error:
-            per_bucket[bucket] = {"write": "unknown"}
+        if put.transport_error or not put.http_status or (put.truncated and put.http_status not in {200, 201, 204}):
+            per_bucket[bucket] = {"write": "unknown", "cleanup": "unknown", "leftover": key}
+            leftovers.append({"bucket": bucket, "key": key})
             continue
         if put.http_status in {200, 201, 204}:
             verify = client.get_object(bucket, key, max_bytes=len(_WRITE_PROBE_BODY) + 1, signed=True)
             write_confirmed = (
-                not verify.transport_error and verify.http_status in {200, 206} and verify.body == _WRITE_PROBE_BODY
+                not verify.transport_error
+                and not verify.truncated
+                and verify.http_status in {200, 206}
+                and verify.body == _WRITE_PROBE_BODY
             )
             entry: dict[str, Any] = {"write": True if write_confirmed else "unknown"}
             delete = client.delete_object(bucket, key, signed=True)
-            rolled_back = not delete.transport_error and delete.http_status in {200, 202, 204}
+            delete_incomplete = bool(delete.transport_error or delete.truncated or not delete.http_status)
+            rolled_back = not delete_incomplete and delete.http_status in {200, 202, 204}
             if rolled_back:
-                entry["cleanup"] = "ok" if write_confirmed else "unknown"
+                entry["cleanup"] = "ok"
             else:
-                entry["cleanup"] = "failed"
+                entry["cleanup"] = "unknown" if delete_incomplete else "failed"
                 entry["leftover"] = key
                 leftovers.append({"bucket": bucket, "key": key})
             per_bucket[bucket] = entry
@@ -861,8 +966,17 @@ def auth_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
     verifier_options: dict[str, Any] = {}
     if getattr(ctx.args, "bucket", None):
         verifier_options["known_bucket"] = ctx.args.bucket
+    diagnostics: list[str] = []
+    external_debug = None
     if bool(getattr(ctx.args, "debug", False)) and callable(getattr(ctx, "debug_emit", None)):
-        verifier_options["debug_emit"] = ctx.debug_emit
+        external_debug = ctx.debug_emit
+
+    def capture_diagnostic(message: str) -> None:
+        diagnostics.append(message)
+        if external_debug is not None:
+            external_debug(message)
+
+    verifier_options["debug_emit"] = capture_diagnostic
     result = verify_credential(client, **verifier_options)
     state = getattr(ctx, "lifecycle_state", None)
     if (
@@ -874,6 +988,7 @@ def auth_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
         client = _client_for(ctx, credential)
         result = verify_credential(client, **verifier_options)
     merged = dict(prior)
+    merged.pop("credential_verification_reason", None)
     anonymous_open = prior.get("auth_required") is False or str(prior.get("anonymous") or "") in {
         "anonymous_list_ok",
         "anonymous_bucket_read_ok",
@@ -898,6 +1013,13 @@ def auth_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
     merged["default_credentials"] = (
         getattr(credential, "source", "") == "default" and merged["provided_credentials_ok"] is True
     )
+    if credential_state in {"verification_unavailable", "transient_failure"}:
+        reason = "MinIO credential verification " + credential_state
+        if error_code:
+            reason += ": " + error_code
+        if diagnostics:
+            reason += "; " + "; ".join(diagnostics)
+        merged["credential_verification_reason"] = reason
     if merged["provided_credentials_ok"]:
         # TXT-only echo of the accepted secret so the detail line can show the
         # working access-key:secret pair. The duplicate root field is omitted
@@ -912,8 +1034,17 @@ def auth_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
             cap = AdminCapability(
                 capability="unknown",
                 identity_kind="unknown",
-                evidence={"probe_error": type(exc).__name__},
+                evidence={
+                    "probe_error": type(exc).__name__,
+                    "diagnostics": {
+                        "probe_exception": {
+                            "reason": _diagnostic_text(client, str(exc) or type(exc).__name__),
+                            "exception_type": type(exc).__name__,
+                        }
+                    },
+                },
             )
+        _admin_probe_debug(cap.evidence, external_debug)
         merged["admin_capability"] = cap.capability
         merged["identity_kind"] = cap.identity_kind
         merged["admin_evidence"] = cap.evidence
@@ -926,29 +1057,42 @@ def auth_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
             from . import enumerate as enumeration
 
             errors: list[str] = []
+            bucket_errors: list[str] = []
+            object_errors: list[str] = []
+
+            def bucket_error(error: str) -> None:
+                bucket_errors.append(error)
+                errors.append(error)
+
+            def object_error(error: str) -> None:
+                object_errors.append(error)
+                errors.append(error)
+
             try:
                 bucket_count = 0
                 object_count = 0
                 selected_bucket = getattr(ctx.args, "bucket", None)
                 buckets = (
-                    enumeration.iter_buckets(client, on_error=errors.append)
+                    enumeration.iter_buckets(client, on_error=bucket_error)
                     if getattr(ctx.args, "show_buckets", False) or not selected_bucket
                     else ()
                 )
                 if getattr(ctx.args, "show_objects", False) and selected_bucket:
                     object_count = sum(
-                        1 for _obj in enumeration.iter_objects(client, str(selected_bucket), on_error=errors.append)
+                        1 for _obj in enumeration.iter_objects(client, str(selected_bucket), on_error=object_error)
                     )
                 for bucket_info in buckets:
                     bucket_count += 1
                     if getattr(ctx.args, "show_objects", False) and not selected_bucket:
                         object_count += sum(
-                            1 for _obj in enumeration.iter_objects(client, bucket_info.name, on_error=errors.append)
+                            1 for _obj in enumeration.iter_objects(client, bucket_info.name, on_error=object_error)
                         )
                 if getattr(ctx.args, "show_buckets", False):
-                    evidence["bucket_count"] = None if errors else bucket_count
+                    evidence["bucket_count"] = None if bucket_errors else bucket_count
                 if getattr(ctx.args, "show_objects", False):
-                    evidence["objects_count"] = None if errors else object_count
+                    evidence["objects_count"] = (
+                        None if object_errors or (bucket_errors and not selected_bucket) else object_count
+                    )
             except Exception as exc:
                 errors.append(str(exc))
                 if getattr(ctx.args, "show_buckets", False):
@@ -972,6 +1116,8 @@ def capabilities_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
         merged["admin_capability"] = cap.capability
         merged["identity_kind"] = cap.identity_kind
         merged["admin_evidence"] = cap.evidence
+        if bool(getattr(ctx.args, "debug", False)) and callable(getattr(ctx, "debug_emit", None)):
+            _admin_probe_debug(cap.evidence, ctx.debug_emit)
     # The Admin API carries the authoritative server version; it overrides any
     # unauthenticated Server-header guess captured at detection time.
     admin_version = _admin_info_version(client.admin_info(signed=True))
@@ -1038,6 +1184,27 @@ def _object_op_targets(
     return None
 
 
+def _full_object_response_error(response: MinioResponse) -> str | None:
+    """A successful range response still needs to contain the whole object."""
+    if response.http_status != 206:
+        return None
+    headers = {str(name).lower(): str(value) for name, value in response.headers.items()}
+    match = re.fullmatch(
+        r"bytes[ \t]+([0-9]{1,20})-([0-9]{1,20})/([0-9]{1,20})",
+        headers.get("content-range", "").strip(),
+        re.I,
+    )
+    if match is None:
+        return "incomplete object response: missing or invalid Content-Range"
+    start, end, total = map(int, match.groups())
+    if start != 0 or end + 1 != total or total != len(response.body):
+        return "incomplete object response: Content-Range does not contain the complete object"
+    length = headers.get("content-length")
+    if length is not None and (re.fullmatch(r"[0-9]{1,20}", length.strip()) is None or int(length) != total):
+        return "incomplete object response: inconsistent Content-Length"
+    return None
+
+
 def _run_object_op(
     client: MinioClient,
     merged: dict[str, Any],
@@ -1051,9 +1218,9 @@ def _run_object_op(
     """--dump / --download for one --object or every object in --bucket.
 
     Read-only GET, bounded per object by max_bytes. Downloads are written to
-    ``./minio-downloads/<endpoint-id>/<bucket-id>/<key-id>``. Existing files
-    are preserved with a numeric suffix; hashes retain exact endpoint/key identity."""
-    import os
+    ``./minio-downloads/<endpoint-id>/<bucket>/<key path>``. Existing files
+    are preserved with a numeric suffix before the file extension. Unsafe key
+    components are encoded; endpoint namespaces preserve exact target identity."""
 
     errors: list[str] = []
     targets = _object_op_targets(
@@ -1095,6 +1262,11 @@ def _run_object_op(
             errors.append(f"{o_bucket}/{o_key}: object exceeds dump byte limit")
             partial = True
             continue
+        completeness_error = _full_object_response_error(resp)
+        if completeness_error:
+            errors.append(f"{o_bucket}/{o_key}: {completeness_error}")
+            partial = True
+            continue
         if want_dump:
             try:
                 content = body.decode("utf-8")
@@ -1112,12 +1284,10 @@ def _run_object_op(
                 }
             )
         if want_download:
-            from ...download_paths import identity_component, write_unique_file
+            from ...download_paths import write_object_download
 
-            root = os.path.join("minio-downloads", identity_component(str(getattr(client, "base_url", "unknown"))))
-            dest = os.path.join(root, identity_component(o_bucket), identity_component(o_key))
             try:
-                dest = write_unique_file(dest, body)
+                dest = write_object_download(str(getattr(client, "base_url", "unknown")), o_bucket, o_key, body)
             except OSError as exc:
                 errors.append(f"{o_bucket}/{o_key}: write failed ({exc})")
                 continue
@@ -1185,10 +1355,31 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
 
     listing_errors: list[str] = []
     bucket_errors: list[str] = []
+    object_errors: list[str] = []
 
     def bucket_error(error: str) -> None:
         bucket_errors.append(error)
         listing_errors.append(error)
+
+    def object_error(error: str) -> None:
+        object_errors.append(error)
+        listing_errors.append(error)
+
+    def update_inventory_evidence() -> None:
+        # Keep each completed inventory observation independent from a failed
+        # neighbor. An explicit bucket doesn't require a global bucket list.
+        evidence = dict(merged.get("credential_capabilities") or {})
+        if want_buckets:
+            evidence["bucket_count"] = None if bucket_errors else len(merged.get("buckets") or [])
+        if want_objects:
+            evidence["objects_count"] = (
+                None if object_errors or (bucket_errors and not bucket) else merged.get("objects_count")
+            )
+        if listing_errors:
+            evidence["inventory_error"] = "; ".join(list(dict.fromkeys(listing_errors)))
+        else:
+            evidence.pop("inventory_error", None)
+        merged["credential_capabilities"] = evidence
 
     bucket_infos: list[Any] | None = None
     if want_buckets:
@@ -1245,7 +1436,7 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
                     suffix = f" (write:{wp.get('write')})" if isinstance(wp, dict) else ""
                     handle.write(f"{stream_prefix} {name}{suffix}\n")
 
-                for obj in _enum.iter_objects_multi(client, target_buckets, on_error=listing_errors.append):
+                for obj in _enum.iter_objects_multi(client, target_buckets, on_error=object_error):
                     if grouped and obj.bucket != active_bucket:
                         while next_bucket < len(target_buckets) and target_buckets[next_bucket] != obj.bucket:
                             emit_bucket(target_buckets[next_bucket])
@@ -1284,6 +1475,7 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
             if output_format == "txt" and callable(ready_inventory):
                 if listing_errors:
                     merged["listing_errors"] = list(dict.fromkeys(listing_errors))
+                update_inventory_evidence()
                 ready_inventory(merged)
             started_at = getattr(ctx, "discovery_started_at", None)
             budget = _discover.Budget(
@@ -1297,28 +1489,58 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
             # are emitted by the common staged runtime so every discovery module has
             # the same lifecycle and no target lines are duplicated.
             live_emit: Any = getattr(ctx, "live_emit", None)
+            checkpoint = None
             self_emit = output_format == "txt" and callable(live_emit)
             on_finding: Any = None
             if self_emit:
 
-                def on_finding(finding: dict[str, Any]) -> None:
+                def on_finding(finding: dict[str, Any]) -> bool | None:
                     value = finding.get("value")
                     if isinstance(value, DiskBackedText) or isinstance(finding.get("object_path"), DiskBackedText):
                         disk_emit = getattr(ctx, "live_discovery_value", None)
                         if callable(disk_emit):
+                            place = (
+                                finding.get("place")
+                                if finding.get("source_kind") == "admin_configuration"
+                                else concat_discovery_text(
+                                    f"{finding.get('bucket', '?')}/{finding.get('key', '?')}",
+                                    finding.get("object_path", "$"),
+                                )
+                            )
+                            disk_value = (
+                                value if isinstance(value, DiskBackedText) else InlineDiskText(str(value or ""))
+                            )
+                            if checkpoint is not None:
+                                ack = getattr(ctx, "live_discovery_value_ack", None)
+                                return (
+                                    checkpoint.emit(
+                                        lambda: ack(
+                                            "MINIO",
+                                            ctx.host,
+                                            ctx.port,
+                                            finding_type=finding.get("type"),
+                                            value=disk_value,
+                                            place=place,
+                                        )
+                                    )
+                                    if callable(ack)
+                                    else False
+                                )
                             disk_emit(
                                 "MINIO",
                                 ctx.host,
                                 ctx.port,
                                 finding_type=finding.get("type"),
-                                value=value if isinstance(value, DiskBackedText) else InlineDiskText(str(value or "")),
-                                place=concat_discovery_text(
-                                    f"{finding.get('bucket', '?')}/{finding.get('key', '?')}",
-                                    finding.get("object_path", "$"),
-                                ),
+                                value=disk_value,
+                                place=place,
                             )
-                            return
-                    live_emit([_render.format_finding_line(ctx.host, ctx.port, finding)])
+                            return None
+                    finding_lines = [_render.format_finding_line(ctx.host, ctx.port, finding)]
+                    if checkpoint is not None:
+                        ack = getattr(ctx, "live_emit_ack", None)
+                        return checkpoint.emit(lambda: ack(finding_lines)) if callable(ack) else False
+                    live_emit(finding_lines)
+                    return None
 
             debug_emit = getattr(ctx, "debug_emit", None)
             nested_scheduler = getattr(ctx, "nested_scheduler", None)
@@ -1328,6 +1550,32 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
                     f"{min(_discover.DISCOVER_WORKERS, int(getattr(ctx.args, '_audit_nested_workers', 1) or 1))}"
                 )
             discover_kwargs: dict[str, Any] = {"budget": budget, "on_finding": on_finding}
+            signing_override = any(
+                key.lower()
+                in {"authorization", "cookie", "host", "x-amz-date", "x-amz-security-token", "x-amz-content-sha256"}
+                for key in merge_custom_http_headers({})
+            )
+            include_admin_config = bool(
+                prior.get("is_minio") is True
+                and prior.get("provided_credentials_ok") is True
+                and prior.get("credential_state") in {"valid", "valid_but_restricted"}
+                and not bucket
+                and not getattr(args, "object", None)
+                and isinstance(getattr(client, "access_key", None), str)
+                and isinstance(getattr(client, "secret_key", None), str)
+                and client.access_key == getattr(ctx.credential, "username", None)
+                and client.secret_key == getattr(ctx.credential, "password", None)
+                and not http_auth_header_context().custom_header_names
+                and not signing_override
+            )
+            if include_admin_config:
+                from .completed_discovery import open_checkpoint
+
+                checkpoint = open_checkpoint(ctx, merged, client)
+                discover_kwargs["include_admin_config"] = True
+                if checkpoint is not None:
+                    discover_kwargs["_completed_checkpoint"] = checkpoint
+                    discover_kwargs["cancelled"] = checkpoint.stopped
             if nested_scheduler is not None:
                 discover_kwargs.update(
                     {
@@ -1379,22 +1627,16 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
             merged["discover_sources"] = result.source_manifest.result()
             merged["discover_objects_scanned"] = result.objects_scanned
             merged["discover_bytes_read"] = result.bytes_read
+            if include_admin_config:
+                merged["discover_admin_plaintext_bytes"] = result.admin_config_plaintext_bytes
+                merged["discover_admin_argon2_memory_bytes"] = result.admin_config_argon2_memory_bytes
 
             if self_emit:
                 merged["_discover_findings_streamed"] = True
     if listing_errors:
         merged["listing_errors"] = list(dict.fromkeys(listing_errors))
         merged["inventory_coverage"] = "partial"
-    evidence = dict(merged.get("credential_capabilities") or {})
-    if want_buckets:
-        evidence["bucket_count"] = None if listing_errors else len(merged.get("buckets") or [])
-    if want_objects:
-        evidence["objects_count"] = None if listing_errors else merged.get("objects_count")
-    if listing_errors:
-        evidence["inventory_error"] = "; ".join(list(dict.fromkeys(listing_errors)))
-    else:
-        evidence.pop("inventory_error", None)
-    merged["credential_capabilities"] = evidence
+    update_inventory_evidence()
     return merged
 
 

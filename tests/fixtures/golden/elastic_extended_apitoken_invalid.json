@@ -107,6 +107,7 @@
     "plugins_error": null,
     "port": 19201,
     "provided_credentials": false,
+    "provided_password": null,
     "provided_token": true,
     "provided_username": null,
     "rights_error": null,

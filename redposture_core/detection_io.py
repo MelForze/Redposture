@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Awaitable, Callable, Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from threading import local
@@ -75,7 +75,7 @@ def run_sync(steps: Steps[T]) -> T:
         steps.close()
 
 
-async def read_http(step: HttpRead, http: Any) -> HttpResponse:
+async def read_http(step: HttpRead, http: Any, *, preserve_truncated: bool = False) -> HttpResponse:
     """Preserve the originating pool's TLS, timeout, retry and body policy."""
     pool, options = step.pool, step.options
     if (
@@ -129,7 +129,12 @@ async def read_http(step: HttpRead, http: Any) -> HttpResponse:
                 replay_safe=bool(options.get("replay_safe", False)),
                 **redirect_policy,
             )
-        if response.truncated or (response.status > 0 and response.error and not is_redirect_policy_error(response)):
+        retained_prefix = (
+            preserve_truncated and step.method.upper() == "GET" and response.status == 200 and response.truncated
+        )
+        if not retained_prefix and (
+            response.truncated or (response.status > 0 and response.error and not is_redirect_policy_error(response))
+        ):
             raise AsyncHttpFallback("detection response needs the original client")
         return response
     finally:
@@ -147,6 +152,7 @@ async def run_async(
     *,
     activate: Callable[[], None] | None = None,
     thread_locals: tuple[local, ...] = (),
+    read_http_override: Callable[[HttpRead, Any], Awaitable[HttpResponse]] | None = None,
 ) -> T:
     @contextmanager
     def resume_scope() -> Iterator[None]:
@@ -179,12 +185,21 @@ async def run_async(
                         raise AsyncHttpFallback("detector helper override or synchronous-only path")
                     with resume_scope():
                         child = factory(*call_args, **step.kwargs)
-                    value = await run_async(child, http, registry, activate=activate, thread_locals=thread_locals)
+                    value = await run_async(
+                        child,
+                        http,
+                        registry,
+                        activate=activate,
+                        thread_locals=thread_locals,
+                        read_http_override=read_http_override,
+                    )
                 elif isinstance(step, DetectDelay):
                     await asyncio.sleep(step.seconds)
                     value = None
                 else:
-                    value = await read_http(step, http)
+                    value = await (
+                        read_http_override(step, http) if read_http_override is not None else read_http(step, http)
+                    )
             except AsyncHttpFallback:
                 raise
             except Exception as exc:
@@ -206,6 +221,7 @@ def with_async_io_detection(
     options: Any,
     api_prefixes: tuple[str, ...],
     activate_name: str | None = None,
+    read_http_override: Callable[[Any, HttpRead, Any], Awaitable[HttpResponse]] | None = None,
 ) -> Any:
     from dataclasses import replace
 
@@ -232,6 +248,9 @@ def with_async_io_detection(
                 registry,
                 activate=activate,
                 thread_locals=detection_thread_locals(actions),
+                read_http_override=(lambda step, http: read_http_override(ctx, step, http))
+                if read_http_override is not None
+                else None,
             )
         return AuditRecord.from_mapping(record, module=spec.module, service=spec.module)
 

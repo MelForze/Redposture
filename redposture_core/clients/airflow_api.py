@@ -15,7 +15,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from http.cookies import SimpleCookie
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlencode, urljoin, urlsplit
 
 from ..detection_io import DetectCall, HttpRead, run_sync
@@ -244,6 +244,8 @@ class AirflowClient:
         chunk_size: int = 64 * 1024,
         timeout: float | None = None,
         deadline: float | None = None,
+        allow_cross_origin_redirects: bool = True,
+        stream_response_body: bool = False,
     ) -> AirflowResponse:
         """Read a DAG source through the shared transport without buffering its body."""
         headers = {"Accept": "text/plain, application/json", **(extra_headers or {}), **self._auth_header()}
@@ -256,8 +258,9 @@ class AirflowClient:
             headers=headers,
             timeout=timeout,
             deadline=deadline,
-            allow_cross_origin_redirects=True,
+            allow_cross_origin_redirects=allow_cross_origin_redirects,
             preserve_authorization_on_cross_origin=False,
+            **cast(dict[str, Any], {"stream_response_body": True} if stream_response_body else {}),
         )
         return AirflowResponse(
             http_status=int(response.status),

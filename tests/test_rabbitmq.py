@@ -394,6 +394,10 @@ def test_defcreds_checks_and_renders_admin_for_each_accepted_identity(monkeypatc
     record, lines = run_broker(monkeypatch, TwoUsersPool(), "--defcreds")
     accepted = [attempt for attempt in record["attempted_credentials"] if attempt["credential_state"] == "valid"]
     assert [(attempt["username"], attempt["admin"]) for attempt in accepted] == [("admin", False), ("guest", True)]
+    assert any(
+        (attempt["username"], attempt["password"]) == (record["credential_username"], record["credential_password"])
+        for attempt in accepted
+    )
     assert any("admin:admin (admin:False)" in line for line in lines)
     assert any("guest:guest (admin:True)" in line for line in lines)
     assert len(record["attempted_credentials"]) == 17
@@ -402,6 +406,80 @@ def test_defcreds_checks_and_renders_admin_for_each_accepted_identity(monkeypatc
 def test_admin_unknown_is_rendered_without_falling_back_to_tag():
     record = {"provided_credentials_ok": True, "credential_username": "guest", "tags": ["administrator"], "admin": None}
     assert "(admin:unknown)" in render._format_record(record, "txt")
+
+
+@pytest.mark.parametrize("selected_password", ["one", "two", ""])
+def test_same_username_keeps_exact_selected_pair_and_independent_admin(selected_password):
+    attempts = [
+        {"username": "same", "password": password, "credential_state": "valid", "admin": password == "one"}
+        for password in ("one", "two", "")
+    ]
+    record = {
+        "host": "localhost",
+        "port": 15672,
+        "provided_credentials_ok": True,
+        "credential_username": "same",
+        "credential_password": selected_password,
+        "admin": selected_password == "one",
+        "attempted_credentials": attempts,
+    }
+    main = render._format_record(record, "txt")
+    details = render._format_credential_attempts_records(record, "txt")
+    selected_label = selected_password or "<empty>"
+    assert f"same:{selected_label} (admin:{selected_password == 'one'})" in main
+    assert len(details) == 2
+    for password in ("one", "two", ""):
+        label = password or "<empty>"
+        expected = f"[+] same:{label} (admin:{password == 'one'})"
+        assert sum(expected in line for line in [main, *details]) == 1
+
+
+def test_ambiguous_legacy_username_does_not_choose_or_hide_a_password():
+    record = {
+        "provided_credentials_ok": True,
+        "credential_username": "same",
+        "admin": True,
+        "attempted_credentials": [
+            {"username": "same", "password": "one", "credential_state": "valid", "admin": True},
+            {"username": "same", "password": "two", "credential_state": "valid", "admin": False},
+        ],
+    }
+    assert render._format_record(record, "txt") == ""
+    lines = render._format_credential_attempts_records(record, "txt")
+    assert len(lines) == 2
+    assert "same:one (admin:True)" in lines[0]
+    assert "same:two (admin:False)" in lines[1]
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_selected_pair_colors_match_airflow_and_plain_records_stay_plain(accepted, capsys):
+    from redposture_core.console import Console
+    from redposture_core.modules.airflow import render as airflow
+
+    attempt = {"username": "same", "password": "two", "credential_state": "valid" if accepted else "rejected"}
+    record = {
+        "host": "localhost",
+        "port": 15672,
+        "provided_credentials_ok": accepted,
+        "credential_username": "same",
+        "credential_password": "two",
+        "admin": False,
+        "attempted_credentials": [attempt],
+    }
+    lines = [render._format_record(record, "txt"), *render._format_credential_attempts_records(record, "txt")]
+    lines = [line for line in lines if line]
+    assert len(lines) == 1 and "\x1b" not in lines[0]
+    assert "\x1b" not in json.dumps(record)
+    render._render_colored_rabbitmq_line(Console(no_color=False), lines[0])
+    actual = capsys.readouterr().out
+    marker = "[+]" if accepted else "[-]"
+    airflow._render_colored_airflow_line(Console(no_color=False), f"AIRFLOW\tlocalhost\t8080\t {marker} same:two")
+    reference = capsys.readouterr().out
+    for text in (actual, reference):
+        assert ("\x1b[1;92m" if accepted else "\x1b[1;38;5;196m") + marker in text
+        assert ("\x1b[1;38;5;196m" if accepted else "\x1b[1;97m") + "same:two" in text
+    render._render_colored_rabbitmq_line(Console(no_color=True), lines[0])
+    assert "\x1b" not in capsys.readouterr().out
 
 
 @pytest.fixture
@@ -589,7 +667,7 @@ def test_show_nodes_reports_denied_instead_of_empty_success(monkeypatch):
         monkeypatch, BrokerPool(denied_permissions=True), "-u", "guest", "-p", "guest", "--show-nodes"
     )
     assert record["enumeration"]["nodes"]["status"] == "denied"
-    assert any("Nodes Enumeration (Count:0) (status:denied)" in line for line in lines)
+    assert any("Nodes Enumeration (Count:unknown) (status:denied)" in line for line in lines)
     assert not any("Permissions Enumeration" in line for line in lines)
 
 
@@ -599,7 +677,7 @@ def test_show_nodes_limit_and_debug_permissions(monkeypatch):
     )
     assert record["enumeration"]["nodes"]["truncated"]
     assert len(record["enumeration"]["nodes"]["items"]) == 1
-    assert any("Nodes Enumeration (Count:1) (status:ok) (truncated:True)" in line for line in lines)
+    assert any("Nodes Enumeration (Count:1+) (status:ok) (truncated:True)" in line for line in lines)
     assert any("Permissions Enumeration" in line for line in lines)
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hmac
 import ipaddress
 import json
 import secrets
@@ -25,8 +26,15 @@ from ...console import Console
 from ...detection_io import DetectCall, DetectDelay, HttpRead, run_sync
 from ...discovery_frontier import DiscoveryFrontier
 from ...discovery_sources import SourceRead
+from ...http_headers import http_auth_header_context
 from ...json_stream import JSONPath, JSONScalarStream
-from ...rendering import CountColorRule, format_count_value, render_colored_marker_line, render_tagged_detail_line
+from ...rendering import (
+    BooleanColorRule,
+    CountColorRule,
+    format_count_value,
+    render_colored_marker_line,
+    render_tagged_detail_line,
+)
 from ...storage_discovery import DiscoveryCollector
 from ...utils import (
     DEFAULT_MAX_NETWORK_HOSTS,
@@ -378,6 +386,57 @@ def _has_consul_response_marker(headers: dict[str, str], payload: bytes) -> bool
     return any(str(key).lower().startswith("x-consul-") for key in headers)
 
 
+def _looks_like_consul_members_payload(status: int, payload: bytes) -> bool:
+    if status != 200:
+        return False
+    try:
+        members = _parse_json_bytes(payload)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(members, list) or not members:
+        return False
+    for member in members:
+        if not isinstance(member, dict):
+            return False
+        tags = member.get("Tags")
+        if (
+            isinstance(member.get("Name"), str)
+            and bool(member["Name"])
+            and isinstance(member.get("Addr"), str)
+            and bool(member["Addr"])
+            and type(member.get("Port")) is int
+            and 1 <= member["Port"] <= 65535
+            and type(member.get("Status")) is int
+            and isinstance(tags, dict)
+            and tags.get("role") in {"consul", "node"}
+            and isinstance(tags.get("dc"), str)
+            and isinstance(tags.get("build"), str)
+        ):
+            return True
+    return False
+
+
+def _looks_like_consul_self_payload(status: int, payload: bytes) -> bool:
+    if status != 200:
+        return False
+    try:
+        agent = _parse_json_bytes(payload)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(agent, dict):
+        return False
+    config, member = agent.get("Config"), agent.get("Member")
+    if not isinstance(config, dict) or not isinstance(member, dict):
+        return False
+    if not all(isinstance(config.get(key), str) and config[key] for key in ("Version", "Datacenter", "NodeName")):
+        return False
+    if not _looks_like_consul_members_payload(200, json.dumps([member]).encode()):
+        return False
+    # Nomad shares leader/peers APIs. Require the Consul member schema and
+    # agreement with the same agent's stable Config fields, not a generic 200.
+    return member["Name"] == config["NodeName"] and member["Tags"]["dc"] == config["Datacenter"]
+
+
 def _consul_get_json_any(
     host: str,
     port: int,
@@ -468,10 +527,54 @@ def _probe_consul_scheme_steps(
                 (host, port, "GET", "/v1/status/peers", timeout),
                 {"use_https": scheme == "https", "insecure": effective_insecure},
             )
-            if peer_error is None and (
-                _looks_like_consul_peers_payload(peer_status, peer_payload)
-                or _has_consul_response_marker(peer_headers, peer_payload)
+            peers_confirmed = peer_error is None and _looks_like_consul_peers_payload(peer_status, peer_payload)
+            if (
+                peer_error is None
+                and peer_status in {401, 403}
+                and _has_consul_response_marker(peer_headers, peer_payload)
             ):
+                peers_confirmed = True
+            has_marker = _has_consul_response_marker(response_headers, payload) or _has_consul_response_marker(
+                peer_headers, peer_payload
+            )
+            if peers_confirmed and not has_marker:
+                (
+                    member_status,
+                    member_payload,
+                    member_headers,
+                    member_error,
+                    member_insecure,
+                    member_tls_auto,
+                ) = yield DetectCall(
+                    _request_with_tls_fallback,
+                    (host, port, "GET", "/v1/agent/members", timeout),
+                    {"use_https": scheme == "https", "insecure": peer_insecure},
+                )
+                has_marker = member_error is None and (
+                    _looks_like_consul_members_payload(member_status, member_payload)
+                    or _has_consul_response_marker(member_headers, member_payload)
+                )
+                if has_marker:
+                    peer_insecure = member_insecure
+                    peer_tls_auto = peer_tls_auto or member_tls_auto
+                else:
+                    (
+                        self_status,
+                        self_payload,
+                        _self_headers,
+                        self_error,
+                        self_insecure,
+                        self_tls_auto,
+                    ) = yield DetectCall(
+                        _request_with_tls_fallback,
+                        (host, port, "GET", "/v1/agent/self", timeout),
+                        {"use_https": scheme == "https", "insecure": member_insecure},
+                    )
+                    has_marker = self_error is None and _looks_like_consul_self_payload(self_status, self_payload)
+                    if has_marker:
+                        peer_insecure = self_insecure
+                        peer_tls_auto = peer_tls_auto or member_tls_auto or self_tls_auto
+            if peers_confirmed and has_marker:
                 effective_scheme = scheme
                 if isinstance(replay, ConsulLifecycleState) and replay.origin_scheme:
                     effective_scheme = replay.origin_scheme
@@ -583,7 +686,7 @@ def _scope_probe_steps(
         result["ok"] = False
         result["error"] = "Unauthorized" if status == 401 else "Forbidden"
         return result
-    body_text = _clip(str(payload or ""), 120)
+    body_text = str(payload or "")
     result["error"] = body_text or f"unexpected status={status}"
     return result
 
@@ -624,9 +727,22 @@ def _find_bool_recursive(value: Any, key: str) -> bool | None:
 
 
 def _extract_script_check_flags(agent_self_payload: Any) -> tuple[bool | None, bool | None]:
-    local = _find_bool_recursive(agent_self_payload, "EnableLocalScriptChecks")
-    remote = _find_bool_recursive(agent_self_payload, "EnableRemoteScriptChecks")
-    return local, remote
+    # These flags describe the agent's effective runtime configuration.  The
+    # same names may occur in the unrelated Node Meta map; never let metadata
+    # order decide whether Consul's script-check execution surface is enabled.
+    runtime_config = agent_self_payload.get("DebugConfig") if isinstance(agent_self_payload, dict) else None
+    if not isinstance(runtime_config, dict):
+        return None, None
+    local = runtime_config.get("EnableLocalScriptChecks")
+    remote = runtime_config.get("EnableRemoteScriptChecks")
+    return local if type(local) is bool else None, remote if type(remote) is bool else None
+
+
+def _script_check_rce_potential(local: bool | None, remote: bool | None) -> bool | None:
+    """Unreadable configuration cannot rule out the active execution surface."""
+    if local is False or remote is False:
+        return False
+    return True if local is True and remote is True else None
 
 
 def _prepare_auth_cache(state: ConsulLifecycleState, headers: dict[str, str]) -> None:
@@ -680,7 +796,8 @@ def _agent_self_probe_steps(
             result["ok"] = False
             result["error"] = "Unauthorized" if status == 401 else "Forbidden"
         else:
-            result["error"] = f"unexpected status={status}"
+            detail = _consul_error_detail_text(payload)
+            result["error"] = f"unexpected status={status}" + (f"; {detail}" if detail else "")
         return result
     result["ok"] = True
     result["version"] = _extract_consul_version(payload)
@@ -725,12 +842,44 @@ def _acl_token_self_probe(
         "tls_auto_insecure": tls_auto,
         "insecure_effective": effective_insecure,
     }
+    header_context = http_auth_header_context(headers)
+    returned_secret = payload.get("SecretID") if isinstance(payload, dict) else None
+    supplied_secret = next((v for k, v in headers.items() if k.lower() == "x-consul-token"), None)
+    matching_identity = (
+        status == 200
+        and not error
+        and isinstance(returned_secret, str)
+        and isinstance(supplied_secret, str)
+        and hmac.compare_digest(returned_secret.encode(), supplied_secret.encode())
+    )
+    if not header_context.matches_intended_credentials and not matching_identity:
+        result["error"] = (
+            "submitted token is replaced or confounded by custom HTTP authentication headers: "
+            + ", ".join(header_context.custom_header_names)
+            + f"; GET /v1/acl/token/self status={status}"
+            + (f"; {error}" if error else "")
+        )
+        if status == 200 and isinstance(payload, dict):
+            result["request_identity"] = {key: payload.get(key) for key in ("AccessorID", "Description", "Local")}
+        return result
     if error:
         result["error"] = error
         return result
     if status == 200 and isinstance(payload, dict):
         accessor_id = payload.get("AccessorID")
         if isinstance(accessor_id, str) and accessor_id.strip():
+            # A public/redacted identity object may have an AccessorID for
+            # every arbitrary input. Native token-self returns its SecretID:
+            # require that link instead of accepting a readable object alone.
+            secret = payload.get("SecretID")
+            candidate = next((v for k, v in headers.items() if k.lower() == "x-consul-token"), None)
+            if (
+                not isinstance(secret, str)
+                or not isinstance(candidate, str)
+                or not hmac.compare_digest(secret.encode(), candidate.encode())
+            ):
+                result["error"] = "token-self SecretID missing or did not match the submitted token"
+                return result
             result["ok"] = True
             result["accessor_id"] = accessor_id.strip()
             description = payload.get("Description")
@@ -745,13 +894,16 @@ def _acl_token_self_probe(
     # response is therefore proof of rejection; a generic 403 (for example
     # from a proxy) is not. Keep the match deliberately narrow.
     missing_token = isinstance(payload, str) and payload.strip().lower() == "token does not exist: acl not found"
-    result["ok"] = False if status == 401 or (status == 403 and missing_token) else None
-    if status == 403 and missing_token:
+    result["ok"] = False if status in {401, 403} and missing_token else None
+    if status in {401, 403} and missing_token:
         result["error"] = "Consul ACL token not found"
+    elif status == 401 and isinstance(payload, str) and payload.strip().lower() == "acl support disabled":
+        result["error"] = "Consul ACL support disabled; token identity cannot be verified"
     elif _unauthorized_status(status):
         result["error"] = "Unauthorized" if status == 401 else "Forbidden"
     else:
-        result["error"] = f"unexpected status={status}"
+        detail = _consul_error_detail_text(payload)
+        result["error"] = f"unexpected status={status}" + (f"; {detail}" if detail else "")
     return result
 
 
@@ -800,7 +952,7 @@ def _consul_access_matrix_steps(
 
 
 def _all_scopes_ok(scopes: dict[str, Any]) -> bool:
-    return all(bool((scopes.get(name) or {}).get("ok")) for name in _CONSUL_SCOPE_NAMES)
+    return all((scopes.get(name) or {}).get("ok") is True for name in _CONSUL_SCOPE_NAMES)
 
 
 def _any_scope_ok(scopes: dict[str, Any]) -> bool:
@@ -815,6 +967,8 @@ def _basic_credential_verdict(
 ) -> bool | None:
     """A Basic pair proves access only when it opens a previously denied Consul endpoint."""
 
+    if http_auth_header_context().custom_header_names:
+        return None
     for name in _CONSUL_SCOPE_NAMES:
         anonymous = anonymous_scopes.get(name) or {}
         authenticated = authenticated_scopes.get(name) or {}
@@ -857,7 +1011,7 @@ def _all_scope_counts_zero(scopes: dict[str, Any]) -> bool:
     for name in _CONSUL_SCOPE_NAMES:
         entry = scopes.get(name) or {}
         count = entry.get("count")
-        if not isinstance(count, int) or count != 0:
+        if type(count) is not int or count != 0:
             return False
     return True
 
@@ -874,15 +1028,76 @@ def _anonymous_acl_denied_with_filtered_empty(record: dict[str, Any], scopes: di
     return _all_scope_counts_zero(scopes)
 
 
+def _auth_required_from_scopes(record: dict[str, Any], scopes: dict[str, Any]) -> bool | None:
+    """Auth is required for the checked scope set only with a known denial.
+
+    All scopes must be confirmed readable to claim anonymous full access. A
+    missing or failed response cannot stand in for an authentication challenge.
+    """
+    if http_auth_header_context().custom_header_names or record.get("http_auth_context"):
+        return None
+    if _anonymous_acl_denied_with_filtered_empty(record, scopes):
+        return True
+    if any((scopes.get(name) or {}).get("ok") is False for name in _CONSUL_SCOPE_NAMES):
+        return True
+    return False if _all_scopes_ok(scopes) else None
+
+
+def _custom_header_scope_fields(
+    anonymous_scopes: dict[str, Any],
+    anonymous_self: dict[str, Any],
+    auth_scopes: dict[str, Any],
+    auth_headers: dict[str, str],
+    auth_mode: str | None,
+    auth_valid: bool | None,
+) -> dict[str, Any]:
+    context = http_auth_header_context(auth_headers)
+    if not context.custom_header_names:
+        return {}
+    reason = "anonymous probes carry custom HTTP authentication headers: " + ", ".join(context.custom_header_names)
+    if auth_mode and not context.matches_intended_credentials:
+        reason += "; submitted credential is replaced or confounded"
+
+    def unverified_scopes() -> dict[str, Any]:
+        return {name: {"ok": None, "count": None, "status": None, "error": reason} for name in _CONSUL_SCOPE_NAMES}
+
+    result: dict[str, Any] = {
+        "http_auth_context": {
+            "source": "custom_headers",
+            "header_names": list(context.custom_header_names),
+            "replaced_header_names": list(context.replaced_header_names),
+            "reason": reason,
+        },
+        "auth_inference_error": reason,
+        "anonymous_scopes": unverified_scopes(),
+        "anonymous_self_ok": None,
+        "anonymous_self_error": reason,
+        "custom_header_scopes": anonymous_scopes,
+        "custom_header_self": {key: value for key, value in anonymous_self.items() if key != "payload"},
+        "inventory_source": "custom_headers",
+        "auth_required": None,
+    }
+    if auth_mode:
+        result["custom_header_auth_scopes"] = auth_scopes
+        if not context.matches_intended_credentials:
+            result["auth_scopes"] = unverified_scopes()
+        result["credential_state"] = (
+            "valid" if auth_valid is True else "invalid" if auth_valid is False else "unverified"
+        )
+        if auth_valid is None:
+            result["credential_verification_reason"] = reason
+    return result
+
+
 def _scope_bools_suffix(scopes: dict[str, Any]) -> str:
     parts: list[str] = []
     for name in _CONSUL_SCOPE_NAMES:
         entry = scopes.get(name) or {}
-        parts.append(f"({name}:{bool(entry.get('ok'))})")
+        parts.append(f"({name}:{_bool_text(entry.get('ok'))})")
     return " ".join(parts)
 
 
-def _scope_status_detail_lines(prefix: str, scopes: dict[str, Any]) -> list[str]:
+def _scope_status_detail_lines(prefix: str, scopes: dict[str, Any], *, debug: bool = False) -> list[str]:
     lines: list[str] = []
     for name in _CONSUL_SCOPE_NAMES:
         entry = scopes.get(name) or {}
@@ -891,10 +1106,12 @@ def _scope_status_detail_lines(prefix: str, scopes: dict[str, Any]) -> list[str]
         error = str(entry.get("error") or "").strip()
         status = entry.get("status")
         if error:
+            safe_error = json.dumps(error, ensure_ascii=False)[1:-1]
+            detail = safe_error if debug else _clip(safe_error, 96)
             if isinstance(status, int) and status > 0:
-                lines.append(f"{prefix} {name} err={_clip(error, 96)} status={status}")
+                lines.append(f"{prefix} {name} err={detail} status={status}")
             else:
-                lines.append(f"{prefix} {name} err={_clip(error, 96)}")
+                lines.append(f"{prefix} {name} err={detail}")
     return lines
 
 
@@ -1293,7 +1510,8 @@ def _consul_kv_keys_list(
     if status != 200:
         if _unauthorized_status(status):
             return None, "Unauthorized" if status == 401 else "Forbidden"
-        return None, f"status={status}"
+        detail = _consul_error_detail_text(payload)
+        return None, f"status={status}" + (f" {detail}" if detail else "")
     if not isinstance(payload, list):
         return None, "invalid kv keys response"
     items = [str(item).strip() for item in payload if str(item).strip()]
@@ -2550,7 +2768,7 @@ def _audit_consul_host_core(
                 if remote_script_checks is None:
                     remote_script_checks = candidate.get("remote_script_checks")
 
-            rce = bool(local_script_checks is True and remote_script_checks is True)
+            rce = _script_check_rce_potential(local_script_checks, remote_script_checks)
 
             def _preferred_headers_for_scope(
                 scope_name: str | None = None,
@@ -2560,6 +2778,8 @@ def _audit_consul_host_core(
                 _auth_headers: dict[str, str] = auth_headers,
                 _anonymous_scopes: dict[str, Any] = anonymous_scopes,
             ) -> tuple[dict[str, str] | None, str]:
+                if http_auth_header_context().custom_header_names:
+                    return (_auth_headers if _auth_mode and _auth_valid is True else None), "custom_headers"
                 if _auth_mode and _auth_valid is True:
                     return _auth_headers, "auth"
                 if scope_name and bool((_anonymous_scopes.get(scope_name) or {}).get("ok")):
@@ -2571,6 +2791,8 @@ def _audit_consul_host_core(
                 *,
                 _anonymous_scopes: dict[str, Any] = anonymous_scopes,
             ) -> bool:
+                if http_auth_header_context().custom_header_names:
+                    return False
                 if scope_name is None:
                     return True
                 return bool((_anonymous_scopes.get(scope_name) or {}).get("ok"))
@@ -2929,6 +3151,9 @@ def _audit_consul_host_core(
                 "auth_identity_error": auth_identity.get("error") if auth_identity else None,
                 "anonymous_self_ok": anonymous_self.get("ok"),
                 "anonymous_self_error": anonymous_self.get("error"),
+                **_custom_header_scope_fields(
+                    anonymous_scopes, anonymous_self, auth_scopes, auth_headers, auth_mode, auth_valid
+                ),
                 "local_script_checks": local_script_checks,
                 "remote_script_checks": remote_script_checks,
                 "rce": rce,
@@ -3042,19 +3267,25 @@ def _consul_service_status(
     *,
     auth_mode: str | None,
     auth_valid: bool | None,
-    auth_required: bool,
+    auth_required: bool | None,
 ) -> str:
+    if http_auth_header_context().custom_header_names:
+        return (
+            "valid_credentials" if auth_valid is True else "invalid_credentials" if auth_valid is False else "detected"
+        )
     if auth_mode:
         if auth_valid is True:
             return "valid_credentials"
         if auth_valid is False:
             if _all_scopes_ok(anonymous_scopes) and not auth_required:
                 return "invalid_credentials_anonymous"
-            return "auth_required"
+            return "auth_required" if auth_required is True else "unknown_auth"
+        if _all_scopes_ok(anonymous_scopes) and auth_required is False:
+            return "open_no_auth"
         return "unknown_auth"
     if _all_scopes_ok(anonymous_scopes) and not auth_required:
         return "open_no_auth"
-    if _no_scopes_ok(anonymous_scopes) or auth_required:
+    if auth_required is True:
         return "auth_required"
     return "unknown_auth"
 
@@ -3492,8 +3723,8 @@ def _audit_consul_host(
                     local_script_checks = candidate.get("local_script_checks")
                 if remote_script_checks is None:
                     remote_script_checks = candidate.get("remote_script_checks")
-            rce = bool(local_script_checks is True and remote_script_checks is True)
-            auth_required = (not _all_scopes_ok(anonymous_scopes)) or _anonymous_acl_denied_with_filtered_empty(
+            rce = _script_check_rce_potential(local_script_checks, remote_script_checks)
+            auth_required = _auth_required_from_scopes(
                 {"anonymous_self_ok": anonymous_self.get("ok"), "anonymous_self_error": anonymous_self.get("error")},
                 anonymous_scopes,
             )
@@ -3503,6 +3734,12 @@ def _audit_consul_host(
                 auth_valid=auth_valid,
                 auth_required=auth_required,
             )
+            if http_auth_header_context().custom_header_names:
+                _debug(
+                    _custom_header_scope_fields(
+                        anonymous_scopes, anonymous_self, auth_scopes, auth_headers, auth_mode, auth_valid
+                    )["auth_inference_error"]
+                )
             _stage_trace(
                 _STAGE_AUTH_INFERENCE,
                 attempt=attempt + 1,
@@ -3532,6 +3769,9 @@ def _audit_consul_host(
                 "auth_identity_error": auth_identity.get("error") if auth_identity else None,
                 "anonymous_self_ok": anonymous_self.get("ok"),
                 "anonymous_self_error": anonymous_self.get("error"),
+                **_custom_header_scope_fields(
+                    anonymous_scopes, anonymous_self, auth_scopes, auth_headers, auth_mode, auth_valid
+                ),
                 "local_script_checks": local_script_checks,
                 "remote_script_checks": remote_script_checks,
                 "rce": rce,
@@ -3579,7 +3819,7 @@ def _audit_consul_host(
                 _debug(f"attempt={attempt + 1}/{attempts} detect-only result={service_status}")
                 return _record(base_record, attempts_done=attempt + 1, max_attempts=attempts)
 
-            if service_status not in {"open_no_auth", "valid_credentials", "invalid_credentials_anonymous"}:
+            if service_status not in {"open_no_auth", "valid_credentials", "invalid_credentials_anonymous", "detected"}:
                 return _record(base_record, attempts_done=attempt + 1, max_attempts=attempts)
 
             stage3_started = time.monotonic()
@@ -3813,6 +4053,18 @@ def _merge_stage2_record(detect_record: dict[str, Any], deep_record: dict[str, A
     )
     for field in deep_fields:
         merged[field] = deep_record.get(field)
+    for field in (
+        "http_auth_context",
+        "auth_inference_error",
+        "custom_header_scopes",
+        "custom_header_self",
+        "custom_header_auth_scopes",
+        "inventory_source",
+        "credential_state",
+        "credential_verification_reason",
+    ):
+        if field in deep_record:
+            merged[field] = deep_record[field]
     return merged
 
 
@@ -3834,7 +4086,7 @@ def _detect_line(record: dict[str, Any], output_format: str) -> str:
         return f"{prefix} [!] connection failed err={_clip(str(record.get('error') or 'connection failed'), 96)}"
 
     anon_scopes = as_dict(record.get("anonymous_scopes"))
-    auth_required = (not _all_scopes_ok(anon_scopes)) or _anonymous_acl_denied_with_filtered_empty(record, anon_scopes)
+    auth_required = _auth_required_from_scopes(record, anon_scopes)
     version = str(record.get("version") or "-")
     rce = record.get("rce")
     rce_text = f" (rce:{rce})" if type(rce) is bool else " (rce:unknown)" if "rce" in record else ""
@@ -3846,6 +4098,8 @@ def _summary_line(record: dict[str, Any]) -> str | None:
     if not bool(record.get("is_consul")):
         return None
 
+    if record.get("http_auth_context"):
+        return None
     anonymous_scopes = as_dict(record.get("anonymous_scopes"))
     if _anonymous_acl_denied_with_filtered_empty(record, anonymous_scopes):
         return None
@@ -3876,7 +4130,9 @@ def _auth_summary_line(record: dict[str, Any]) -> str | None:
             label = "basic auth"
     if auth_valid is True:
         return f"[+] {label} {_scope_counts_suffix(auth_scopes)}"
-    line = f"[-] {label} {'failed' if auth_valid is False else 'unverified'}"
+    line = f"{'[-]' if auth_valid is False else '[*]'} {label} {'failed' if auth_valid is False else 'unverified'}"
+    if auth_valid is None and record.get("http_auth_context"):
+        return line + " (reason:custom HTTP authentication headers)"
     if auth_valid is None and not auth_error:
         auth_error = "credential proof unavailable"
     if auth_error:
@@ -3896,9 +4152,9 @@ def _detail_lines(record: dict[str, Any], output_format: str, *, debug: bool = F
     prefix = _cx_prefix(record)
     lines: list[str] = []
 
-    anonymous_scopes = as_dict(record.get("anonymous_scopes"))
-    if anonymous_scopes:
-        for item in _scope_status_detail_lines(prefix, anonymous_scopes):
+    request_scopes = as_dict(record.get("custom_header_scopes") or record.get("anonymous_scopes"))
+    if request_scopes:
+        for item in _scope_status_detail_lines(prefix, request_scopes, debug=debug):
             lines.append(item)
 
     if debug:
@@ -3919,11 +4175,14 @@ def _detail_lines(record: dict[str, Any], output_format: str, *, debug: bool = F
                 f"(remote_script_checks:{_bool_text(remote_flag)})"
             )
         if bool(record.get("rce")):
-            lines.append(f"{prefix} [!] RCE! (EnableLocalScriptChecks:True) (EnableRemoteScriptChecks:True)")
+            if record.get("rce_probe_performed") is True:
+                lines.append(f"{prefix} [!] RCE confirmed (command verified)")
+            elif local_flag is True and remote_flag is True:
+                lines.append(f"{prefix} [!] RCE! (EnableLocalScriptChecks:True) (EnableRemoteScriptChecks:True)")
 
     auth_scopes = as_dict(record.get("auth_scopes"))
     if auth_scopes and record.get("auth_valid") is not False:
-        for item in _scope_status_detail_lines(prefix, auth_scopes):
+        for item in _scope_status_detail_lines(prefix, auth_scopes, debug=debug):
             lines.append(item)
 
     dump_requested = bool(record.get("dump_requested"))
@@ -4353,6 +4612,13 @@ def _render_colored_consul_line(console: Console, line: str) -> bool:
         console,
         line,
         tag=_CONSUL_TAG,
+        include_auth_required=False,
+        booleans=(
+            BooleanColorRule(
+                "auth required", true_color="bright_green", false_color="true_red", unknown_color="orange"
+            ),
+            *(BooleanColorRule(name, unknown_color="orange") for name in _CONSUL_SCOPE_NAMES),
+        ),
         literals=(
             ("(rce:True)", "true_red"),
             ("(rce:False)", "bright_green"),
@@ -4373,7 +4639,7 @@ def _render_colored_consul_line(console: Console, line: str) -> bool:
         ),
         extra_spans=lambda marker, payload: (
             [(payload.index(" unverified") + 1, len(payload), "orange")]
-            if marker == "[-]" and " unverified" in payload
+            if marker == "[*]" and " unverified" in payload
             else []
         ),
     ):
@@ -4428,6 +4694,19 @@ def _consul_lifecycle_call(ctx: Any, options: dict[str, Any], *, run_deep_checks
             dump_limit=options["dump_limit"],
         )
     result["tls_client_cert_used"] = bool(state.scheme == "https" and state.client_cert and state.client_key)
+    supplied_token = getattr(getattr(ctx, "credential", None), "token", None)
+    if supplied_token is not None:
+        # Input provenance, not a successful authentication claim. The attempt
+        # ledger needs it to distinguish two token candidates with no user/pass.
+        result["token"] = supplied_token
+        result.setdefault(
+            "credential_state",
+            "valid"
+            if result.get("auth_valid") is True
+            else "invalid"
+            if result.get("auth_valid") is False
+            else "unverified",
+        )
     return result
 
 
@@ -4477,7 +4756,12 @@ def _detect_consul_steps(ctx: Any, options: dict[str, Any]) -> Any:
                 (),
                 {"username": None, "password": None, "token": None, "source": "anonymous"},
             )()
-            return (yield DetectCall(_consul_lifecycle_call, (anonymous_ctx, options), {"run_deep_checks": False}))
+            payload = yield DetectCall(_consul_lifecycle_call, (anonymous_ctx, options), {"run_deep_checks": False})
+            # Both sync and native async detection use this continuation.
+            # Enabled configuration permits a probe, but completion is unknown.
+            if payload.get("rce") is True:
+                payload["rce"] = None
+            return payload
         if error is None or attempt >= attempts - 1:
             return {
                 "timestamp": utc_now_iso(),
@@ -4538,10 +4822,50 @@ def collect_consul_data(ctx: Any, _record: Any, options: dict[str, Any]) -> dict
         if bool(getattr(ctx.args, "discover", False)) and bool(options.get("dump_requested")):
             source = _record.to_dict() if hasattr(_record, "to_dict") else dict(_record or {})
             state.discovery_collector = DiscoveryCollector("consul", ctx, source)
-            state.discovery_collector.declare_sources("kv_catalog", "kv_values")
+            state.discovery_collector.declare_sources("kv_catalog", "kv_values", "agent_services", "agent_checks")
         state.deep_record = _consul_lifecycle_call(ctx, options, run_deep_checks=True)
         if state.discovery_collector is not None:
-            state.deep_record["content_discovery"] = state.discovery_collector.result()
+            from .discover import discover_agent_definitions, discover_config_entries
+
+            key = options.get("kv_key")
+            if key is None:
+                key = getattr(ctx.args, "kv_key", None)
+            selector = next(
+                (
+                    name
+                    for name in (
+                        "service_dump_name",
+                        "agent_dump_name",
+                        "node_dump_name",
+                        "check_dump_id",
+                        "agent_name",
+                        "node_name",
+                    )
+                    if options.get(name) or getattr(ctx.args, name, None)
+                ),
+                None,
+            )
+            headers = _consul_headers(ctx.credential.token, ctx.credential.username, ctx.credential.password)
+            try:
+                config_outcome = discover_config_entries(
+                    ctx,
+                    state,
+                    state.discovery_collector,
+                    headers=headers,
+                    key=key,
+                    object_selector=selector,
+                )
+                if config_outcome is not False:
+                    discover_agent_definitions(
+                        ctx,
+                        state,
+                        state.discovery_collector,
+                        headers=headers,
+                        key=key,
+                        object_selector=selector,
+                    )
+            finally:
+                state.deep_record["content_discovery"] = state.discovery_collector.result()
     return state.deep_record
 
 

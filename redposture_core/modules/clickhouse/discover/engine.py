@@ -21,6 +21,7 @@ from ....scheduler import NestedSchedulerCancelled
 from ....secret_detection import detector_matches, detector_names, fingerprint
 from .catalog import CatalogTree
 from .checkpoint import CheckpointStore, InMemoryCheckpointStore
+from .configuration import collect_configuration, content_checkpoint_finding, refresh_checkpoint_report
 from .findings import FindingStore
 from .inventory import collect_inventory, is_content_type
 from .models import ScanChunk, TableInventory
@@ -206,6 +207,30 @@ def _error_kind(error: str) -> str:
     return "query_error"
 
 
+class _CheckpointManifest(SourceManifest):
+    """Fixed source counters only; never copy findings or a growing catalogue."""
+
+    def __init__(self, checkpoint: Any | None) -> None:
+        super().__init__()
+        self.checkpoint = checkpoint
+
+    def _publish(self) -> None:
+        if self.checkpoint is not None:
+            self.checkpoint.source_snapshot(self.result())
+
+    def request(self, source: str, *, implemented: bool = True, scope: str | None = None) -> None:
+        super().request(source, implemented=implemented, scope=scope)
+        self._publish()
+
+    def read(self, source: str, count: int = 1) -> None:
+        super().read(source, count)
+        self._publish()
+
+    def finish(self, source: str, *, complete: bool, denied: bool = False, unsupported: bool = False) -> None:
+        super().finish(source, complete=complete, denied=denied, unsupported=unsupported)
+        self._publish()
+
+
 def run_discovery(
     session: Any,
     *,
@@ -218,6 +243,8 @@ def run_discovery(
     scheduler_key: Any | None = None,
     on_chunk_findings: Callable[[ScanChunk, list[dict[str, Any]]], None] | None = None,
     started_at: float | None = None,
+    on_configuration_findings: Callable[[list[dict[str, Any]]], None] | None = None,
+    completed_checkpoint: Any | None = None,
 ) -> dict[str, Any]:
     if bool(getattr(nested_scheduler, "cancelled", False)):
         raise NestedSchedulerCancelled("ClickHouse discovery cancelled")
@@ -234,8 +261,20 @@ def run_discovery(
     )
     state = store.target_state()
     findings = FindingStore()
+    if completed_checkpoint is not None:
+        if not completed_checkpoint.bind_store(findings):
+            raise NestedSchedulerCancelled("ClickHouse discovery cancelled before content import")
+        completed_checkpoint.counts(
+            checkpoint=str(config.checkpoint) if config.checkpoint is not None else None,
+            resumed=config.resume,
+            detectors=list(enabled),
+            content_complete=False,
+        )
     for key, value in (state.get("findings") or {}).items():
         if isinstance(value, dict):
+            value = content_checkpoint_finding(value)
+            if value is None:
+                continue
             identity = (
                 _finding_key(str(value.get("type") or ""), value["value"])
                 if isinstance(value.get("value"), (str, DiskBackedText))
@@ -248,8 +287,18 @@ def run_discovery(
         if isinstance(value, dict):
             coverage[str(key)] = value
 
-    source_manifest = SourceManifest()
-    for kind in ("database_catalog", "table_catalog", "column_catalog", "partition_catalog", "table_chunks"):
+    source_manifest = _CheckpointManifest(completed_checkpoint)
+    for kind in (
+        "database_catalog",
+        "table_catalog",
+        "column_catalog",
+        "partition_catalog",
+        "table_chunks",
+        "configuration_schema",
+        "table_configuration",
+        "dictionary_catalog",
+        "dictionary_sources",
+    ):
         source_manifest.declare("clickhouse." + kind)
     source_manifest.declare("clickhouse.unsupported_columns", implemented=False)
 
@@ -350,7 +399,11 @@ def run_discovery(
             )
             raise ValueError(f"incompatible discovery checkpoint: {reason}; start without --resume")
     if not deadline_expired():
-        store.update(scan_signature=scan_signature)
+        refreshed_report = refresh_checkpoint_report(state.get("report"), findings) if config.resume else None
+        if refreshed_report is None:
+            store.update(scan_signature=scan_signature)
+        else:
+            store.update(scan_signature=scan_signature, findings=findings, report=refreshed_report)
     inventory_payload = (
         inventory.records
         if hasattr(inventory, "records")
@@ -427,6 +480,12 @@ def run_discovery(
         if deadline_expired():
             break
         table_jobs.append({"index": table_index, "columns": columns})
+
+    if completed_checkpoint is not None:
+        for key, value in coverage.items():
+            completed_checkpoint.coverage_row(key, value)
+        completed_checkpoint.counts(tables_inventory_count=len(inventory), tables_scanned=len(table_jobs))
+        completed_checkpoint.source_snapshot(source_manifest.result())
 
     available_sessions = tuple(sessions or (session,))
     session_queue: queue.Queue[Any] = queue.Queue()
@@ -778,6 +837,11 @@ def run_discovery(
         if result.error and _error_kind(result.error) == "permission_denied":
             source_manifest.finish(kind, complete=False, denied=True)
         children = record_result_impl(chunk, result)
+        if completed_checkpoint is not None:
+            for column in chunk.columns:
+                key = _coverage_key(chunk.database, chunk.table, column)
+                completed_checkpoint.coverage_row(key, coverage[key])
+            completed_checkpoint.counts(bytes_scanned=inspected_bytes)
         # Any continuation/split has transferred its live frontier above.
         # Completed/error ranges need no in-memory history: the checkpoint
         # owns the durable resume description.
@@ -849,11 +913,49 @@ def run_discovery(
         if total_chunks
         else 0.0
     )
+    if completed_checkpoint is not None:
+        for key, value in coverage.items():
+            completed_checkpoint.coverage_row(key, value)
+        completed_checkpoint.counts(
+            bytes_scanned=inspected_bytes,
+            coverage_percent=coverage_percent,
+            content_complete=not incomplete,
+            partial_reasons=([budget_reason] if budget_reason else [])
+            + (["source_scan_incomplete"] if any(item.get("scan_incomplete") for item in coverage.values()) else [])
+            + (["legacy_locations_incomplete"] if findings.has_incomplete_locations() else []),
+        )
+    source_manifest.finish("clickhouse.table_chunks", complete=not incomplete)
+
+    configuration_result = collect_configuration(
+        inventory,
+        inventory_errors,
+        query_rows=query_rows,
+        findings=findings,
+        manifest=source_manifest,
+        enabled=enabled,
+        excluded=lambda database, full_name: _excluded(config.exclusions, database, full_name),
+        deadline=deadline,
+        cancelled=lambda: bool(getattr(nested_scheduler, "cancelled", False)),
+        on_findings=on_configuration_findings,
+        on_progress=(
+            (lambda count: completed_checkpoint.counts(configuration_bytes_scanned=count))
+            if completed_checkpoint is not None
+            else None
+        ),
+        on_diagnostics=(
+            (lambda reasons: completed_checkpoint.counts(configuration_diagnostics=list(reasons)))
+            if completed_checkpoint is not None
+            else None
+        ),
+    )
+
     incomplete_locations = findings.has_incomplete_locations()
     if incomplete_locations:
         incomplete = True
+    content_incomplete = incomplete
+    incomplete = incomplete or configuration_result.partial
     status = "partial" if incomplete else "complete"
-    source_manifest.finish("clickhouse.table_chunks", complete=not incomplete)
+    source_manifest.finish("clickhouse.table_chunks", complete=not content_incomplete)
     if unsupported_count:
         source_manifest.request(
             "clickhouse.unsupported_columns", implemented=False, scope="type_filter_metadata_only_no_value_reads"
@@ -875,9 +977,16 @@ def run_discovery(
         "coverage_percent": coverage_percent,
         "scan_errors": scan_errors,
         "bytes_scanned": inspected_bytes,
-        "partial_reasons": ([budget_reason] if budget_reason else [])
-        + (["source_scan_incomplete"] if any(item.get("scan_incomplete") for item in coverage.values()) else [])
-        + (["legacy_locations_incomplete"] if incomplete_locations else []),
+        "configuration_bytes_scanned": configuration_result.bytes_scanned,
+        "configuration_diagnostics": list(configuration_result.diagnostics),
+        "partial_reasons": list(
+            dict.fromkeys(
+                ([budget_reason] if budget_reason else [])
+                + (["source_scan_incomplete"] if any(item.get("scan_incomplete") for item in coverage.values()) else [])
+                + (["legacy_locations_incomplete"] if incomplete_locations else [])
+                + ([configuration_result.reason] if configuration_result.reason else [])
+            )
+        ),
         "elapsed_ms": int((time.monotonic() - started) * 1000),
         "redacted": False,
         "detectors": list(enabled),

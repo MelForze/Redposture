@@ -146,6 +146,7 @@ def test_encode_resp_array_builds_valid_payload() -> None:
     [
         ("NOAUTH Authentication required.", True),
         ("authentication required", True),
+        ("NOPERM this user has no permissions to run PING", False),
         ("ERR wrongpass", False),
     ],
 )
@@ -662,10 +663,10 @@ def test_count_scan_and_dump_key_helpers(monkeypatch: pytest.MonkeyPatch) -> Non
 def test_redis_helper_error_branches(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(redis_stage, "_send_cmd", lambda *_args: ("integer", 1))
     ok, err = redis_stage._auth_with_password(object(), "pw")
-    assert ok is False
+    assert ok is None
     assert "unexpected AUTH response" in str(err)
     ok, err = redis_stage._auth_with_user_password(object(), "u", "pw")
-    assert ok is False
+    assert ok is None
     assert "unexpected AUTH response" in str(err)
 
     monkeypatch.setattr(redis_stage, "_send_cmd", lambda *_args: ("bulk", "bad"))
@@ -2129,8 +2130,33 @@ def test_redis_noperm_ping_still_attempts_credentials(monkeypatch: pytest.Monkey
     monkeypatch.setattr(redis_actions, "_send_cmd", _send)
     args = parse_args(["redis", "-t", "127.0.0.1", "--port", "6379", "-u", "app", "-p", "secret", "-f", "json"])
     result = _run_redis_lifecycle_result(args)
-    assert commands[:2] == [("PING",), ("AUTH", "app", "secret")]
+    assert commands[:3] == [("PING",), ("DBSIZE",), ("AUTH", "app", "secret")]
     assert result.records[0]["status"] == "valid_credentials"
+    assert result.records[0]["auth_required"] is False
+    assert result.records[0]["provided_credentials_ok"] is True
+
+
+def test_legacy_redis_noperm_ping_still_attempts_explicit_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    commands: list[tuple[str, ...]] = []
+    monkeypatch.setattr(redis_actions.socket, "create_connection", lambda *_a, **_k: _DummySocket())
+
+    def send(_sock: object, *parts: str):
+        command = tuple(parts)
+        commands.append(command)
+        if command == ("PING",):
+            return "error", "NOPERM this user has no permissions to run PING"
+        if command == ("AUTH", "app", "secret"):
+            return "simple", "OK"
+        if command == ("DBSIZE",):
+            return "integer", 0
+        pytest.fail(f"unexpected Redis command: {command!r}")
+
+    monkeypatch.setattr(redis_actions, "_send_cmd", send)
+    record = redis_actions._audit_redis_host("qa", 6379, 1, 0, "app", "secret", False, False, False, None)
+    assert commands == [("PING",), ("AUTH", "app", "secret"), ("DBSIZE",)]
+    assert record["is_redis"] is True and record["auth_required"] is False
+    assert record["provided_credentials_ok"] is True
+    assert record["key_count"] == 0
 
 
 def test_redis_tls_loads_ca_and_client_identity(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -143,11 +143,22 @@ def collect(ctx: Any, record: dict[str, Any], state: Any) -> dict[str, Any]:
     access_verified = access_status in {"open_no_auth", "valid_credentials"} or (
         access_status == "ok" and (record.get("auth_required") is False or record.get("auth_valid") is True)
     )
+    header_context = record.get("http_auth_context")
+    custom_context = isinstance(header_context, dict) and header_context.get("source") == "custom_headers"
+    if custom_context:
+        scoped_reads = (record.get("custom_header_scopes"), record.get("custom_header_auth_scopes"))
+        access_verified |= any(
+            isinstance(scopes, dict)
+            and any(isinstance(item, dict) and item.get("ok") is True for item in scopes.values())
+            for scopes in scoped_reads
+        )
+        self_read = record.get("custom_header_self")
+        access_verified |= isinstance(self_read, dict) and self_read.get("ok") is True
     if not access_verified:
         output["error"] = "Consul access is not verified; command was not sent"
         finish(output, max_bytes=limit)
         return payload
-    if record.get("rce") is not True:
+    if record.get("rce") is False:
         output["error"] = "Consul script checks are not enabled; command was not sent"
         finish(output, max_bytes=limit)
         return payload
@@ -160,7 +171,22 @@ def collect(ctx: Any, record: dict[str, Any], state: Any) -> dict[str, Any]:
     # Cache before the first write so a retry cannot register a second check.
     state.execution = output
     timeout = float(getattr(ctx.args, "execute_timeout", 30.0))
-    headers = dict(getattr(state, "auth_headers", None) or {}) or None
+    credential = getattr(ctx, "credential", None)
+    if record.get("auth_valid") is True and credential is not None:
+        headers = (
+            actions._consul_headers(
+                getattr(credential, "token", None),
+                getattr(credential, "username", None),
+                getattr(credential, "password", None),
+            )
+            or None
+        )
+    elif custom_context or record.get("auth_required") is False:
+        # Use the same header-only/anonymous read context, rather than a
+        # replaced candidate or the last attempted credential on lifecycle state.
+        headers = None
+    else:
+        headers = dict(getattr(state, "auth_headers", None) or {}) or None
     check_id = "redposture-exec-" + secrets.token_hex(10)
     marker = _END_MARKER + secrets.token_hex(12)
     guard_dir = "/tmp/" + check_id
@@ -173,9 +199,13 @@ def collect(ctx: Any, record: dict[str, Any], state: Any) -> dict[str, Any]:
         "Timeout": f"{max(1, int(timeout))}s",
         "OutputMaxSize": limit + len(marker) + 128,
     }
-    registered = False
+    registration_attempted = False
     try:
         with actions._ConsulLifecycleReplay(state):
+            # A lost acknowledgement can follow an applied registration. The
+            # unique check ID is already ours; do not replay the write, and do
+            # not report cleanup as unnecessary merely because its reply died.
+            registration_attempted = True
             status, _response, error = actions._consul_put_json(
                 str(state.host),
                 int(state.port),
@@ -186,9 +216,10 @@ def collect(ctx: Any, record: dict[str, Any], state: Any) -> dict[str, Any]:
                 insecure=bool(state.insecure),
                 headers=headers,
             )
+            if error is None and status in {400, 401, 403, 404, 405, 429}:
+                registration_attempted = False
             if error is not None or status not in {200, 204}:
                 raise ValueError(error or f"Consul check registration failed: HTTP {status}")
-            registered = True
             deadline = time.monotonic() + max(4.0, timeout * 2.0 + 1.0)
             while time.monotonic() < deadline:
                 _status, checks, error = actions._consul_get_checks(
@@ -228,7 +259,7 @@ def collect(ctx: Any, record: dict[str, Any], state: Any) -> dict[str, Any]:
     except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
         output["error"] = str(exc)
     finally:
-        if registered:
+        if registration_attempted:
             with actions._ConsulLifecycleReplay(state):
                 cleaned, cleanup_error = _cleanup(state, check_id, timeout, headers)
             output["cleanup"] = "complete" if cleaned else "failed"

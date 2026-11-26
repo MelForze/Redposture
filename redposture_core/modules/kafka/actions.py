@@ -152,6 +152,8 @@ class KafkaLifecycleState:
     tls_config: KafkaTlsConfig = field(default_factory=lambda: KafkaTlsConfig(insecure=True))
     credential_metadata: dict[tuple[str | None, str | None, str], dict[str, Any]] = field(default_factory=dict)
     anonymous_session: KafkaSession | None = None
+    anonymous_configuration_session: KafkaSession | None = None
+    anonymous_configuration_endpoint: tuple[str, int] | None = None
     authenticated_session: KafkaSession | None = None
     authenticated_session_key: tuple[str | None, str | None, str] | None = None
     leader_pool: KafkaLeaderPool = field(default_factory=KafkaLeaderPool)
@@ -164,8 +166,13 @@ class KafkaLifecycleState:
     ui_auth_type: str | None = None
     ui_login_path: str = "/login"
     ui_vendor: str | None = None
-    ui_cookie: str = ""
-    ui_csrf: str = ""
+    ui_cookie: str = field(default="", repr=False)
+    ui_csrf: str = field(default="", repr=False)
+    ui_sessions: dict[tuple[str, str, str], tuple[str, str]] = field(default_factory=dict, repr=False)
+    ui_executions: dict[tuple[str, str, str], dict[str, Any]] = field(default_factory=dict, repr=False)
+    ui_active_session_key: tuple[str, str, str] | None = field(default=None, repr=False)
+    ui_session_lock: Any = field(default_factory=threading.RLock, repr=False, compare=False)
+    ui_closed: bool = field(default=False, repr=False)
     ui_execution: dict[str, Any] | None = None
     ui_anonymous_clusters: list[dict[str, Any]] | None = None
 
@@ -179,11 +186,21 @@ class KafkaLifecycleState:
         }
 
     def close(self) -> None:
+        with self.ui_session_lock:
+            self.ui_closed = True
+            self.ui_sessions.clear()
+            self.ui_executions.clear()
+            self.ui_active_session_key = None
+            self.ui_execution = None
+            self.ui_cookie = ""
+            self.ui_csrf = ""
         if self.ui_http is not None:
             self.ui_http.close()
             self.ui_http = None
         sessions = (self.anonymous_session, self.authenticated_session)
         self.anonymous_session = None
+        self.anonymous_configuration_session = None
+        self.anonymous_configuration_endpoint = None
         self.authenticated_session = None
         self.authenticated_session_key = None
         for session in sessions:
@@ -1269,6 +1286,9 @@ def _kafka_lifecycle_detection_record_detect_steps(ctx: Any, state: KafkaLifecyc
                 # ApiVersions advertises handshake support on both plaintext
                 # and SASL listeners; it does not by itself prove auth. Ask
                 # for mechanisms before Metadata can close a SASL connection.
+                sasl_required: bool | None = None
+                state.anonymous_configuration_session = None
+                state.anonymous_configuration_endpoint = None
                 if 17 in api_probe.versions and hasattr(session, "probe_sasl"):
                     state.protocol_requests += 1
                     try:
@@ -1318,6 +1338,9 @@ def _kafka_lifecycle_detection_record_detect_steps(ctx: Any, state: KafkaLifecyc
                 if state.anonymous_session is not None:
                     state.anonymous_session.close()
                 state.anonymous_session = session
+                if sasl_required is False and metadata is not None and auth_required is True and not session.closed:
+                    state.anonymous_configuration_session = session
+                    state.anonymous_configuration_endpoint = (host, port)
                 status = (
                     "open_no_auth" if auth_required is False else "auth_required" if auth_required else "unknown_auth"
                 )
@@ -1422,6 +1445,7 @@ def authenticate_kafka(ctx: Any, detect_record: Any, options: Mapping[str, Any])
     username = credential.username or ""
     password = credential.password or ""
     retained_session: KafkaSession | None = None
+    synchronized_metadata_denial = False
     if _authenticate_and_fetch_metadata is _KAFKA_PRODUCTION_AUTH_FETCH:
         attempts = max(1, int(getattr(ctx.args, "retries", 0) or 0) + 1)
         error = None
@@ -1448,11 +1472,18 @@ def authenticate_kafka(ctx: Any, detect_record: Any, options: Mapping[str, Any])
                     state.protocol_requests += 1
                     try:
                         metadata, metadata_error = candidate.fetch_metadata(topics=None)
+                        synchronized_metadata_denial = (
+                            isinstance(metadata, dict) and metadata.get("auth_required") is True
+                        )
                         if metadata is None or bool(metadata.get("auth_required")):
                             error = metadata_error or "metadata access denied after authentication"
+                            metadata = None
                     except (TimeoutError, ConnectionError, OSError, ValueError) as exc:
                         metadata = None
                         error = _friendly_error_from_exception(exc)
+                        detail = str(exc)
+                        if detail and detail not in error:
+                            error = f"{error}: {detail}"
                 if ok is True:
                     retained_session = candidate
                     break
@@ -1503,9 +1534,25 @@ def authenticate_kafka(ctx: Any, detect_record: Any, options: Mapping[str, Any])
             if retained_session is not None:
                 retained_session.close()
             raise
+    key = _kafka_lifecycle_key(ctx)
+    # A later observation for this exact actor replaces its earlier catalogue;
+    # other actors and the independent anonymous observation are untouched.
+    state.credential_metadata.pop(key, None)
+    if state.authenticated_session_key == key:
+        previous_session = state.authenticated_session
+        state.authenticated_session = None
+        state.authenticated_session_key = None
+        if previous_session is not None:
+            previous_session.close()
     if ok and metadata is not None:
-        key = _kafka_lifecycle_key(ctx)
         state.credential_metadata[key] = dict(metadata)
+    retain_for_selected_configuration = (
+        ok is True
+        and synchronized_metadata_denial
+        and bool(getattr(ctx.args, "discover", False))
+        and bool(options.get("query_topic"))
+    )
+    if ok and (metadata is not None or retain_for_selected_configuration):
         if retained_session is not None and not getattr(retained_session, "closed", False):
             if state.authenticated_session is None:
                 state.authenticated_session = retained_session
@@ -1538,10 +1585,11 @@ def authenticate_kafka(ctx: Any, detect_record: Any, options: Mapping[str, Any])
             }:
                 reason = reason.replace(secret, "<redacted>")
         verdict = "valid" if ok is True else "invalid" if ok is False else "inconclusive"
+        displayed_reason = reason if ok is True else reason[:512]
         debug_emit(
             f"{ctx.host}:{ctx.port} kafka auth mechanism=PLAIN transport={transport_mode or state.transport_mode} "
             f"username={json.dumps(username[:128], ensure_ascii=True)} verdict={verdict} "
-            f"error={json.dumps(reason[:512], ensure_ascii=True)}"
+            f"error={json.dumps(displayed_reason, ensure_ascii=True)}"
         )
     payload.update(
         {
@@ -1568,8 +1616,10 @@ def authenticate_kafka(ctx: Any, detect_record: Any, options: Mapping[str, Any])
                 }
             ],
             "effective_username": username if ok else None,
-            "topic_count": len(topic_names) if topic_names is not None else payload.get("topic_count"),
-            "topics": topic_names if topic_names is not None else payload.get("topics"),
+            # The supplied actor owns this catalogue; the detect payload may
+            # contain an independently readable anonymous catalogue.
+            "topic_count": len(topic_names) if topic_names is not None else None,
+            "topics": topic_names,
             **(
                 {
                     "credential_capabilities": {
@@ -1581,7 +1631,13 @@ def authenticate_kafka(ctx: Any, detect_record: Any, options: Mapping[str, Any])
                 else {}
             ),
             "transport_mode": transport_mode or state.transport_mode,
-            "error": None if ok or status == "invalid_credentials_anonymous" else error or "authentication failed",
+            # SASL success survives a subsequent metadata failure, and so
+            # does that failure's full diagnostic.
+            "error": error
+            if ok is True
+            else None
+            if status == "invalid_credentials_anonymous"
+            else error or "authentication failed",
         }
     )
     return payload
@@ -1652,8 +1708,44 @@ def _scan_broker_message(collector: DiscoveryCollector, topic: str, partition: i
             collector.add(source, value, charge=False)
 
 
+def collect_kafka_configuration_only(ctx: Any, record: Any, options: Mapping[str, Any]) -> dict[str, Any]:
+    """Read only an explicit topic on an independently proven non-SASL session."""
+    from .config_discovery import discover_configurations
+
+    payload = dict(record.to_dict() if hasattr(record, "to_dict") else record)
+    state = ctx.lifecycle_state
+    collector = DiscoveryCollector("kafka", ctx, payload)
+    ready = (
+        isinstance(state, KafkaLifecycleState)
+        and state.anonymous_configuration_session is not None
+        and state.anonymous_configuration_session is state.anonymous_session
+        and not state.anonymous_configuration_session.closed
+        and state.anonymous_configuration_session.identity == (None, None)
+        and state.anonymous_configuration_endpoint == (str(ctx.host), int(ctx.port))
+    )
+    configuration = discover_configurations(
+        collector,
+        session=state.anonymous_session if ready else None,
+        metadata=None,
+        host=str(ctx.host),
+        port=int(ctx.port),
+        topics=[str(options["query_topic"])],
+        selected_topic=True,
+        identity=(None, None),
+    )
+    payload["config_discovery"] = configuration
+    payload["content_discovery"] = collector.result()
+    if configuration.get("cancelled"):
+        payload.update(
+            partial=True, cancelled=True, cancelled_phase="configuration_discovery", operational_failure=True
+        )
+    return payload
+
+
 def collect_kafka_data(ctx: Any, record: Any, options: Mapping[str, Any]) -> dict[str, Any]:
     """Execute requested Kafka inventory/actions once for the selected identity."""
+
+    from ...scheduler import NestedSchedulerCancelled
 
     state = ctx.lifecycle_state
     if not isinstance(state, KafkaLifecycleState):
@@ -1662,9 +1754,9 @@ def collect_kafka_data(ctx: Any, record: Any, options: Mapping[str, Any]) -> dic
     credential = ctx.credential
     status = str(payload.get("status") or "")
     use_authenticated = status in {"valid_credentials", "weak_default_creds"}
-    metadata = state.credential_metadata.get(_kafka_lifecycle_key(ctx)) if use_authenticated else None
-    if metadata is None:
-        metadata = state.anonymous_metadata
+    metadata = (
+        state.credential_metadata.get(_kafka_lifecycle_key(ctx)) if use_authenticated else state.anonymous_metadata
+    )
 
     topic_map = dict(metadata.get("topic_map") or {}) if isinstance(metadata, dict) else {}
     topic_names = sorted(topic_map)
@@ -1731,6 +1823,8 @@ def collect_kafka_data(ctx: Any, record: Any, options: Mapping[str, Any]) -> dic
     dump_results: dict[str, list[str] | None] = {}
     dump_errors: dict[str, str] = {}
     dump_error: str | None = None
+    configuration: dict[str, Any] | None = None
+    data_cancelled = False
     if dump:
         if metadata is None:
             dump_error = "topic metadata unavailable"
@@ -1741,7 +1835,23 @@ def collect_kafka_data(ctx: Any, record: Any, options: Mapping[str, Any]) -> dic
                 dump_error = "topic not found"
         else:
             dump_topics = topic_names
-        if dump_topics:
+        if collector is not None:
+            from .config_discovery import discover_configurations
+
+            configuration = discover_configurations(
+                collector,
+                session=selected_session,
+                metadata=metadata,
+                host=str(ctx.host),
+                port=int(ctx.port),
+                topics=[query_topic_name] if query_topic_name else dump_topics,
+                selected_topic=bool(query_topic_name),
+                identity=(username, password),
+            )
+            data_cancelled = bool(configuration.get("cancelled"))
+            if selected_session is not None and selected_session.closed:
+                selected_session = None
+        if dump_topics and not data_cancelled:
             discovery_kwargs: dict[str, Any] = {}
             if discover_deadline is not None:
                 discovery_kwargs["deadline"] = discover_deadline
@@ -1759,23 +1869,30 @@ def collect_kafka_data(ctx: Any, record: Any, options: Mapping[str, Any]) -> dic
                 if collector is not None and manifest is not None
                 else nullcontext()
             ):
-                dump_results, dump_errors = _read_dump_topics(
-                    host=str(ctx.host),
-                    port=int(ctx.port),
-                    timeout=float(getattr(ctx.args, "timeout", 5.0)),
-                    topics=dump_topics,
-                    max_messages=max_messages,
-                    username=username,
-                    password=password,
-                    use_tls=(transport_mode == "tls") or None,
-                    tls_config=state.tls_config,
-                    known_kafka=True,
-                    bootstrap_metadata=metadata,
-                    sasl_first=state.sasl_first,
-                    existing_session=selected_session,
-                    leader_pool=state.leader_pool,
-                    **discovery_kwargs,
-                )
+                try:
+                    dump_results, dump_errors = _read_dump_topics(
+                        host=str(ctx.host),
+                        port=int(ctx.port),
+                        timeout=float(getattr(ctx.args, "timeout", 5.0)),
+                        topics=dump_topics,
+                        max_messages=max_messages,
+                        username=username,
+                        password=password,
+                        use_tls=(transport_mode == "tls") or None,
+                        tls_config=state.tls_config,
+                        known_kafka=True,
+                        bootstrap_metadata=metadata,
+                        sasl_first=state.sasl_first,
+                        existing_session=selected_session,
+                        leader_pool=state.leader_pool,
+                        **discovery_kwargs,
+                    )
+                except NestedSchedulerCancelled as exc:
+                    if collector is None:
+                        raise
+                    data_cancelled = True
+                    collector.partial("broker_message_walks", "cancelled")
+                    dump_errors = {topic: str(exc).strip() or "cancelled" for topic in dump_topics}
 
     topic_messages: list[str] | None = None
     topic_read_error: str | None = None
@@ -1803,35 +1920,38 @@ def collect_kafka_data(ctx: Any, record: Any, options: Mapping[str, Any]) -> dic
             collector.partial(f"topic.{topic}", reason)
         if dump_error:
             collector.partial("broker", dump_error)
-        payload["content_discovery"] = collector.result()
     dump_coverage = _build_dump_coverage(dump_topics, dump_results, dump_errors, dump_error) if dump else None
     dump_partial = bool(dump_coverage and not dump_coverage["complete"])
 
-    topic_permissions, cluster_permissions = _probe_kafka_acl_state(
-        host=str(ctx.host),
-        port=int(ctx.port),
-        timeout=float(getattr(ctx.args, "timeout", 5.0)),
-        topic_names=topic_names,
-        query_topic_name=query_topic_name,
-        show_topics=show_topics,
-        dump=dump,
-        provided_credentials_ok=True if use_authenticated else None,
-        auth_required=state.auth_required,
-        username=username,
-        password=password,
-        transport_mode=transport_mode,
-        show_topics_limit=show_topics_limit if isinstance(show_topics_limit, int) else None,
-        probe_write=probe_write,
-        debug_emit=ctx.debug_emit if bool(getattr(ctx.args, "debug", False)) else None,
-        known_kafka=True,
-        tls_config=state.tls_config,
-        existing_session=selected_session,
-        metadata=metadata,
-        leader_pool=state.leader_pool,
+    topic_permissions, cluster_permissions = (
+        ({}, {})
+        if data_cancelled
+        else _probe_kafka_acl_state(
+            host=str(ctx.host),
+            port=int(ctx.port),
+            timeout=float(getattr(ctx.args, "timeout", 5.0)),
+            topic_names=topic_names,
+            query_topic_name=query_topic_name,
+            show_topics=show_topics,
+            dump=dump,
+            provided_credentials_ok=True if use_authenticated else None,
+            auth_required=state.auth_required,
+            username=username,
+            password=password,
+            transport_mode=transport_mode,
+            show_topics_limit=show_topics_limit if isinstance(show_topics_limit, int) else None,
+            probe_write=probe_write,
+            debug_emit=ctx.debug_emit if bool(getattr(ctx.args, "debug", False)) else None,
+            known_kafka=True,
+            tls_config=state.tls_config,
+            existing_session=selected_session,
+            metadata=metadata,
+            leader_pool=state.leader_pool,
+        )
     )
 
     write_result: dict[str, Any] | None = None
-    if isinstance(write_payload, bytes):
+    if isinstance(write_payload, bytes) and not data_cancelled:
         if use_authenticated or status == "open_no_auth":
             write_result = _kafka_client.produce_kafka_message(
                 str(ctx.host),
@@ -1895,6 +2015,13 @@ def collect_kafka_data(ctx: Any, record: Any, options: Mapping[str, Any]) -> dic
             "error": "; ".join(errors) if errors else None,
         }
     )
+    if collector is not None:
+        payload["config_discovery"] = configuration
+        payload["content_discovery"] = collector.result()
+        if data_cancelled:
+            payload.update(
+                partial=True, cancelled=True, cancelled_phase="configuration_discovery", operational_failure=True
+            )
     return payload
 
 

@@ -47,6 +47,60 @@ class RabbitMQCollection:
     status: str
     truncated: bool = False
     http_status: int = 200
+    error_detail: str | None = None
+
+
+def response_detail(response: RabbitMQResponse) -> str:
+    return "; ".join(
+        str(value)
+        for value in (
+            f"HTTP {response.status}",
+            response.error,
+            "response truncated" if response.truncated else None,
+            response.body.decode("utf-8", "replace")
+            or (json.dumps(response.data, ensure_ascii=False) if response.data is not None else None),
+        )
+        if value
+    )
+
+
+def _valid_collection_row(path: str, row: Any) -> bool:
+    if not isinstance(row, dict):
+        return False
+    resource = path.removeprefix("/api/").split("/", 1)[0]
+    if resource in {"vhosts", "users", "nodes", "queues", "exchanges"} and not path.endswith(
+        ("/permissions", "/topic-permissions")
+    ):
+        name = row.get("name")
+        return (
+            isinstance(name, str)
+            and (bool(name) or resource == "exchanges")
+            and (resource not in {"queues", "exchanges"} or "vhost" not in row or isinstance(row["vhost"], str))
+        )
+    if resource == "bindings":
+        return (
+            all(isinstance(row.get(key), str) for key in ("vhost", "source", "destination", "routing_key"))
+            and bool(row["vhost"])
+            and isinstance(row.get("destination_type"), str)
+            and row["destination_type"] in {"queue", "exchange"}
+        )
+    if path.endswith(("/permissions", "/topic-permissions")):
+        return (
+            isinstance(row.get("vhost"), str)
+            and bool(row["vhost"])
+            and all(isinstance(row.get(key), str) for key in ("read", "write"))
+        )
+    return True
+
+
+def _collection_row_key(path: str, row: dict[str, Any]) -> tuple[Any, ...] | None:
+    resource = path.removeprefix("/api/").split("/", 1)[0]
+    if path.endswith(("/permissions", "/topic-permissions")):
+        return None
+    if resource in {"vhosts", "users", "nodes", "queues", "exchanges"}:
+        return (row.get("vhost") if resource in {"queues", "exchanges"} else None, row["name"])
+    # A projected binding lacks arguments/properties_key and need not be unique.
+    return None
 
 
 class RabbitMQClient:
@@ -67,14 +121,18 @@ class RabbitMQClient:
         self.username = username
         self.password = password
 
-    def get(self, path: str, params: dict[str, str | int] | None = None) -> RabbitMQResponse:
-        return run_sync(RabbitMQClient._detect_get_steps(self, path, params))
+    def get(
+        self, path: str, params: dict[str, str | int] | None = None, *, accept: str = "application/json"
+    ) -> RabbitMQResponse:
+        return run_sync(RabbitMQClient._detect_get_steps(self, path, params, accept=accept))
 
-    def _detect_get_steps(self, path: str, params: dict[str, str | int] | None = None) -> Any:
+    def _detect_get_steps(
+        self, path: str, params: dict[str, str | int] | None = None, *, accept: str = "application/json"
+    ) -> Any:
         url = self.base_url + path
         if params:
             url += "?" + urlencode(params)
-        headers = {"Accept": "application/json"}
+        headers = {"Accept": accept}
         if self.username is not None and self.password is not None:
             encoded = base64.b64encode(f"{self.username}:{self.password}".encode()).decode("ascii")
             headers["Authorization"] = f"Basic {encoded}"
@@ -124,33 +182,77 @@ class RabbitMQClient:
         server keeps advertising more pages. Truncated bodies are never parsed.
         """
         items: list[dict[str, Any]] = []
+        seen: set[tuple[Any, ...]] = set()
+        issues: list[str] = []
+        fetched = 0
         page = 1
         size = min(page_size, limit, 500)
-        while len(items) < limit:
+        while fetched < limit:
             params: dict[str, str | int] = {"pagination": "true", "page": page, "page_size": size} if paginated else {}
             if columns:
                 params["columns"] = columns
             response = yield DetectCall(self.get, (path, params), {})
             if response.outcome != "ok":
-                return RabbitMQCollection(items, response.outcome, bool(items) or response.truncated, response.status)
+                return RabbitMQCollection(
+                    items,
+                    response.outcome,
+                    bool(items) or response.truncated,
+                    response.status,
+                    "; ".join([*issues, response_detail(response)]),
+                )
             data = response.data
             rows = data if isinstance(data, list) else data.get("items") if isinstance(data, dict) else None
-            if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-                return RabbitMQCollection(items, "unexpected_response", bool(items), response.status)
-            remaining = limit - len(items)
-            items.extend(rows[:remaining])
+            if not isinstance(rows, list):
+                return RabbitMQCollection(
+                    items, "unexpected_response", bool(items), response.status, "expected collection array"
+                )
+            remaining = limit - fetched
+            repeated = 0
+            for row in rows[:remaining]:
+                fetched += 1
+                if not _valid_collection_row(path, row):
+                    if "invalid collection row" not in issues:
+                        issues.append("invalid collection row")
+                    continue
+                key = _collection_row_key(path, row)
+                if key is not None:
+                    if key in seen:
+                        repeated += 1
+                        if "repeated collection object" not in issues:
+                            issues.append("repeated collection object")
+                        continue
+                    seen.add(key)
+                items.append(row)
+            status = "unexpected_response" if issues else "ok"
+            detail = "; ".join(issues) or None
             if isinstance(data, list):
-                return RabbitMQCollection(items, "ok", len(rows) > remaining)
+                return RabbitMQCollection(
+                    items, status, bool(issues and items) or len(rows) > remaining, response.status, detail
+                )
+            if "page" in data and (type(data["page"]) is not int or data["page"] != page):
+                return RabbitMQCollection(
+                    items, "unexpected_response", True, response.status, "unexpected or repeated page cursor"
+                )
             pages = data.get("page_count")
-            if not isinstance(pages, int) or isinstance(pages, bool) or pages < page:
+            if type(pages) is not int or pages < page:
                 # RabbitMQ may return zero pages for an empty collection.
-                if not rows and page == 1 and pages == 0:
-                    return RabbitMQCollection(items, "ok")
-                return RabbitMQCollection(items, "unexpected_response", True)
+                if not rows and page == 1 and type(pages) is int and pages == 0:
+                    return RabbitMQCollection(items, status, bool(issues), response.status, detail)
+                return RabbitMQCollection(items, "unexpected_response", True, response.status, "invalid page_count")
             more = page < pages or len(rows) > remaining
+            if repeated and repeated == len(rows[:remaining]):
+                return RabbitMQCollection(items, "unexpected_response", True, response.status, detail)
             if not more:
-                return RabbitMQCollection(items, "ok")
-            if not rows or len(items) >= limit:
-                return RabbitMQCollection(items, "ok" if rows else "unexpected_response", True)
+                return RabbitMQCollection(items, status, bool(issues and items), response.status, detail)
+            if not rows or fetched >= limit:
+                return RabbitMQCollection(
+                    items,
+                    status if rows else "unexpected_response",
+                    True,
+                    response.status,
+                    detail if rows else "empty page before advertised end",
+                )
             page += 1
-        return RabbitMQCollection(items, "ok", True)
+        return RabbitMQCollection(
+            items, "unexpected_response" if issues else "ok", True, error_detail="; ".join(issues) or None
+        )

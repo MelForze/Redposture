@@ -880,7 +880,9 @@ def jenkins_reply(
     authenticated = valid_pair is not None and pair == valid_pair
     if route == "/whoAmI/api/json":
         if pair is not None and not authenticated:
-            return response(401, {"message": "Invalid credentials"}, headers=common)
+            return response(
+                401, {"message": "Invalid credentials"}, headers={**common, "WWW-Authenticate": 'Basic realm="Jenkins"'}
+            )
         return response(
             200,
             {
@@ -969,7 +971,8 @@ def proxmox_reply(
     if route == "/api2/json/access":
         return reply(200, [{"subdir": "users"}, {"subdir": "permissions"}])
     if route == "/api2/json/access/permissions":
-        return reply(200, {"/": {} if limited else {"Sys.Audit": 1, "VM.Audit": 1}})
+        scope = parse_qs(urlsplit(path).query).get("path", ["/"])[0]
+        return reply(200, {scope: {} if limited else {"Sys.Audit": 1, "VM.Audit": 1}})
     if limited and route in {"/api2/json/nodes", "/api2/json/access/users"}:
         return reply(403, message="Permission check failed (Sys.Audit)")
     if route == "/api2/json/nodes":

@@ -82,6 +82,8 @@ def build_redis_spec(args: Any) -> ModuleAuditSpec:
         continue_after_credential_error=exhaustive_credentials,
         fallback_to_anonymous_detect_record=exhaustive_credentials,
         credential_attempt_detail_fields=(
+            "credential_verification_status",
+            "credential_verification_reason",
             "key_count",
             "key_count_error",
             "server_implementation",

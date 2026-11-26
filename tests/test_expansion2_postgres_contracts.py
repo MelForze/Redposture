@@ -40,7 +40,7 @@ def test_malformed_data_rows_never_become_results(payload: bytes) -> None:
 def test_database_lists_skip_empty_names_but_keep_identifiers(monkeypatch: pytest.MonkeyPatch, helper: Any) -> None:
     query = Mock(return_value=([[], [None], ["  "], [" app "], ["Case DB"]], None))
     monkeypatch.setattr(pg, "_pg_query_rows", query)
-    assert helper(None) == (["app", "Case DB"], None)
+    assert helper(None) == (["  ", " app ", "Case DB"], "invalid database catalogue row")
     if helper is pg._pg_query_accessible_databases:
         assert "has_database_privilege(datname, 'CONNECT')" in query.call_args.args[1]
 
@@ -61,7 +61,10 @@ def test_table_inventory_discards_incomplete_rows_and_quotes_names(monkeypatch: 
             return_value=([[], ["public"], ["", "t"], ["s", None], ["public", "events"], ["Odd Schema", 'A"B']], None)
         ),
     )
-    assert pg._pg_query_readable_tables(None) == (["public.events", '"Odd Schema"."A""B"'], None)
+    assert pg._pg_query_readable_tables(None) == (
+        ["public.events", '"Odd Schema"."A""B"'],
+        "invalid table catalogue row",
+    )
 
 
 @pytest.mark.parametrize("table", ["", "a-b", "a..b", "a.b.c", '"unterminated', '""', ".events", "public.events;DROP"])

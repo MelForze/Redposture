@@ -106,6 +106,7 @@ def _allocation(ctx: Any, prior: dict[str, Any], output: dict[str, Any]) -> dict
     model = json_value(response)
     tasks = model.get("TaskStates") if isinstance(model, dict) else None
     if response.status != 200 or not isinstance(tasks, dict):
+        output["outcome_unknown"] = True
         raise ValueError(f"allocation unavailable: HTTP {response.status}")
     running = [name for name, state in tasks.items() if isinstance(state, dict) and state.get("State") == "running"]
     task = ctx.args.task

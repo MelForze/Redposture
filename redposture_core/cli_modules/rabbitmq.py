@@ -37,7 +37,7 @@ def configure_rabbitmq_parser(
     auth.add_argument(
         "--defcreds",
         action="store_true",
-        help="Check 16 default/weak credential pairs, including guest:guest; try every pair.",
+        help="Check 17 default/weak credential pairs, including guest:guest; try every pair.",
     )
     enum = parser.add_argument_group("Enumeration")
     enum.add_argument("--enum", action="store_true", help="Show all sections, including permissions and cluster nodes.")

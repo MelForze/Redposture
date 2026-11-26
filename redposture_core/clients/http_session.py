@@ -634,6 +634,8 @@ class HttpSessionPool:
         deadline: float | None = None,
         allow_cross_origin_redirects: bool = True,
         preserve_authorization_on_cross_origin: bool = False,
+        stream_response_body: bool = False,
+        follow_redirects_enabled: bool = True,
     ) -> HttpResponse:
         """Read one HTTP response without buffering it; never replay body chunks."""
         if self._closed:
@@ -688,8 +690,8 @@ class HttpSessionPool:
                     on_response(status, response_headers)
                 redirect = status in {301, 302, 303, 307, 308}
                 encoding = str(response.getheader("Content-Encoding") or "").strip().lower()
-                if 200 <= status < 300 and not redirect:
-                    if encoding not in {"", "identity"}:
+                if (200 <= status < 300 or stream_response_body) and not (redirect and follow_redirects_enabled):
+                    if not stream_response_body and encoding not in {"", "identity"}:
                         return HttpResponse(status, b"", response_headers, error="unsupported_content_encoding"), False
                     while True:
                         apply_deadline()
@@ -732,15 +734,19 @@ class HttpSessionPool:
                 result, _ = send_once(method_value, current_url, headers_value, body_value)
             return result
 
-        result = follow_redirects(
-            send,
-            method,
-            url,
-            headers=merge_custom_http_headers({"Accept-Encoding": "identity", **dict(headers or {})}),
-            body=body,
-            allow_cross_origin=allow_cross_origin_redirects,
-            preserve_authorization=preserve_authorization_on_cross_origin,
-        )
+        request_headers = merge_custom_http_headers({"Accept-Encoding": "identity", **dict(headers or {})})
+        if follow_redirects_enabled:
+            result = follow_redirects(
+                send,
+                method,
+                url,
+                headers=request_headers,
+                body=body,
+                allow_cross_origin=allow_cross_origin_redirects,
+                preserve_authorization=preserve_authorization_on_cross_origin,
+            )
+        else:
+            result = send(method, url, request_headers, body)
         pin_http_redirect_path(result, method=method)
         return result
 

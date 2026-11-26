@@ -10,7 +10,7 @@ from ...console import Console
 from ...detection_steps import with_async_http_detection
 from ...stage_runtime import run_basic_host_audit
 from ..token_api import build_plan, build_spec
-from . import actions, execution, policy, render
+from . import actions, completed_discovery, execution, policy, render
 
 
 def build_yarn_plan(args: Any) -> Any:
@@ -33,6 +33,14 @@ def build_yarn_spec(args: Any) -> Any:
         # An apps-list denial says nothing about nodes, metrics or the
         # explicitly requested allocation endpoint; report each independently.
         deep_gate=lambda rec: (rec.extra.get("is_yarn") is True, "confirmed ResourceManager"),
+        preserve_completed_frontier=bool(getattr(args, "discover", False)),
+        materialize_completed_data_checkpoint=(
+            completed_discovery.materialize_checkpoint if bool(getattr(args, "discover", False)) else None
+        ),
+        close_completed_data_checkpoint=(
+            completed_discovery.close_checkpoint if bool(getattr(args, "discover", False)) else None
+        ),
+        structured_output_redact_fields=(*spec.structured_output_redact_fields, completed_discovery.PRIVATE_CONTEXT),
     )
 
     return with_async_http_detection(spec, actions, api_prefixes=("/ws", "/cluster"))
@@ -40,7 +48,7 @@ def build_yarn_spec(args: Any) -> Any:
 
 def _data_record(ctx: Any, record: dict[str, Any]) -> dict[str, Any]:
     current = actions.data_record(ctx, record)
-    if getattr(ctx.args, "execute", None) is None:
+    if current.get("cancelled") is True or getattr(ctx.args, "execute", None) is None:
         return current
     return execution.collect(ctx, current, ctx.lifecycle_state)
 

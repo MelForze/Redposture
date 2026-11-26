@@ -109,6 +109,8 @@ def test_collect_deregisters_when_polling_fails(monkeypatch) -> None:
 def test_collect_caches_before_request_and_does_not_replay(monkeypatch) -> None:
     put = Mock(side_effect=OSError("write failed"))
     monkeypatch.setattr(execution.actions, "_consul_put_json", put)
+    cleanup = Mock(return_value=(204, None))
+    monkeypatch.setattr(execution.actions, "_consul_put_no_body", cleanup)
     state = _state()
 
     first = execution.collect(_ctx(), _record(), state)
@@ -116,3 +118,4 @@ def test_collect_caches_before_request_and_does_not_replay(monkeypatch) -> None:
 
     assert first["execution"] is second["execution"]
     assert put.call_count == 1
+    cleanup.assert_called_once()

@@ -112,7 +112,7 @@ def test_bucket_probe_is_not_sent_without_explicit_bucket():
 
 
 def test_debug_explains_every_probe_without_echoing_secrets_or_control_sequences():
-    pool = Gateway(account=b"<html>reader-secret\n\x1b[31m upstream failure</html>" + b"x" * 3000)
+    pool = Gateway(account=b"<html>reader-secret\n\x1b[31m upstream failure</html>" + b"x" * 3000 + b" FULL_BODY_TAIL")
     messages: list[str] = []
     result = actions.verify_credential(client(pool), debug_emit=messages.append)
     assert result.state == "verification_unavailable"
@@ -121,7 +121,7 @@ def test_debug_explains_every_probe_without_echoing_secrets_or_control_sequences
     assert all("verdict=verification_unavailable" in line for line in messages)
     assert any("probe=account_info" in line and "body=" in line for line in messages)
     assert all("reader-secret" not in line and "\n" not in line and "\x1b" not in line for line in messages)
-    assert max(map(len, messages)) < 1000
+    assert any("FULL_BODY_TAIL" in line for line in messages)
 
 
 def test_auth_hook_passes_bucket_and_debug_callback(monkeypatch):
@@ -187,10 +187,26 @@ def test_no_extra_verifier_requests_after_decisive_s3_response():
     class SignedS3Gateway(Gateway):
         def request(self, method, url, *, headers, **kwargs):
             response = super().request(method, url, headers=headers, **kwargs)
-            response.status = 200
-            response.body = b"<ListAllMyBucketsResult><Buckets/></ListAllMyBucketsResult>"
+            parsed = urlsplit(url)
+            expected = sign_request(
+                method=method,
+                host="localhost:9000",
+                path=parsed.path,
+                query=parsed.query,
+                payload_hash=EMPTY_PAYLOAD_HASH,
+                access_key="reader",
+                secret_key="reader-secret",
+                timestamp=datetime.strptime(headers["x-amz-date"], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc),
+            )
+            if headers["Authorization"] == expected["Authorization"]:
+                response.status = 200
+                response.body = b"<ListAllMyBucketsResult><Buckets/></ListAllMyBucketsResult>"
+            else:
+                response.status = 403
+                response.body = b"<Error><Code>SignatureDoesNotMatch</Code></Error>"
             return response
 
     pool = SignedS3Gateway(account=ACCOUNT, location=True)
     assert actions.verify_credential(client(pool), known_bucket="private").state == "valid"
-    assert len(pool.calls) == 1
+    assert len(pool.calls) == 2  # Root plus its read-only bad-signature control, no fallback.
+    assert all(urlsplit(url).path == "/edge/storage/" for _, url, _ in pool.calls)

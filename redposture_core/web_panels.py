@@ -16,7 +16,6 @@ import threading
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
 
@@ -33,6 +32,7 @@ from .rendering import (
     BooleanColorRule,
     CountColorRule,
     RegexColorRule,
+    format_count_value,
     render_colored_marker_line,
     render_tagged_detail_line,
 )
@@ -167,6 +167,52 @@ def _json(response: HttpResponse) -> Any:
         return response.json()
     except (ValueError, UnicodeError):
         return None
+
+
+def _anonymous_api_catalogue_proof(product: str, response: HttpResponse) -> tuple[bool | None, str | None]:
+    """Prove this anonymous API read, not access to the entire UI/backend.
+
+    A valid empty catalogue is a read; an error page is not. Completed valid
+    rows retain that scoped proof if the rest of the model is malformed. The
+    caller records the partial cause without turning those rows into a denial.
+    """
+    value = _json(response)
+    metadata_ok = True
+    if product == "opensearch_dashboards":
+        rows = value.get("saved_objects") if isinstance(value, dict) else None
+        total = value.get("total") if isinstance(value, dict) else None
+        metadata_ok = type(total) is int and total >= 0
+    else:
+        rows = value
+
+    def text(row: dict[str, Any], field: str) -> bool:
+        return isinstance(row.get(field), str) and bool(row[field])
+
+    def valid(row: Any) -> bool:
+        if not isinstance(row, dict) or not text(row, "id"):
+            return False
+        if product == "opensearch_dashboards":
+            return text(row, "type") and isinstance(row.get("attributes"), dict)
+        if product == "redis_insight":
+            return text(row, "name") or (
+                text(row, "host") and type(row.get("port")) is int and 0 < row["port"] <= 65535
+            )
+        return text(row, "name")
+
+    root_error = isinstance(value, dict) and (
+        bool(value.get("error")) or type(value.get("statusCode")) is int and value["statusCode"] >= 400
+    )
+    good = sum(valid(row) for row in rows) if isinstance(rows, list) else 0
+    if response.status == 200 and isinstance(rows, list) and not root_error:
+        if metadata_ok and good == len(rows):
+            return True, None
+        read = True if good else None
+        reason = f"incomplete API catalogue model: valid_rows={good}, rows={len(rows)}, metadata_valid={metadata_ok}"
+    else:
+        read = None
+        reason = "anonymous API response unavailable or does not match the product catalogue model"
+    detail = json.dumps({"status": response.status, "reason": reason, "body": response.text}, ensure_ascii=False)
+    return read, "Anonymous API verification incomplete: " + detail
 
 
 def _get(
@@ -396,6 +442,8 @@ def close_panel_http(state: Any) -> None:
         pool = getattr(state, "_panel_http", None)
         try:
             state._panel_http_closed = True
+            if hasattr(state, "_panel_identity_controls"):
+                state._panel_identity_controls = None
         except (AttributeError, TypeError):
             pass
         if pool is not None:
@@ -473,6 +521,29 @@ def panel_requests(module: str, ctx: Any, *, report_failure: bool = False) -> An
                 probe_path = f"/db/{quote(databases[0], safe='')}/"
         access = yield (base, probe_path)
         auth_required = False if access.status == 200 else True if access.status in {401, 403} else None
+        auth_probe_error = _incomplete_panel_response_reason(access)
+        if auth_probe_error:
+            auth_required = None
+        if (
+            product in {"kibana", "opensearch_dashboards", "redis_insight"}
+            and not auth_probe_error
+            and access.status not in {401, 403}
+        ):
+            api_read, auth_probe_error = _anonymous_api_catalogue_proof(product, access)
+            auth_required = False if api_read is True else None
+        if product == "minio_console" and access.status == 200 and not auth_probe_error:
+            bucket_model = _json(access)
+            buckets = bucket_model.get("buckets") if isinstance(bucket_model, dict) else None
+            if not isinstance(buckets, list) or any(
+                not isinstance(bucket, dict)
+                or not isinstance(bucket.get("name") or bucket.get("Name"), str)
+                or not str(bucket.get("name") or bucket.get("Name")).strip()
+                for bucket in buckets
+            ):
+                auth_required = None
+                auth_probe_error = (
+                    "MinIO Console bucket verification unavailable: expected buckets array with named entries"
+                )
         if product == "portainer" and access.status == 200:
             environments = _json(access)
             if not isinstance(environments, list) or any(
@@ -498,10 +569,32 @@ def panel_requests(module: str, ctx: Any, *, report_failure: bool = False) -> An
             if table_paths:
                 probe_path = sorted(table_paths)[0]
                 table = yield (base, probe_path + "?limit=1")
-                anonymous_read = table.status == 200 and isinstance(_json(table), list)
-                auth_required = False if anonymous_read else True if table.status in {401, 403} else None
-        if product == "pgadmin" and access.status == 200:
-            auth_required = urlsplit(access.final_url or "").path != urlsplit(base + "/browser/").path
+                auth_probe_error = _incomplete_panel_response_reason(table)
+                anonymous_read = None if auth_probe_error else table.status == 200 and isinstance(_json(table), list)
+                auth_required = (
+                    None
+                    if auth_probe_error
+                    else False
+                    if anonymous_read
+                    else True
+                    if table.status in {401, 403}
+                    else None
+                )
+        if product == "pgadmin" and access.status == 200 and not auth_probe_error:
+            # A 200 from the browser route is not evidence that its data UI is
+            # anonymously available; reverse proxies can serve a generic page.
+            # Require pgAdmin's own browser bootstrap marker before treating
+            # the route as an anonymous UI response.
+            browser_body = access.text[:32768]
+            if urlsplit(access.final_url or "").path != urlsplit(base + "/browser/").path:
+                auth_required = True
+            elif "pgadmin.browser" in browser_body and "login_user" not in browser_body:
+                auth_required = False
+            else:
+                auth_required = None
+        debug_emit = getattr(ctx, "debug_emit", None)
+        if auth_probe_error and callable(debug_emit):
+            debug_emit(f"{product} anonymous {probe_path}: {auth_probe_error}")
         return {
             "host": str(ctx.host),
             "port": int(ctx.port),
@@ -524,6 +617,7 @@ def panel_requests(module: str, ctx: Any, *, report_failure: bool = False) -> An
                 "inventory": {},
                 "credential_probe_path": probe_path if product == "mongo_express" else None,
                 "anonymous_read": anonymous_read,
+                **({"auth_probe_error": auth_probe_error} if auth_probe_error else {}),
             },
             "version": version,
             "is_ui": True,
@@ -763,7 +857,19 @@ def _pgadmin_view_rows(
             pass
 
 
+def _incomplete_panel_response_reason(response: HttpResponse) -> str | None:
+    if response.error or response.truncated:
+        return (
+            f"HTTP response unavailable (status:{response.status}, truncated:{response.truncated}): "
+            f"{response.error or 'incomplete HTTP response'}"
+        )
+    return None
+
+
 def _response_status(response: HttpResponse) -> dict[str, str]:
+    incomplete = _incomplete_panel_response_reason(response)
+    if incomplete:
+        return {"status": "unavailable", "error": incomplete}
     if response.status in {401, 403}:
         return {"status": "access_denied"}
     return {"status": "unavailable"}
@@ -803,14 +909,11 @@ def _mongo_page_size_and_count(source: str) -> tuple[int, int] | None:
 
 
 def _write_ui_object(bucket: str, key: str, body: bytes, *, endpoint: str = "unknown") -> str | None:
-    """Preserve endpoint/object identity and existing downloads."""
-    from .download_paths import identity_component, write_unique_file
+    """Use the same guarded object tree as native MinIO downloads."""
+    from .download_paths import write_object_download
 
-    destination = (
-        Path("minio-downloads") / identity_component(endpoint) / identity_component(bucket) / identity_component(key)
-    )
     try:
-        return write_unique_file(str(destination), body)
+        return write_object_download(endpoint, bucket, key, body)
     except OSError:
         return None
 
@@ -940,6 +1043,61 @@ def _auth_result(record: dict[str, Any], state: str, *, proof: str, cookie: str 
     return result
 
 
+def _minio_console_unverified(
+    ctx: Any,
+    record: dict[str, Any],
+    response: HttpResponse,
+    *,
+    phase: str,
+    reason: str,
+) -> dict[str, Any]:
+    # Console can collapse upstream/policy failures into an opaque login
+    # denial. Preserve the full cause without claiming that the secret failed.
+    proof = "MinIO Console verification unavailable: " + json.dumps(
+        {
+            "phase": phase,
+            "status": response.status,
+            "reason": reason,
+            "error": response.error,
+            "truncated": response.truncated,
+            "body": response.text,
+        },
+        ensure_ascii=False,
+    )
+    emit = getattr(ctx, "debug_emit", None)
+    if callable(emit):
+        emit(proof)
+    return _auth_result(record, "unverified", proof=proof)
+
+
+def _ui_wrong_secret_control(
+    ctx: Any, pool: Any, base: str, product: str, path: str, username: str, password: str, headers: dict[str, str]
+) -> HttpResponse:
+    """Make one independent identity request per target and UI user."""
+    owner = getattr(ctx, "lifecycle_state", None)
+    if owner is None:
+        owner = ctx
+    with _PANEL_POOL_LOCK:
+        cache = getattr(owner, "_panel_identity_controls", None)
+        lock = getattr(owner, "_panel_identity_control_lock", None)
+        if cache is None or lock is None:
+            cache = {}
+            lock = threading.Lock()
+            try:
+                owner._panel_identity_controls = cache
+                owner._panel_identity_control_lock = lock
+            except (AttributeError, TypeError):
+                pass
+    key = (base, product, path, username)
+    with lock:
+        if key not in cache:
+            wrong_password = secrets.token_urlsafe(32)
+            if wrong_password == password:
+                wrong_password += "-control"
+            cache[key] = _get(pool, base, path, headers={**headers, "Authorization": _basic(username, wrong_password)})
+        return cache[key]
+
+
 def authenticate_panel(ctx: Any, record: dict[str, Any]) -> dict[str, Any]:
     product = str(record.get("ui_product") or "")
     base = str((record.get("ui") or {}).get("endpoint") or "")
@@ -959,6 +1117,13 @@ def authenticate_panel(ctx: Any, record: dict[str, Any]) -> dict[str, Any]:
             )
             if _blocked(response):
                 return _auth_result(record, "rate_limited", proof="Portainer blocked login")
+            if response.error or response.truncated:
+                return _auth_result(
+                    record,
+                    "unverified",
+                    proof=f"Portainer login response unavailable (status:{response.status}, "
+                    f"truncated:{response.truncated}): {response.error or 'incomplete HTTP response'}",
+                )
             if response.status in {401, 403} or (
                 response.status == 422 and "invalid credentials" in response.text[:4096].lower()
             ):
@@ -971,6 +1136,13 @@ def authenticate_panel(ctx: Any, record: dict[str, Any]) -> dict[str, Any]:
                 who = _get(pool, base, "/api/users/me", headers={"Authorization": f"Bearer {token}"})
                 if _blocked(who):
                     return _auth_result(record, "rate_limited", proof="Portainer blocked identity verification")
+                if who.error or who.truncated:
+                    return _auth_result(
+                        record,
+                        "unverified",
+                        proof=f"Portainer identity response unavailable (status:{who.status}, "
+                        f"truncated:{who.truncated}): {who.error or 'incomplete HTTP response'}",
+                    )
                 info = _json(who)
                 if _portainer_identity(info) and info.get("Username") == username:
                     result = _auth_result(record, "valid", proof="Portainer identity endpoint")
@@ -990,6 +1162,28 @@ def authenticate_panel(ctx: Any, record: dict[str, Any]) -> dict[str, Any]:
                 if anonymous.status == 401:
                     return _auth_result(record, "valid", proof="mongo-express protected route")
         elif product in {"kibana", "opensearch_dashboards"}:
+
+            def unverified_identity(
+                response: HttpResponse, reason: str, *, state: str = "unverified"
+            ) -> dict[str, Any]:
+                proof = (
+                    reason
+                    + ": "
+                    + json.dumps(
+                        {
+                            "status": response.status,
+                            "error": response.error,
+                            "truncated": response.truncated,
+                            "body": response.text,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                emit = getattr(ctx, "debug_emit", None)
+                if callable(emit):
+                    emit(proof)
+                return _auth_result(record, state, proof=proof)
+
             path = "/api/security/v1/me" if product == "kibana" else "/api/v1/configuration/account"
             headers = {"Authorization": _basic(username, password)}
             if product == "kibana":
@@ -997,13 +1191,67 @@ def authenticate_panel(ctx: Any, record: dict[str, Any]) -> dict[str, Any]:
             else:
                 headers["osd-xsrf"] = "true"
             response = _get(pool, base, path, headers=headers)
+            if response.error or response.truncated:
+                return unverified_identity(
+                    response,
+                    "UI identity response incomplete",
+                    state="rate_limited" if response.status == 429 else "unverified",
+                )
             if _blocked(response):
-                return _auth_result(record, "rate_limited", proof="UI blocked login")
+                return unverified_identity(response, "UI blocked login", state="rate_limited")
             info = _json(response)
             identity = info.get("data") if isinstance(info, dict) and isinstance(info.get("data"), dict) else info
             if isinstance(identity, dict) and (
                 identity.get("username") == username or identity.get("user_name") == username
             ):
+                # Some gateways expose a current-user-shaped response without
+                # honoring Authorization.  A matching identity alone then
+                # proves the public endpoint, not this credential pair.
+                anonymous_response = _get(pool, base, path)
+                anonymous_info = _json(anonymous_response)
+                anonymous_identity = (
+                    anonymous_info.get("data")
+                    if isinstance(anonymous_info, dict) and isinstance(anonymous_info.get("data"), dict)
+                    else anonymous_info
+                )
+                if isinstance(anonymous_identity, dict) and (
+                    anonymous_identity.get("username") == username or anonymous_identity.get("user_name") == username
+                ):
+                    return unverified_identity(anonymous_response, "identity endpoint returned same user anonymously")
+                anonymous_name = (
+                    anonymous_identity.get("username") or anonymous_identity.get("user_name")
+                    if isinstance(anonymous_identity, dict)
+                    else None
+                )
+                protected = (
+                    anonymous_response.status in {401, 403}
+                    and not anonymous_response.error
+                    and not anonymous_response.truncated
+                )
+                if not protected and not (isinstance(anonymous_name, str) and anonymous_name.strip()):
+                    return unverified_identity(anonymous_response, "UI identity comparison unavailable")
+                control = _ui_wrong_secret_control(ctx, pool, base, product, path, username, password, headers)
+                control_info = _json(control)
+                control_identity = (
+                    control_info.get("data")
+                    if isinstance(control_info, dict) and isinstance(control_info.get("data"), dict)
+                    else control_info
+                )
+                control_name = (
+                    control_identity.get("username") or control_identity.get("user_name")
+                    if isinstance(control_identity, dict)
+                    else None
+                )
+                control_rejected = control.status in {401, 403} and not control.error and not control.truncated
+                control_changed_identity = (
+                    isinstance(control_name, str) and bool(control_name.strip()) and control_name != username
+                )
+                if not control_rejected and not control_changed_identity:
+                    return unverified_identity(
+                        control,
+                        "UI wrong-secret control did not reject the input",
+                        state="rate_limited" if control.status == 429 else "unverified",
+                    )
                 result = _auth_result(record, "valid", proof="UI identity endpoint")
                 result["ui"]["session_authorization"] = headers["Authorization"]
                 status_response = _get(pool, base, "/api/status", headers=headers)
@@ -1022,6 +1270,7 @@ def authenticate_panel(ctx: Any, record: dict[str, Any]) -> dict[str, Any]:
                 or "authentication exception" in response.text[:4096].lower()
             ):
                 return _auth_result(record, "invalid", proof="UI Basic rejected")
+            return unverified_identity(response, "UI identity request unavailable")
         elif product == "pgadmin":
             login = _get(pool, base, "/login")
             csrf = _CSRF.search(login.text) or _PGADMIN_CSRF.search(login.text)
@@ -1063,16 +1312,29 @@ def authenticate_panel(ctx: Any, record: dict[str, Any]) -> dict[str, Any]:
                 json.dumps({"accessKey": username, "secretKey": password}).encode(),
                 {"Content-Type": "application/json"},
             )
+            incomplete = _incomplete_panel_response_reason(response)
+            if incomplete:
+                return _minio_console_unverified(ctx, record, response, phase="login", reason=incomplete)
             if _blocked(response):
                 return _auth_result(record, "rate_limited", proof="MinIO Console blocked login")
+            # A cookie on a failed login is not authentication proof, even if
+            # an unrelated/catch-all session response later looks successful.
+            if not 200 <= response.status < 300:
+                return _minio_console_unverified(
+                    ctx, record, response, phase="login", reason="login did not establish a credential-specific verdict"
+                )
             cookie = _cookie(response)
             if cookie:
                 session_response = _get(pool, base, "/api/v1/session", headers={"Cookie": cookie})
                 info = _json(session_response)
                 if isinstance(info, dict) and (info.get("status") == "ok" or info.get("accessKey") == username):
                     return _auth_result(record, "valid", proof="MinIO Console session", cookie=cookie)
-            if response.status in {401, 403}:
-                return _auth_result(record, "invalid", proof="MinIO Console rejected login")
+                return _minio_console_unverified(
+                    ctx, record, session_response, phase="session", reason="no completed authenticated session proof"
+                )
+            return _minio_console_unverified(
+                ctx, record, response, phase="login", reason="login returned no session cookie"
+            )
         elif product == "redis_insight":
             # Redis Insight has no product login. A verified proxy Basic
             # challenge is reported separately from Redis AUTH.
@@ -1122,6 +1384,13 @@ def authenticate_portainer_token(ctx: Any, record: dict[str, Any], token: str) -
         response = _get(pool, base, "/api/users/me", headers=headers)
         if _blocked(response):
             return _auth_result(record, "rate_limited", proof="Portainer blocked token verification")
+        if response.error or response.truncated:
+            return _auth_result(
+                record,
+                "unverified",
+                proof=f"Portainer token identity response unavailable (status:{response.status}, "
+                f"truncated:{response.truncated}): {response.error or 'incomplete HTTP response'}",
+            )
         if response.status in {401, 403}:
             return _auth_result(record, "invalid", proof="Portainer rejected token")
         identity = _json(response)
@@ -2515,6 +2784,20 @@ def enumerate_panel(ctx: Any, record: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def _is_panel_inventory_count(key: str) -> bool:
+    return key.startswith("show_") or key in {"connections", "environments", "servers"}
+
+
+def _panel_inventory_count_text(key: str, section: dict[str, Any]) -> str:
+    value = section.get("count")
+    if not _is_panel_inventory_count(key):
+        return str(value)
+    partial = bool(section.get("partial"))
+    if partial and type(value) is int and value == 0:
+        value = None
+    return format_count_value(value, state="partial" if partial else None)
+
+
 def _render_grouped_panel_inventory(prefix: str, product: str, inventory: dict[str, Any]) -> tuple[list[str], set[str]]:
     """Keep UI object values beside their listed resource without changing JSON."""
     hierarchy = {
@@ -2563,7 +2846,8 @@ def _render_grouped_panel_inventory(prefix: str, product: str, inventory: dict[s
         if key is None or key not in consumed:
             continue
         section = inventory[key]
-        lines.append(f"{prefix} [*] {key.replace('_', ' ').title()} Enumeration (count:{section.get('count', 0)})")
+        count = _panel_inventory_count_text(key, section)
+        lines.append(f"{prefix} [*] {key.replace('_', ' ').title()} Enumeration (count:{count})")
 
     child_items = [str(item) for item in child["items"][:200]]
     emitted_children: set[int] = set()
@@ -2708,22 +2992,20 @@ def render_panel(record: dict[str, Any], label: str, *, include_discovery_findin
         if state in {"rate_limited", "account_locked", "captcha"}:
             blocked = True
             continue
+        minio_unverified = product == "minio_console" and state in {"unverified", "verification_unavailable"}
         if (
             user is None
             or password is None
-            or state
-            not in {
-                "valid",
-                "invalid",
-                "valid_credentials",
-                "invalid_credentials",
-            }
+            or (state not in {"valid", "invalid", "valid_credentials", "invalid_credentials"} and not minio_unverified)
         ):
             continue
         key = str(user), str(password)
         if key in shown:
             continue
         shown.add(key)
+        if minio_unverified:
+            lines.append(f"{prefix} [*] {user}:{password} (unverified:Console login unavailable) (UI)")
+            continue
         marker = "[+]" if state in {"valid", "valid_credentials"} else "[-]"
         lines.append(f"{prefix} {marker} {user}:{password} (UI)")
     if blocked:
@@ -2734,8 +3016,11 @@ def render_panel(record: dict[str, Any], label: str, *, include_discovery_findin
     for key, value in inventory.items():
         if key in grouped_keys:
             continue
-        if isinstance(value, dict) and isinstance(value.get("count"), int):
-            lines.append(f"{prefix} [*] {key.replace('_', ' ').title()} Enumeration (count:{value['count']})")
+        if isinstance(value, dict) and (
+            isinstance(value.get("count"), int) or (_is_panel_inventory_count(key) and "count" in value)
+        ):
+            count = _panel_inventory_count_text(key, value)
+            lines.append(f"{prefix} [*] {key.replace('_', ' ').title()} Enumeration (count:{count})")
             items = value.get("items", [])
             if key == "dump" and isinstance(value.get("records"), list):
                 records = value["records"]
@@ -2821,13 +3106,20 @@ def colorize_panel_line(console: Any, line: str, label: str) -> bool:
         console,
         line,
         tag=label,
+        include_auth_required=False,
         regexes=(
             RegexColorRule(r"\(version:unknown\)", "orange"),
             RegexColorRule(r"\(rce:unknown\)", "orange"),
             RegexColorRule(r"coverage:partial", "orange"),
             RegexColorRule(r"\(reason:[^)]+\)", "orange"),
+            RegexColorRule(r"unverified:Console login unavailable", "orange"),
         ),
-        booleans=(BooleanColorRule("rce", true_color="true_red", false_color="bright_green"),),
+        booleans=(
+            BooleanColorRule(
+                "auth required", true_color="bright_green", false_color="true_red", unknown_color="orange"
+            ),
+            BooleanColorRule("rce", true_color="true_red", false_color="bright_green"),
+        ),
         counts=(CountColorRule("count", "true_red", unknown_color="orange", zero_color="bright_green"),),
         extra_spans=credential_spans,
     )

@@ -3,10 +3,23 @@
     "anonymous": "denied",
     "anonymous_endpoints": [],
     "api_endpoint": "http://localhost:15672",
+    "attempted_credentials": [
+      {
+        "credential_error": "whoami HTTP 401; {\"error\":\"not_authorised\",\"reason\":\"Not management user\"}",
+        "credential_http_status": 401,
+        "credential_state": "denied",
+        "error": null,
+        "password": "Publish-Lab-2026!",
+        "source": "provided",
+        "status": "detected",
+        "username": "orders_api"
+      }
+    ],
     "auth_required": true,
-    "credential_error": null,
+    "credential_error": "whoami HTTP 401; {\"error\":\"not_authorised\",\"reason\":\"Not management user\"}",
     "credential_http_status": 401,
-    "credential_state": "rejected",
+    "credential_password": "Publish-Lab-2026!",
+    "credential_state": "denied",
     "credential_type": "basic",
     "credential_username": "orders_api",
     "credential_verification_status": "available",
@@ -24,7 +37,7 @@
     "is_rabbitmq": true,
     "module": "rabbitmq",
     "port": 15672,
-    "provided_credentials_ok": false,
+    "provided_credentials_ok": null,
     "service": "rabbitmq",
     "stages": [
       {

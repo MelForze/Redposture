@@ -1048,10 +1048,8 @@ def _validate_opensearch_defcreds_contract(rows: list[dict[str, str]]) -> None:
         if not isinstance(attempts, list) or not all(isinstance(attempt, dict) for attempt in attempts):
             raise SystemExit("OpenSearch defcreds contract has invalid attempted_credentials")
         pairs = [(str(attempt.get("username") or ""), str(attempt.get("password") or "")) for attempt in attempts]
-        if [username for username, _password in pairs] != [
-            username for username, _password in _OPENSEARCH_DEFAULT_CREDENTIALS
-        ] or any(password != "<redacted>" for _username, password in pairs):
-            raise SystemExit(f"OpenSearch defcreds order or redaction mismatch: {pairs!r}")
+        if pairs != sorted(_OPENSEARCH_DEFAULT_CREDENTIALS):
+            raise SystemExit(f"OpenSearch defcreds input pair/order mismatch: {pairs!r}")
         for index, attempt in enumerate(attempts):
             is_winner = index == _OPENSEARCH_DEFAULT_CREDENTIALS.index(("logstash", "logstash"))
             expected_status = "weak_default_creds" if is_winner else "auth_required"
@@ -3095,6 +3093,73 @@ def _normalize_string_value(value: str, *, out_dir: Path | None = None) -> str:
     return value
 
 
+def _normalize_minio_diagnostics(payload: dict[str, Any]) -> dict[str, Any]:
+    """Normalize only volatile bytes/IDs in owned MinIO diagnostic carriers."""
+
+    def evidence_row(row: dict[str, Any]) -> dict[str, Any]:
+        evidence = row.get("admin_evidence")
+        if not isinstance(evidence, dict) or evidence.get("list_users") != "unknown":
+            return row
+        diagnostics = evidence.get("diagnostics")
+        if not isinstance(diagnostics, dict):
+            return row
+        users = diagnostics.get("list_users")
+        if not (
+            isinstance(users, dict)
+            and users.get("http_status") == 200
+            and users.get("truncated") is False
+            and isinstance(users.get("body_base64"), str)
+        ):
+            return row
+        return {
+            **row,
+            "admin_evidence": {
+                **evidence,
+                "diagnostics": {
+                    **diagnostics,
+                    "list_users": {key: value for key, value in users.items() if key != "body_base64"},
+                },
+            },
+        }
+
+    def actor_row(row: Any) -> Any:
+        if not isinstance(row, dict):
+            return row
+        result = evidence_row(row)
+        reason = result.get("credential_verification_reason")
+        if (
+            result.get("credential_state") in {"verification_unavailable", "transient_failure"}
+            and isinstance(reason, str)
+            and reason.startswith("MinIO credential verification ")
+        ):
+            # S3 request IDs vary per reply in both XML and JSON error bodies.
+            # Captured JSON bodies may themselves be JSON-escaped in debug
+            # text. Keep the complete error code, message and all other data.
+            reason = re.sub(
+                r"(<RequestId>)[0-9a-f]{16}(</RequestId>)",
+                r"\g<1><REQUEST_ID>\g<2>",
+                reason,
+                flags=re.IGNORECASE,
+            )
+            reason = re.sub(
+                r'((?:\\*")RequestId(?:\\*")\s*:\s*(?:\\*"))[0-9a-f]{16}((?:\\*"))',
+                r"\g<1><REQUEST_ID>\g<2>",
+                reason,
+                flags=re.IGNORECASE,
+            )
+            result = {**result, "credential_verification_reason": reason}
+        capability = result.get("credential_capabilities")
+        if isinstance(capability, dict):
+            result = {**result, "credential_capabilities": evidence_row(capability)}
+        return result
+
+    result = actor_row(payload)
+    for field in ("attempted_credentials", "credential_attempts"):
+        if isinstance(result.get(field), list):
+            result = {**result, field: [actor_row(row) for row in result[field]]}
+    return result
+
+
 def _normalize_for_golden(
     payload: Any,
     *,
@@ -3107,6 +3172,11 @@ def _normalize_for_golden(
     (paths, timestamps) so the golden diff catches semantic regressions only."""
     if isinstance(payload, dict):
         effective_module = str(payload.get("module") or module or "").strip() or None
+        if effective_module == "minio" and parent_key is None and payload.get("is_minio") is True:
+            # Runtime/debug retain the full opaque response. Only its random
+            # cipher bytes are volatile; status, cause and incomplete flags
+            # remain strict, including each credential actor's own evidence.
+            payload = _normalize_minio_diagnostics(payload)
         if effective_module == "kafka" and parent_key is None and payload.get("is_kafka") is True:
             # Only generated runtime probe names are volatile. Never redact
             # booleans/cleanup/errors, user topics, or discovery payloads.

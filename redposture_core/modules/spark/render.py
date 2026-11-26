@@ -6,9 +6,15 @@ import json
 from typing import Any
 
 from ...discovery_rendering import discovery_color_spans
-from ...rendering import BooleanColorRule, RegexColorRule, render_colored_marker_line, render_tagged_detail_line
+from ...rendering import (
+    BooleanColorRule,
+    CountColorRule,
+    RegexColorRule,
+    render_colored_marker_line,
+    render_tagged_detail_line,
+)
 from ..execution_api import render as render_execution
-from ..token_render import aligned_line, detect, prefix
+from ..token_render import aligned_line, detect, inventory_count, prefix
 
 
 def _format_detect_record(record: dict[str, Any], output_format: str) -> str:
@@ -30,10 +36,13 @@ def _format_inventory_records(record: dict[str, Any], output_format: str) -> lis
         if name not in (record.get("inventory_requested") or []):
             continue
         rows = record.get(name)
-        count = len(rows) if isinstance(rows, list) else "unknown"
-        lines.append(
-            f"{pre} [*] {name.title()} Enumeration (access:{record.get(name + '_access', 'unknown')}) ({name}:{count})"
+        access = record.get(name + "_access", "unknown")
+        count = inventory_count(
+            rows if isinstance(rows, list) else None,
+            allowed=access == "allowed",
+            partial=bool(record.get(name + "_partial")),
         )
+        lines.append(f"{pre} [*] {name.title()} Enumeration (access:{access}) ({name}:{count})")
         if isinstance(rows, list):
             for row in rows:
                 lines.append(f"{pre} [+] {name[:-1].title()} {json.dumps(row, ensure_ascii=False)}")
@@ -65,9 +74,13 @@ def _render_colored_spark_line(console: Any, line: str) -> bool:
             BooleanColorRule("auth required", true_color="bright_green", false_color="true_red"),
             BooleanColorRule("parser reachable", true_color="true_red", false_color="bright_green"),
         ),
+        counts=tuple(
+            CountColorRule(name, "true_red", unknown_color="orange", zero_color="bright_green")
+            for name in ("workers", "apps")
+        ),
         regexes=(
-            RegexColorRule(r"\((?:workers|apps|findings):0\)", "bright_green"),
-            RegexColorRule(r"\((?:workers|apps|findings):[1-9]\d*\)", "true_red"),
+            RegexColorRule(r"\(findings:0\)", "bright_green"),
+            RegexColorRule(r"\(findings:[1-9]\d*\)", "true_red"),
             RegexColorRule(r"\(access:allowed\)", "true_red"),
             RegexColorRule(r"\(access:denied\)", "bright_green"),
             RegexColorRule(r"\(access:(?:unknown|unverified|unavailable|rate_limited)\)", "orange"),

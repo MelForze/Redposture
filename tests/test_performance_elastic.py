@@ -182,6 +182,29 @@ def test_partial_or_corrupted_evidence_cannot_pass(actual_auth, fault):
     assert wire_http_pair_record(record, wire, module="elastic")[1] is not None
 
 
+@pytest.mark.parametrize(
+    "fault", ["missing", "anonymous-auth", "same-secret", "other-user", "accepted-control", "generic401"]
+)
+def test_secret_controls_have_independent_wire_proof(actual_auth, fault):
+    record, wire, _ = actual_auth()
+    controls = [c for c in wire["calls"] if c["path"] == "/_security/_authenticate"][1:]
+    assert len(controls) == 2
+    if fault == "missing":
+        wire["calls"].remove(controls[1])
+    elif fault == "anonymous-auth":
+        controls[0]["auth_present"] = True
+    elif fault == "same-secret":
+        controls[1]["password"] = PAIR[1]
+    elif fault == "other-user":
+        controls[1]["username"] = "other"
+    elif fault == "accepted-control":
+        controls[1]["status"] = 200
+    else:
+        controls[1]["response_body"] = '{"error":"gateway denied"}'
+        controls[1]["response_sha256"] = hashlib.sha256(controls[1]["response_body"].encode()).hexdigest()
+    assert wire_http_pair_record(record, wire, module="elastic")[1] is not None
+
+
 def test_receipt_memory_is_bounded_and_pop_releases_bodies():
     ledger = ElasticWireLedger(body_limit=30)
     raw = b"HTTP/1.1 401 Unauthorized\r\n\r\n{}"

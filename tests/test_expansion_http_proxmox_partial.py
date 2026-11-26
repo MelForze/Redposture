@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -23,7 +24,8 @@ def test_proxmox_denied_access_root_keeps_independent_users_inventory(monkeypatc
                 None,
             )
         if path.startswith("/access/permissions"):
-            return 200, b'{"data":{"/":{"Sys.Audit":1,"VM.Audit":1}}}', {}, None
+            scope = parse_qs(urlsplit(path).query)["path"][0]
+            return 200, json.dumps({"data": {scope: {"Sys.Audit": 1, "VM.Audit": 1}}}).encode(), {}, None
         assert path == "/access/users"
         return 200, b'{"data":[{"userid":"read-only@pve"}]}', {}, None
 
@@ -32,7 +34,13 @@ def test_proxmox_denied_access_root_keeps_independent_users_inventory(monkeypatc
     assert result["is_proxmox"] is True and result["status"] == "insufficient_privileges"
     assert result["users"] == ["read-only@pve"] and result["users_error"] is None
     assert result["cap_read"] is True and result["cap_adduser"] is False
-    assert paths == ["/access", "/access/permissions?path=/", "/access/users"]
+    assert paths == [
+        "/access",
+        "/access/permissions?path=/",
+        "/access/permissions?path=%2Faccess%2Frealm%2Fpve",
+        "/access/permissions?path=%2Faccess%2Fgroups",
+        "/access/users",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -55,7 +63,7 @@ def test_proxmox_independent_inventory_faults_do_not_erase_access_success(
         if fault == surface + "_status":
             return 503, b"{}", {}, None
         data: Any = (
-            {"/": {"Sys.Audit": 1}}
+            {parse_qs(urlsplit(path).query)["path"][0]: {"Sys.Audit": 1}}
             if surface == "permission"
             else [{"userid": "alice@pve"}]
             if surface == "users"
@@ -72,7 +80,14 @@ def test_proxmox_independent_inventory_faults_do_not_erase_access_success(
     else:
         assert result["users"] == ["alice@pve"] and result["users_error"] is None
     if fault == "nodes_status":
-        assert result["nodes"] == [] and result["nodes_error"] == "unexpected HTTP 503 from /nodes"
+        assert result["nodes"] is None and result["nodes_error"] == "unexpected HTTP 503 from /nodes"
     else:
         assert result["nodes"] == ["pve-a"] and result["nodes_error"] is None
-    assert paths == ["/access", "/access/permissions?path=/", "/access/users", "/nodes"]
+    assert paths == [
+        "/access",
+        "/access/permissions?path=/",
+        "/access/permissions?path=%2Faccess%2Frealm%2Fpve",
+        "/access/permissions?path=%2Faccess%2Fgroups",
+        "/access/users",
+        "/nodes",
+    ]

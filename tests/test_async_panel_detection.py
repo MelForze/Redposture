@@ -3,20 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
 
 from redposture_core import web_panels
 from redposture_core.detection_steps import run_async_requests
-from tests.test_web_panels import _FIXTURES, _response
+from scripts.detection_accuracy import _FIXTURES
+from tests.test_web_panels import _response
 
 
-@pytest.mark.parametrize("fixture", list(_FIXTURES) + ["kubeapi"])
+@pytest.mark.parametrize("fixture", list(_FIXTURES))
 @pytest.mark.parametrize("denied", [False, True])
 def test_panel_record_and_request_options_match(monkeypatch, fixture, denied):
-    module = "elastic" if fixture.startswith("elastic_") else fixture
-    routes = _FIXTURES.get(fixture, {"/": _response(200, "<title>Kubernetes Dashboard</title><kd-root></kd-root>")})
+    module = {"postgres_postgrest": "postgres", "kubeapi_dashboard": "kubeapi"}.get(
+        fixture, "elastic" if fixture.startswith("elastic_") else fixture
+    )
+    routes = _FIXTURES[fixture]
     calls = []
 
     def get(_pool, base, path, **options):
@@ -39,7 +43,7 @@ def test_panel_record_and_request_options_match(monkeypatch, fixture, denied):
         return get(None, base, path, **(options or {}))
 
     got = asyncio.run(run_async_requests(web_panels.panel_requests(module, ctx, report_failure=True), send))
-    assert got == expected
+    assert json.dumps(got, sort_keys=True) == json.dumps(expected, sort_keys=True)
     assert calls == expected_calls
     assert got["is_ui"] is True
     assert got["ui"]["endpoint"] == "http://127.0.0.1:8080/tenant"

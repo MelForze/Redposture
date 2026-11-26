@@ -58,6 +58,8 @@ class Pool:
             return reply(404, {})
         path = path[len("/prefix") :]
         if self.authenticated and path in {"/api/authorization", "/api/info"}:
+            if path == "/api/authorization" and not kwargs.get("headers", {}).get("Cookie"):
+                return reply(200, {"rbacEnabled": False, "userInfo": None})
             assert kwargs.get("headers", {}).get("Cookie") == "SESSION=qa-confirmed"
         return self.routes.get((method, path), reply(404, {}))
 

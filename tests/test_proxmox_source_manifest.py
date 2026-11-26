@@ -10,6 +10,7 @@ import pytest
 
 from redposture_core.modules.proxmox import actions
 from redposture_core.scheduler import NestedSchedulerCancelled
+from tests.proxmox_configuration_helpers import EmptyGlobalConfigurationPool
 
 
 def run(monkeypatch, *, denied=False, cancelled=False):
@@ -52,6 +53,7 @@ def run(monkeypatch, *, denied=False, cancelled=False):
         _discover_time=30,
         _nested_scheduler=nested,
         _resolved_auth=({}, "pveapitoken", None, None, []),
+        _transport_pool=EmptyGlobalConfigurationPool(),
     )
     if cancelled:
         with pytest.raises(NestedSchedulerCancelled):

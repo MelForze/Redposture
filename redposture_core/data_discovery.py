@@ -450,6 +450,36 @@ def _source_items(module: str, record: Mapping[str, Any]) -> Iterable[tuple[str,
         yield path, value, {"source_kind": "content", "object": path}
 
 
+def _blocked_data_stage(record: Mapping[str, Any]) -> str | None:
+    """Use explicit read-stage evidence, never infer failure from auth text."""
+    traces = record.get("stages")
+    if not isinstance(traces, (list, tuple)):
+        return None
+    latest: Mapping[str, Any] | None = None
+    for trace in traces:
+        if (
+            isinstance(trace, Mapping)
+            and trace.get("stage_name", trace.get("stage")) == "data"
+            and isinstance(trace.get("result"), str)
+            and trace.get("result") in {"ok", "skip", "skipped", "error", "partial"}
+        ):
+            latest = trace
+    if latest is None or latest["result"] == "ok":
+        return None
+    state = "skipped" if latest["result"] in {"skip", "skipped"} else str(latest["result"])
+    reason = f"data_stage_{state}"
+    detail = latest.get("error")
+    return reason + (f": {detail}" if detail else "")
+
+
+def _has_captured_content(value: Any) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, (str, bytes, Mapping, list, tuple)):
+        return bool(value)
+    return True
+
+
 def inspect_record(
     module: str,
     record: Mapping[str, Any],
@@ -468,7 +498,15 @@ def inspect_record(
     findings: list[dict[str, Any]] = []
     registry: OccurrenceRegistry | None = None
     source_present = any(record.get(field) is not None for field in _FIELDS.get(module, ()))
+    blocked_stage = _blocked_data_stage(record)
+    blocked_empty_source = bool(blocked_stage) and not any(
+        _has_captured_content(record.get(field)) for field in _FIELDS.get(module, ())
+    )
+    if blocked_empty_source:
+        source_present = False
     partial_reasons = [key for key in _INCOMPLETE_SOURCE_FIELDS.get(module, ()) if record.get(key)]
+    if blocked_stage is not None:
+        partial_reasons.append(blocked_stage)
     budget_reason = record.get("discovery_budget_reason")
     source_budget_exhausted = source_timed_out or budget_reason in {"byte_budget", "time_budget", "request_limit"}
     if source_budget_exhausted and isinstance(budget_reason, str):
@@ -567,7 +605,7 @@ def inspect_record(
     )
 
     storage_failed = False
-    for path, value, location in _source_items(module, record):
+    for path, value, location in () if blocked_empty_source else _source_items(module, record):
         if time.monotonic() - started >= max_seconds:
             status = "partial"
             partial_reasons.append("time_budget")
@@ -620,7 +658,7 @@ def inspect_record(
         registry.finish()
         findings = registry.bounded_inline_view(max_findings=FINDING_SPOOL_THRESHOLD)
     if not source_present:
-        if source_budget_exhausted:
+        if source_budget_exhausted or (blocked_empty_source and record.get("cancelled") is True):
             status = "partial"
         else:
             status = "unavailable"
@@ -695,8 +733,16 @@ def render_discovery(module: str, record: Mapping[str, Any], *, include_findings
         return []
     lines = list(iter_discovery_finding_lines(module, record)) if include_findings else []
     reasons = data.get("partial_reasons")
+
+    def summary_reason(reason: Any) -> str:
+        value = str(reason)
+        code = value.partition(":")[0]
+        # Stage errors are retained in full in the structured report/trace.
+        # The ordinary TXT summary needs the cause category, not a server body.
+        return code if code in {"data_stage_skipped", "data_stage_error", "data_stage_partial"} else value
+
     reason_text = (
-        " (reason:" + "; ".join(str(reason) for reason in reasons[:3]) + ")"
+        " (reason:" + "; ".join(summary_reason(reason) for reason in reasons[:3]) + ")"
         if isinstance(reasons, list) and reasons
         else ""
     )

@@ -3,12 +3,51 @@
     "auth_required": true,
     "banner": "Oracle AI Database 26ai Free Release 23.26.3.0.0 - Develop, Learn, and Run for Free\nVersion 23.26.3.0.0",
     "capabilities": {
-      "can_list_dblinks": false,
-      "can_list_tables": false,
-      "can_list_users": false,
-      "can_privesc_check": false,
+      "can_list_dblinks": null,
+      "can_list_tables": null,
+      "can_list_users": null,
+      "can_privesc_check": null,
       "can_query": true,
-      "can_read_hashes": true
+      "can_read_hashes": null
+    },
+    "capability_evidence": {
+      "can_list_dblinks": {
+        "complete": false,
+        "error": null,
+        "scope": null,
+        "state": "not_requested"
+      },
+      "can_list_tables": {
+        "complete": false,
+        "error": null,
+        "scope": null,
+        "state": "not_requested"
+      },
+      "can_list_users": {
+        "complete": false,
+        "error": null,
+        "scope": null,
+        "state": "not_requested"
+      },
+      "can_privesc_check": {
+        "complete": false,
+        "error": null,
+        "scope": null,
+        "state": "not_requested"
+      },
+      "can_query": {
+        "complete": true,
+        "error": null,
+        "scope": "completed USERENV query from DUAL",
+        "state": "allowed"
+      },
+      "can_read_hashes": {
+        "complete": false,
+        "error": "SYS.USER$.SPARE4: ORA-00942: table or view \"SYS\".\"USER$\" does not exist\nHelp: https://docs.oracle.com/error-help/db/ora-00942/",
+        "result_scope": "DBA_USERS.PASSWORD_VERSIONS",
+        "scope": "SYS.USER$.SPARE4",
+        "state": "unknown"
+      }
     },
     "cdb_name": "FREE",
     "con_name": "FREEPDB1",
@@ -34,10 +73,42 @@
     "db_links": [],
     "defcreds_enabled": false,
     "effective_username": "redposture",
-    "error": null,
+    "error": "SYS.USER$.SPARE4: ORA-00942: table or view \"SYS\".\"USER$\" does not exist\nHelp: https://docs.oracle.com/error-help/db/ora-00942/",
     "exec_result": null,
     "file_results": [],
-    "hashes": [
+    "hashes": [],
+    "host": "127.0.0.1",
+    "is_oracle": true,
+    "listener_dump": null,
+    "listener_password_protected": false,
+    "listener_restricted": false,
+    "listener_services": [
+      {
+        "auth_required": true,
+        "error": "invalid credentials",
+        "exists": true,
+        "protocol": "tcp",
+        "service": "FREEPDB1",
+        "sid": null,
+        "status": "available"
+      }
+    ],
+    "listener_sids": [],
+    "listener_targets": [
+      {
+        "auth_required": true,
+        "error": "invalid credentials",
+        "exists": true,
+        "protocol": "tcp",
+        "service": "FREEPDB1",
+        "sid": null,
+        "status": "available"
+      }
+    ],
+    "module": "oracle",
+    "nne_check": null,
+    "partial": true,
+    "password_hash_metadata": [
       {
         "password_versions": "11G 12C ",
         "username": "SYS"
@@ -79,36 +150,6 @@
         "username": "LOCKED_USER"
       }
     ],
-    "host": "127.0.0.1",
-    "is_oracle": true,
-    "listener_dump": null,
-    "listener_password_protected": false,
-    "listener_restricted": false,
-    "listener_services": [
-      {
-        "auth_required": true,
-        "error": "invalid credentials",
-        "exists": true,
-        "protocol": "tcp",
-        "service": "FREEPDB1",
-        "sid": null,
-        "status": "available"
-      }
-    ],
-    "listener_sids": [],
-    "listener_targets": [
-      {
-        "auth_required": true,
-        "error": "invalid credentials",
-        "exists": true,
-        "protocol": "tcp",
-        "service": "FREEPDB1",
-        "sid": null,
-        "status": "available"
-      }
-    ],
-    "module": "oracle",
-    "nne_check": null,
     "pdbs": [],
     "port": 1521,
     "privesc_chain": [],
@@ -153,8 +194,8 @@
       },
       {
         "attempt": 1,
-        "error": null,
-        "result": "ok",
+        "error": "SYS.USER$.SPARE4: ORA-00942: table or view \"SYS\".\"USER$\" does not exist\nHelp: https://docs.oracle.com/error-help/db/ora-00942/",
+        "result": "error",
         "stage_name": "data"
       }
     ],

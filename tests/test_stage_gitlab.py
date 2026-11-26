@@ -1162,7 +1162,7 @@ def test_fix_e2e_gitlab_invalid_token_yields_invalid_credentials_status(
         if path == "/api/v4/version":
             return 200, b'{"version":"16.7.0"}', {"content-type": "application/json"}, None
         if path == "/api/v4/user":
-            return 401, b"", {}, None
+            return 401, b'{"message":"401 Unauthorized"}', {}, None
         if path.startswith("/api/v4/projects"):
             return 401, b"", {}, None
         return 200, b"[]", {}, None

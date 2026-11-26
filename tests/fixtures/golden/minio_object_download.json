@@ -3,6 +3,14 @@
     "admin_capability": "partial",
     "admin_evidence": {
       "accountinfo": "ok",
+      "diagnostics": {
+        "list_users": {
+          "final_url": "http://127.0.0.1:19000/minio/admin/v3/list-users",
+          "http_status": 200,
+          "reason": "Unsupported or unrecognized Admin API response: expected list_users JSON object; encrypted native MinIO list-users responses are unsupported by this reader",
+          "truncated": false
+        }
+      },
       "list_canned_policies": "ok",
       "list_users": "unknown"
     },
@@ -15,6 +23,14 @@
       "admin_capability": "partial",
       "admin_evidence": {
         "accountinfo": "ok",
+        "diagnostics": {
+          "list_users": {
+            "final_url": "http://127.0.0.1:19000/minio/admin/v3/list-users",
+            "http_status": 200,
+            "reason": "Unsupported or unrecognized Admin API response: expected list_users JSON object; encrypted native MinIO list-users responses are unsupported by this reader",
+            "truncated": false
+          }
+        },
         "list_canned_policies": "ok",
         "list_users": "unknown"
       },

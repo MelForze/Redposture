@@ -9,6 +9,12 @@ from ..discovery_options import add_discovery_budget_flags
 from ..modules.execution_api import add_flags
 
 
+class _KernelAction(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        namespace.kernel = values
+        namespace._jupyter_kernel_explicit = True
+
+
 def configure_jupyter_parser(
     parser: argparse.ArgumentParser,
     *,
@@ -69,7 +75,11 @@ def configure_jupyter_parser(
         help="Execution channel; auto tries a new Python kernel, then a terminal only if kernel creation is denied.",
     )
     execution.add_argument(
-        "--kernel", default="python3", metavar="name", help="Python kernel spec for --execute (default: python3)."
+        "--kernel",
+        default="python3",
+        action=_KernelAction,
+        metavar="name",
+        help="Python kernel spec for --execute (default: python3; automatic RCE probes discover available Python specs).",
     )
     tls.add_argument("--tls-ca", default=None, metavar="file", help="CA bundle for Jupyter TLS verification.")
     tls.add_argument("--tls-cert", default=None, metavar="file", help="Client certificate for mTLS.")

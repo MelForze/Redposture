@@ -518,6 +518,15 @@ def wire_http_pair_record(
         return record, "incomplete or duplicate client credential identities"
     if module == "nexus":
         return _wire_nexus_record(record, calls, rows, observation)
+    control_calls = []
+    if module == "harbor":
+        control_calls = [
+            c
+            for c in calls
+            if (c["username"], c["password"]) not in pairs
+            and re.fullmatch(r"rp-verification-[0-9a-f]{32}", c["password"])
+        ]
+        calls = [c for c in calls if c not in control_calls]
     received = {(r.get("username"), r.get("password")) for r in calls}
     if received != set(pairs):
         return record, "client pairs differ from received HTTP credentials"
@@ -543,6 +552,19 @@ def wire_http_pair_record(
                 _state(row) == "valid" and call["status"] == 200 or _state(row) == "invalid" and call["status"] == 401
             ):
                 return record, "Harbor identity receipt contradicts client credential decision"
+            own_controls = [c for c in control_calls if c["username"] == row["username"]]
+            if _state(row) == "valid":
+                if (
+                    len(own_controls) != 1
+                    or own_controls[0]["status"] != 401
+                    or own_controls[0]["kind"] != "basic"
+                    or own_controls[0]["method"] != "GET"
+                    or own_controls[0]["path"] != call["path"]
+                ):
+                    return record, "Harbor accepted identity lacks rejected-secret control"
+                control_calls.remove(own_controls[0])
+        if control_calls:
+            return record, "unexpected Harbor secret controls"
         return observation, None
     if module == "rabbitmq":
         if (
@@ -664,11 +686,11 @@ def _wire_nexus_record(
     status = "/service/rest/v1/status"
     if any(c["kind"] != "basic" or c["method"] != "GET" or c["path"] not in {users, status} for c in calls):
         return record, "unexpected Nexus identity surface"
-    identities = [c for c in calls if c["path"] == users]
     pairs = [(r["username"], r["password"]) for r in rows]
+    identities = [c for c in calls if c["path"] == users and (c["username"], c["password"]) in pairs]
     if [(c["username"], c["password"]) for c in identities] != pairs:
         return record, "Nexus identity request count/order differs from client pairs"
-    remaining = [c for c in calls if c["path"] == status]
+    remaining = [c for c in calls if c not in identities]
     for row, identity in zip(rows, identities, strict=True):
         pair = (row["username"], row["password"])
         own = [c for c in remaining if (c["username"], c["password"]) == pair]
@@ -686,14 +708,22 @@ def _wire_nexus_record(
         if _state(row) != "valid":
             return record, "Nexus fixture credential verdict unavailable"
         if identity["status"] == 200:
-            if len(own) != 1 or own[0]["status"] != 200:
+            if (
+                len(own) != 1
+                or own[0]["status"] != 200
+                or len(controls) != 1
+                or controls[0]["status"] != 401
+                or controls[0]["path"] != users
+            ):
                 return record, "Nexus authenticated metadata response missing or repeated"
+            remaining.remove(controls[0])
         elif identity["status"] == 403:
             if (
                 len(own) != 2
                 or any(c["status"] != 200 for c in own)
                 or len(controls) != 1
                 or controls[0]["status"] != 401
+                or controls[0]["path"] != status
             ):
                 return record, "Nexus restricted identity lacks complete differential proof"
             remaining.remove(controls[0])

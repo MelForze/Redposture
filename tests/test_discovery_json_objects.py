@@ -455,7 +455,7 @@ def test_etcd_selected_key_retains_closed_value_with_original_error(monkeypatch,
     read = etcd._dump_v2_key if version == "v2" else etcd._dump_v3_key
     entry, error = read("qa", 2379, "/password", 1, discovery_budget=budget)
     assert error == "connection_reset"
-    assert entry == {"key": "/password", "value": "first-secret", "error": None}
+    assert entry == {"key": "/password", "value": "first-secret", "error": None, "found": True}
     result = collector.result()
     assert result["status"] == "partial"
     assert [finding["value"] for finding in result["findings"]] == ["first-secret"]

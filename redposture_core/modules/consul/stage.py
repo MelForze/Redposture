@@ -10,6 +10,7 @@ from ...audit_models import AuditRecord
 from ...clients.http_api import infer_http_base_path
 from ...clients.http_session import HttpSessionPool
 from ...console import Console
+from ...scheduler import NestedSchedulerCancelled
 from ...show_limits import dump_flag_enabled, dump_flag_limit
 from ...stage_runtime import (
     AuditCommandPlan,
@@ -100,7 +101,17 @@ def build_consul_spec(args: Any) -> ModuleAuditSpec:
                 execute_once=execution.collect,
             )
             return AuditRecord.from_mapping(record.to_dict(), module="consul", service="consul")
-        payload = actions.collect_consul_data(ctx, record, options)
+        try:
+            payload = actions.collect_consul_data(ctx, record, options)
+        except NestedSchedulerCancelled:
+            state = ctx.lifecycle_state
+            if not isinstance(state, actions.ConsulLifecycleState) or state.deep_record is None:
+                raise
+            if state.discovery_collector is None or "content_discovery" not in state.deep_record:
+                raise
+            # The old KV phase completed before this new source phase stopped.
+            # Return its partial report and never start a later execution RPC.
+            return AuditRecord.from_mapping(state.deep_record, module="consul", service="consul")
         payload = execution.collect(ctx, payload, ctx.lifecycle_state)
         return AuditRecord.from_mapping(payload, module="consul", service="consul")
 
@@ -167,6 +178,13 @@ def build_consul_spec(args: Any) -> ModuleAuditSpec:
         rce_probe=_rce_probe,
         live_phase_output=bool(getattr(args, "os_shell", False)),
         defer_detect_output_until_auth=bool(getattr(args, "os_shell", False)),
+        credential_attempt_detail_fields=(
+            "token",
+            "auth_valid",
+            "auth_identity_ok",
+            "credential_state",
+            "credential_verification_reason",
+        ),
     )
 
     from .async_detect import bind

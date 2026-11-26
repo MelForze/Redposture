@@ -208,6 +208,8 @@ def test_audit_continues_large_catalogs_and_reads_late_vm_config(monkeypatch):
     class Responses:
         def request_stream(self, method, url, **kwargs):
             path = url.split("/api2/json", 1)[1]
+            if path in {"/storage", "/access/domains"}:
+                return Pool(b'{"data":[]}').request_stream(method, url, **kwargs)
             return Pool(large[path]).request_stream(method, url, **kwargs)
 
     monkeypatch.setattr(actions, "_proxmox_request", request)

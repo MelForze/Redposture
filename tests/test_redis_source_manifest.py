@@ -45,6 +45,10 @@ def run(*, denied=None, query=False, broken=False, empty=False):
     body = b"-NOPERM not allowed\r\n" if denied == "catalog" else catalog if empty else catalog + b"+string\r\n" + value
     if query:
         body = b"+string\r\n" + value
+    elif not broken:
+        # The new configuration family has its own typed response; original
+        # key-source observations and assertions stay independent.
+        body += b"-NOPERM CONFIG denied\r\n" if denied else b"*0\r\n"
     sock = Socket(body)
     ctx = SimpleNamespace(
         host="qa", port=6379, args=SimpleNamespace(discover_time=30, key="password" if query else None)

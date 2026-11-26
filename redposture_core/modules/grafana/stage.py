@@ -120,10 +120,36 @@ def build_grafana_spec(args: Any) -> ModuleAuditSpec:
         colorize=render._render_colored_grafana_line,
         is_detected=lambda record: record.extra.get("is_grafana") is True,
         credential_gate=_grafana_credential_gate,
+        deep_gate=(
+            lambda record: (
+                record.extra.get("is_grafana") is True
+                and (
+                    actions._grafana_header_context() is not None
+                    or record.status in actions._GRAFANA_DEEP_STATUSES
+                    or (
+                        record.extra.get("datasource_source") == "supplied_token_unverified"
+                        and (
+                            bool(getattr(args, "discover", False))
+                            or (
+                                isinstance(record.extra.get("request_capabilities"), dict)
+                                and record.extra["request_capabilities"].get("datasource_http_status") == 200
+                                and type(record.extra["request_capabilities"].get("datasource_count")) is int
+                                and record.extra["request_capabilities"]["datasource_count"] >= 0
+                            )
+                        )
+                    )
+                ),
+                "Grafana actual header read context"
+                if actions._grafana_header_context() is not None
+                else f"status={record.status}",
+            )
+        )
+        if use_lifecycle_hooks
+        else None,
         skip_credentials_without_verifier=True,
         continue_after_credential_error=bool(getattr(args, "defcreds", False)),
         continue_after_credential_success=bool(getattr(args, "defcreds", False)),
-        credential_attempt_detail_fields=("credential_capabilities",),
+        credential_attempt_detail_fields=("credential_capabilities", "request_capabilities"),
     )
 
     return with_async_io_detection(

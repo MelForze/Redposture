@@ -115,13 +115,12 @@ def test_real_product_verifier_uses_exact_pair_and_control_instead_of_accepting_
     observed, error = wire_http_pair_record(record, wire, module="nexus")
     assert error is None and record == original
     assert observed["attempted_credentials"][0]["password"] == PAIR[1]
-    identities = [r for r in wire["calls"] if r["path"].endswith("/security/users")]
+    identities = [r for r in wire["calls"] if r["path"].endswith("/security/users") and r["password"] == PAIR[1]]
     assert len(identities) == 1 and identities[0]["status"] == (403 if limited else 200)
     assert (identities[0]["username"], identities[0]["password"]) == PAIR
-    if limited:
-        controls = [r for r in wire["calls"] if r["password"] != PAIR[1]]
-        assert len(controls) == 1 and controls[0]["username"] == PAIR[0] and controls[0]["status"] == 401
-        assert controls[0]["password"].startswith("rp-verification-")
+    controls = [r for r in wire["calls"] if r["password"] != PAIR[1]]
+    assert len(controls) == 1 and controls[0]["username"] == PAIR[0] and controls[0]["status"] == 401
+    assert controls[0]["password"].startswith("rp-verification-")
 
 
 def test_real_product_wrong_pair_stays_rejected(verified_pair_wire):
@@ -149,8 +148,9 @@ def test_real_product_wrong_pair_stays_rejected(verified_pair_wire):
         "verdict",
     ],
 )
-def test_incomplete_or_corrupted_differential_never_becomes_verified(verified_pair_wire, fault):
-    record, wire = verified_pair_wire(limited=True)
+@pytest.mark.parametrize("limited", [False, True])
+def test_incomplete_or_corrupted_differential_never_becomes_verified(verified_pair_wire, fault, limited):
+    record, wire = verified_pair_wire(limited=limited)
     control = next(r for r in wire["calls"] if r["password"] != PAIR[1])
     if fault == "control-status":
         control["status"] = 200

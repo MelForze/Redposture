@@ -264,7 +264,7 @@ def test_render_colored_consul_colors_pwned_and_counts() -> None:
     assert _contains_paint(console.paint_calls, "(kv:2)", "true_red")
     assert _contains_paint(console.paint_calls, "(services:1)", "true_red")
     assert _contains_paint(console.paint_calls, "(agents:1)", "true_red")
-    assert _contains_paint(console.paint_calls, "(auth required:unknown)", "yellow")
+    assert _contains_paint(console.paint_calls, "(auth required:unknown)", "orange")
 
 
 def test_render_colored_consul_colors_detect_agent_count() -> None:
@@ -469,7 +469,7 @@ def test_render_colored_grpc_colors_status_and_protocol() -> None:
     unknown_console = _RecordingConsole()
     unknown_line = line.replace("reflection:enabled", "reflection:unknown")
     assert _render_colored_grpc_line(unknown_console, unknown_line) is True
-    assert _contains_paint(unknown_console.paint_calls, "(reflection:unknown)", "yellow")
+    assert _contains_paint(unknown_console.paint_calls, "(reflection:unknown)", "orange")
 
 
 def test_render_colored_grpc_detail_lines_color_entities_precisely() -> None:

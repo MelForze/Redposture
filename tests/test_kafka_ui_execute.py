@@ -88,7 +88,11 @@ def apply(
     options = args(*(["--execute", command, "--execute-max-bytes", str(max_bytes)] if command is not None else []))
     pool = pool or Pool(mode)
     state = state or actions.KafkaLifecycleState(
-        ui_base="http://qa/prefix", ui_http=pool, ui_vendor=vendor, ui_cookie="SESSION=qa"
+        ui_base="http://qa/prefix",
+        ui_http=pool,
+        ui_vendor=vendor,
+        ui_cookie="SESSION=qa",
+        ui_sessions={("http://qa/prefix", "", ""): ("SESSION=qa", "")},
     )
     prior = AuditRecord.from_mapping(
         {

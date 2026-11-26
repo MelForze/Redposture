@@ -232,8 +232,12 @@ def format_finding_line(host: Any, port: Any, finding: dict[str, Any]) -> str:
         # Direct renderer callers have no streaming sink; normal CLI output
         # uses live_discovery_value to keep this path out of large scans.
         shown = "".join(shown.iter_text_chunks())
-    place = concat_discovery_text(
-        f"{finding.get('bucket', '?')}/{finding.get('key', '?')}", finding.get("object_path", "$")
+    place = (
+        finding.get("place")
+        if finding.get("source_kind") == "admin_configuration"
+        else concat_discovery_text(
+            f"{finding.get('bucket', '?')}/{finding.get('key', '?')}", finding.get("object_path", "$")
+        )
     )
     if isinstance(place, DiskBackedText):
         place = "".join(place.iter_text_chunks())
@@ -279,9 +283,14 @@ def _format_minio_detail_records(record: dict[str, Any], output_format: str) -> 
     emitted_dumps: set[int] = set()
     write_probe = record.get("write_probe")
     write_probe = write_probe if isinstance(write_probe, dict) else {}
+    evidence = record.get("credential_capabilities")
+    evidence = evidence if isinstance(evidence, dict) else {}
     buckets = [b for b in (record.get("buckets") or []) if isinstance(b, dict) and b.get("name")]
     if isinstance(record.get("buckets"), list):
-        lines.append(f"{prefix} [*] Buckets Enumeration (Count:{len(buckets)})")
+        bucket_count = evidence.get("bucket_count", len(buckets))
+        lines.append(
+            f"{prefix} [*] Buckets Enumeration (Count:{bucket_count if isinstance(bucket_count, int) else 'unknown'})"
+        )
         for bucket in [] if grouped_stream else buckets:
             name = bucket["name"]
             wp = write_probe.get(name)
@@ -304,10 +313,19 @@ def _format_minio_detail_records(record: dict[str, Any], output_format: str) -> 
     # section header carrying the total count captured during streaming.
     objects_count = record.get("objects_count")
     if record.get("objects_streamed") and isinstance(objects_count, int):
-        lines.append(f"{prefix} [*] Objects Enumeration (Count:{objects_count})")
+        exhaustive_count = evidence.get("objects_count", objects_count)
+        lines.append(
+            f"{prefix} [*] Objects Enumeration (Count:{exhaustive_count if isinstance(exhaustive_count, int) else 'unknown'})"
+        )
     for leftover in record.get("write_probe_leftovers") or []:
         if isinstance(leftover, dict):
-            lines.append(f"{prefix} [!] canary left behind: {leftover.get('bucket', '?')}/{leftover.get('key', '?')}")
+            state = write_probe.get(leftover.get("bucket"))
+            label = (
+                "canary cleanup unverified"
+                if isinstance(state, dict) and state.get("cleanup") == "unknown"
+                else "canary left behind"
+            )
+            lines.append(f"{prefix} [!] {label}: {leftover.get('bucket', '?')}/{leftover.get('key', '?')}")
     # Secret discovery follows clickhouse's shape: a `[*] Discover Secrets` summary
     # over common severity/type/value/place finding lines. The same
     # formatters are reused for real-time (self-emitted) discovery output.
@@ -378,6 +396,8 @@ _DISCOVER_FINDINGS_RE = re.compile(r"\(findings:(\d+)\)")
 
 
 def _minio_extra_spans(_marker: str, payload: str) -> list[tuple[int, int, str]]:
+    if payload.startswith("canary cleanup unverified:"):
+        return [(0, len(payload), "orange")]
     if payload.startswith("inventory partial:"):
         return [(0, len(payload), "orange")]
     if "admin:unverified" in payload:

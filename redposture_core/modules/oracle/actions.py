@@ -27,11 +27,14 @@ from ...clients.oracle import (
     connect_oracle,
     normalize_oracle_error,
     oracle_connection_usable,
+    oracle_read_denied,
     parse_listener_dump,
     tns_listener_command,
+    tns_service_fingerprint,
 )
 from ...console import Console
 from ...discovery_options import DEFAULT_DISCOVER_TIME
+from ...discovery_rendering import discovery_color_spans
 from ...discovery_sources import SourceRead
 from ...discovery_spool import SpoolingRecords
 from ...discovery_values import iter_json_chunks
@@ -416,6 +419,14 @@ def _try_credentials(
             if callable(banner_probe):
                 try:
                     implementation = oracle_implementation(banner_probe())
+                except NestedSchedulerCancelled as exc:
+                    # The identity query already completed. Preserve that
+                    # proof, but do not start another login or metadata read.
+                    reason = str(exc).strip() or "cancelled"
+                    attempt["cancelled_reason"] = reason
+                    attempt["credential_capabilities"] = {"implementation_probe_error": reason}
+                    attempts.append(attempt)
+                    return selected or attempt, attempts, "cancelled"
                 except Exception as exc:
                     attempt["credential_capabilities"] = {"implementation_probe_error": normalize_oracle_error(exc)}
                 else:
@@ -427,6 +438,21 @@ def _try_credentials(
                 if selected_client_handoff is not None:
                     selected_client_handoff.append((attempt, client))
                     client = None  # Ownership transfers to this call's metadata consumer.
+        except NestedSchedulerCancelled as exc:
+            reason = str(exc).strip() or "cancelled"
+            attempts.append(
+                {
+                    "username": username,
+                    "password": password,
+                    "ok": None,
+                    "default": bool(candidate.get("default")),
+                    "source": candidate.get("source") or "explicit",
+                    "error": reason,
+                    "credential_state": "unverified",
+                    "cancelled_reason": reason,
+                }
+            )
+            return selected, attempts, "cancelled"
         except OracleAccountLockedError as exc:
             terminal_status = "account_locked"
             locked_users.add(username.casefold())
@@ -434,7 +460,7 @@ def _try_credentials(
                 {
                     "username": username,
                     "password": password,
-                    "ok": False,
+                    "ok": None,
                     "default": bool(candidate.get("default")),
                     "source": candidate.get("source") or "explicit",
                     "error": normalize_oracle_error(exc),
@@ -448,7 +474,7 @@ def _try_credentials(
                 {
                     "username": username,
                     "password": password,
-                    "ok": False,
+                    "ok": None,
                     "default": bool(candidate.get("default")),
                     "source": candidate.get("source") or "explicit",
                     "error": normalize_oracle_error(exc),
@@ -473,7 +499,7 @@ def _try_credentials(
                 {
                     "username": username,
                     "password": password,
-                    "ok": False,
+                    "ok": None,
                     "default": bool(candidate.get("default")),
                     "source": candidate.get("source") or "explicit",
                     "error": normalize_oracle_error(exc),
@@ -527,7 +553,16 @@ def _probe_listener_targets(
                     username="REDPOSTURE_PROBE",
                     password="redposture-probe-password",
                 )
-                row.update({"status": "accepted", "exists": True, "auth_required": False})
+                row.update(
+                    {
+                        "status": "accepted",
+                        "exists": True,
+                        "auth_required": None,
+                        "auth_required_reason": "explicit probe credentials accepted; anonymous access was not tested",
+                    }
+                )
+            except NestedSchedulerCancelled:
+                raise
             except (OracleAuthError, OracleAccountLockedError, OracleAccountExpiredError) as exc:
                 row.update(
                     {
@@ -659,6 +694,8 @@ def _collect_oracle_data(
     discover_ctx: Any | None = None,
     on_discovery_ready: Callable[[dict[str, Any]], None] | None = None,
     verified_context: dict[str, Any] | None = None,
+    discovery_proof: dict[str, Any] | None = None,
+    partial_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     context: dict[str, Any] = {}
     banner: dict[str, Any] = {}
@@ -685,6 +722,141 @@ def _collect_oracle_data(
         "capabilities": {},
         "error": None,
     }
+    fields = (
+        "can_query",
+        "can_list_users",
+        "can_list_tables",
+        "can_privesc_check",
+        "can_read_hashes",
+        "can_list_dblinks",
+    )
+    data["capabilities"] = dict.fromkeys(fields)
+    data["capability_evidence"] = {
+        field: {"state": "not_requested", "scope": None, "complete": False, "error": None} for field in fields
+    }
+    collector: DiscoveryCollector | None = None
+
+    def interrupted(reason: str) -> dict[str, Any]:
+        planned = {
+            "can_query": True,
+            "can_list_users": show_users,
+            "can_list_tables": show_tables or dump_rows,
+            "can_privesc_check": privesc_check or privesc_chain,
+            "can_read_hashes": hashes,
+            "can_list_dblinks": dblink_check,
+        }
+        for field, requested in planned.items():
+            if requested and data["capability_evidence"][field]["state"] == "not_requested":
+                save_capability(
+                    field, None, "requested read not reached", "not checked: " + reason, complete=False, attempted=False
+                )
+        data.update(partial=True, cancelled=True, cancelled_phase="data", operational_failure=True)
+        prior_error = data.get("error")
+        data["error"] = (str(prior_error) + "; " if prior_error else "") + reason
+        if discover:
+            data["discover_partial"] = True
+            data["discover_reasons"].append(reason)
+            if collector is not None:
+                collector.partial("oracle", reason)
+                data["content_discovery"] = collector.result()
+        return data
+
+    if partial_state is not None:
+        partial_state.update(data=data, interrupted=interrupted)
+
+    def save_capability(
+        field: str, value: bool | None, scope: str, error: str | None = None, *, complete: bool = True, **extra: Any
+    ) -> None:
+        data["capabilities"][field] = value
+        data["capability_evidence"][field] = {
+            "state": "allowed" if value is True else "denied" if value is False else "unknown",
+            "scope": scope,
+            "complete": complete,
+            "error": error,
+            **extra,
+        }
+
+    def read_capability(field: str, scope: str, read: Callable[[], Any]) -> Any:
+        traces = getattr(client, "read_evidence", None)
+        if isinstance(traces, dict):
+            traces.pop(field, None)
+        try:
+            rows = read()
+            if not isinstance(rows, list):
+                raise OracleClientError("malformed read result")
+        except NestedSchedulerCancelled as exc:
+            trace = traces.get(field) if isinstance(traces, dict) else None
+            allowed = trace.get("allowed") if isinstance(trace, dict) else None
+            if field == "can_privesc_check" and isinstance(trace, dict) and isinstance(trace.get("partial_rows"), list):
+                data["privesc_findings"] = trace["partial_rows"]
+            save_capability(
+                field,
+                allowed if type(allowed) is bool else None,
+                str(trace.get("scope") or scope) if isinstance(trace, dict) else scope,
+                str(exc).strip() or "cancelled",
+                complete=isinstance(trace, dict) and trace.get("complete") is True,
+                attempted=True,
+            )
+            raise
+        except Exception as exc:
+            reason = str(exc).strip() or type(exc).__name__
+            save_capability(field, False if oracle_read_denied(exc) else None, scope, reason, complete=False)
+            rows = []
+        else:
+            trace = traces.get(field) if isinstance(traces, dict) else None
+            if isinstance(trace, dict):
+                allowed = trace.get("allowed")
+                save_capability(
+                    field,
+                    allowed if type(allowed) is bool else None,
+                    str(trace.get("proof_scope") or trace.get("scope") or scope),
+                    trace.get("error") or trace.get("incomplete_reason"),
+                    complete=trace.get("complete") is True,
+                    attempts=trace.get("attempts", []),
+                    result_scope=trace.get("result_scope"),
+                )
+            elif field == "can_privesc_check":
+                errors = [str(row.get("error") or "") for row in rows if isinstance(row, dict)]
+                completed = (
+                    bool(rows)
+                    and len(errors) == len(rows)
+                    and not any(errors)
+                    and all(isinstance(row, dict) and type(row.get("result")) is bool for row in rows)
+                )
+                denied = (
+                    bool(errors) and len(errors) == len(rows) and all(oracle_read_denied(error) for error in errors)
+                )
+                save_capability(
+                    field,
+                    True if completed else False if denied else None,
+                    scope,
+                    "; ".join(error for error in errors if error)
+                    or (None if completed else "no completed privilege-check results"),
+                    complete=completed,
+                )
+            else:
+                limit = 1000 if field == "can_list_tables" else None
+                bounded = limit is not None and len(rows) >= limit
+                save_capability(
+                    field,
+                    True,
+                    scope,
+                    f"row_limit:{limit}" if bounded else None,
+                    complete=not bounded,
+                    observed_count=len(rows),
+                )
+        evidence = data["capability_evidence"][field]
+        if evidence["state"] != "allowed":
+            reason = evidence["error"] or f"{scope}: read unavailable"
+            data["error"] = data.get("error") or reason
+            data["partial"] = True
+            if discover:
+                data["discover_partial"] = True
+                data["discover_reasons"].append(f"{field}: {reason}")
+                if collector is not None:
+                    collector.partial("oracle", f"{field}: {reason}")
+        return rows
+
     if discover:
         data["rows"] = SpoolingRecords()
         data["tables"] = SpoolingRecords()
@@ -698,10 +870,21 @@ def _collect_oracle_data(
     )
     try:
         context = verified_context if verified_context is not None else client.current_context()
+        if not isinstance(context, dict):
+            raise OracleClientError("malformed session context")
+        save_capability("can_query", True, "completed USERENV query from DUAL")
+    except NestedSchedulerCancelled:
+        raise
     except Exception as exc:
         data["error"] = normalize_oracle_error(exc)
+        context = {}
+        save_capability(
+            "can_query", None, "USERENV query from DUAL", str(exc).strip() or type(exc).__name__, complete=False
+        )
     try:
         banner = client.server_banner()
+    except NestedSchedulerCancelled:
+        raise
     except Exception:
         banner = {}
     if discover and on_discovery_ready is not None:
@@ -727,21 +910,27 @@ def _collect_oracle_data(
     if show_pdbs:
         data["pdbs"] = client.list_pdbs()
     if show_users:
-        data["users"] = client.list_users()
+        data["users"] = read_capability("can_list_users", "visible user catalogue", client.list_users)
     if show_roles:
         data["roles"] = client.list_roles()
     if show_privs:
         data["privileges"] = client.list_privileges()
     if show_schemas:
         data["schemas"] = client.list_schemas()
+    from .completed_discovery import build_collector
+
     collector = (
-        DiscoveryCollector("oracle", discover_ctx, {"status": "valid_credentials"})
+        build_collector(
+            discover_ctx, discovery_proof or {"status": "valid_credentials"}, client, fallback=DiscoveryCollector
+        )
         if discover and discover_ctx is not None
         else None
     )
 
     if collector is not None:
         collector.declare_sources("table_catalog", "table_rows", "query_rows")
+        for reason in data.get("discover_reasons", []):
+            collector.partial("oracle", reason)
 
     def _mark_discover_partial(reason: str) -> None:
         data["discover_partial"] = True
@@ -854,30 +1043,51 @@ def _collect_oracle_data(
             catalog_before = collector.partial_events if collector is not None else 0
             if discover_deadline is not None and time.monotonic() >= discover_deadline:
                 _mark_discover_partial("discovery budget reached")
-            elif discover and callable(getattr(client, "iter_tables", None)):
-                tables = (
-                    client.iter_tables(schema, deadline=discover_deadline)
-                    if isinstance(client, OracleAuditClient)
-                    else client.iter_tables(schema)
+                save_capability(
+                    "can_list_tables", None, "ALL_TABLES in selected schema", "discover_time", complete=False
                 )
+            elif discover and callable(getattr(client, "iter_tables", None)):
+                tables = None
+                table_complete = False
+                table_error = None
+                table_denied = False
                 try:
+                    tables = (
+                        client.iter_tables(schema, deadline=discover_deadline)
+                        if isinstance(client, OracleAuditClient)
+                        else client.iter_tables(schema)
+                    )
                     while True:
                         if discover_deadline is not None and time.monotonic() >= discover_deadline:
+                            table_error = "discover_time"
                             _mark_discover_partial("discovery budget reached")
                             break
                         try:
                             visible = _next_discovery_item(tables)
                         except StopIteration:
+                            table_complete = True
                             break
                         if discover_deadline is not None and time.monotonic() >= discover_deadline:
+                            table_error = "discover_time"
                             _mark_discover_partial("discovery budget reached")
                             break
                         data["tables"].append(visible)
                 except OracleReadBudgetError as exc:
+                    table_error = str(exc)
                     _mark_discover_partial(str(exc))
-                except NestedSchedulerCancelled:
+                except NestedSchedulerCancelled as exc:
+                    save_capability(
+                        "can_list_tables",
+                        True if len(data["tables"]) else None,
+                        "ALL_TABLES in selected schema",
+                        str(exc).strip() or "cancelled",
+                        complete=False,
+                        attempted=True,
+                    )
                     raise
                 except Exception as exc:
+                    table_error = str(exc).strip() or type(exc).__name__
+                    table_denied = oracle_read_denied(exc)
                     denied = "ORA-01031" in str(exc)
                     if catalog_evidence is not None and denied:
                         catalog_evidence.status = 403
@@ -885,9 +1095,26 @@ def _collect_oracle_data(
                 finally:
                     close = getattr(tables, "close", None)
                     if callable(close):
-                        close()
+                        try:
+                            close()
+                        except NestedSchedulerCancelled:
+                            raise
+                        except Exception as exc:
+                            table_error = (table_error + "; " if table_error else "") + str(exc)
+                            table_complete = False
+                            _mark_discover_partial("table catalog cleanup failed")
+                save_capability(
+                    "can_list_tables",
+                    True if table_complete or len(data["tables"]) else False if table_denied else None,
+                    "ALL_TABLES in selected schema",
+                    table_error,
+                    complete=table_complete,
+                    observed_count=len(data["tables"]),
+                )
             else:
-                data["tables"] = client.list_tables(schema)
+                data["tables"] = read_capability(
+                    "can_list_tables", "ALL_TABLES in selected schema", lambda: client.list_tables(schema)
+                )
                 if discover and len(data["tables"]) >= 1000:
                     _mark_discover_partial("table catalog limit reached")
             own_schema = str(context.get("session_user") or "").upper()
@@ -1017,8 +1244,26 @@ def _collect_oracle_data(
                 data["query_rows"] = client.query(query, limit=dump_limit or 200)
                 if query_evidence is not None:
                     query_evidence.accept()
+    if collector is not None:
+        from .discover_stored import discover as discover_stored
+
+        checkpoint = getattr(collector, "checkpoint_inventory", None)
+        if callable(checkpoint):
+            checkpoint(data)
+        before = collector.partial_events
+        discover_stored(
+            client,
+            collector,
+            database=context.get("con_name") or context.get("db_name"),
+            schema=schema,
+            table=table,
+            query=query,
+        )
+        if collector.partial_events != before:
+            data["discover_partial"] = True
+            data["discover_reasons"].append("stored source/job metadata incomplete")
     if privesc_check or privesc_chain:
-        findings = client.check_privesc()
+        findings = read_capability("can_privesc_check", "configured privilege-check SQL suite", client.check_privesc)
         data["privesc_findings"] = findings
         if privesc_chain:
             data["privesc_chain"] = _build_privesc_chain(findings)
@@ -1060,31 +1305,24 @@ def _collect_oracle_data(
             if "WALLET" in json.dumps(item).upper() or "CREDENTIAL" in json.dumps(item).upper()
         ]
     if hashes:
-        data["hashes"] = client.password_hashes()
+        data["hashes"] = read_capability("can_read_hashes", "SYS.USER$.SPARE4", client.password_hashes)
+        data["password_hash_metadata"] = getattr(client, "password_hash_metadata", [])
     if sensitive_scan:
         data["sensitive_findings"] = client.sensitive_scan()
     if dblink_check:
-        data["db_links"] = client.db_links()
+        data["db_links"] = read_capability("can_list_dblinks", "visible database links", client.db_links)
 
     data["server_version"] = banner.get("version")
     data["banner"] = banner.get("banner")
     data["cdb_name"] = context.get("cdb_name")
     data["con_name"] = context.get("con_name")
-    data["capabilities"] = {
-        "can_query": True,
-        "can_list_users": bool(data["users"]),
-        "can_list_tables": bool(data["tables"]),
-        "can_privesc_check": bool(data["privesc_findings"]),
-        "can_read_hashes": bool(data["hashes"]),
-        "can_list_dblinks": bool(data["db_links"]),
-    }
     if collector is not None:
         if data["query_rows"] and not query_streamed:
             collector.add("query_rows", data["query_rows"])
         if not data.get("discover_unavailable") and not data.get("discover_partial"):
             collector.mark_accessible_source()
         result = collector.result()
-        if data.get("discover_unavailable") and not data.get("discover_partial"):
+        if data.get("discover_unavailable") and not data.get("discover_partial") and not result.get("findings"):
             result["status"] = "unavailable"
             result["partial_reasons"].append("no_readable_table")
         data["content_discovery"] = result
@@ -1402,6 +1640,75 @@ def _run_oracle_exec(client: OracleAuditClient, command: str, method: str) -> di
     }
 
 
+def _selected_listener_auth_required(
+    rows: list[dict[str, Any]],
+    *,
+    protocol: str,
+    service: str | None,
+    sid: str | None,
+) -> bool | None:
+    """Retain only the selected descriptor's completed authentication policy."""
+    for row in rows:
+        if (row.get("protocol"), row.get("service"), row.get("sid")) == (protocol, service, sid):
+            value = row.get("auth_required")
+            return value if isinstance(value, bool) else None
+    return None
+
+
+def _cancelled_oracle_record(
+    record: dict[str, Any],
+    reason: str,
+    phase: str,
+    *,
+    selected: dict[str, Any] | None,
+    credential_candidates: list[dict[str, Any]],
+    credential_attempts: list[dict[str, Any]],
+    listener_reachable: bool,
+    selected_protocol: str,
+    selected_service: str | None,
+    selected_sid: str | None,
+    started: float,
+) -> dict[str, Any]:
+    first = credential_candidates[0] if credential_candidates else {}
+    record.update(
+        {
+            "is_oracle": listener_reachable or selected is not None,
+            "status": ("weak_default_creds" if selected.get("default") else "valid_credentials")
+            if selected is not None
+            else "auth_required"
+            if listener_reachable
+            else "fail",
+            "auth_required": True
+            if selected is not None
+            else _selected_listener_auth_required(
+                record.get("listener_targets") or [],
+                protocol=selected_protocol,
+                service=selected_service,
+                sid=selected_sid,
+            ),
+            "transport_mode": selected_protocol,
+            "tls_supported": selected_protocol == "tcps",
+            "connect_service": selected_service,
+            "connect_sid": selected_sid,
+            "provided_credentials": bool(credential_candidates),
+            "provided_username": (selected or first).get("username"),
+            "provided_password": (selected or first).get("password"),
+            "effective_username": selected.get("username") if selected else None,
+            "defcreds_enabled": any(bool(item.get("default")) for item in credential_candidates),
+            "credential_attempts": credential_attempts,
+            "credential_verification_status": "stopped",
+            "timestamp": utc_now_iso(),
+            "elapsed_ms": int((time.monotonic() - started) * 1000),
+            "error": reason,
+            "partial": True,
+            "cancelled": True,
+            "cancelled_phase": phase,
+            "operational_failure": True,
+        }
+    )
+    return record
+
+
 def _audit_oracle_host(
     host: str,
     port: int,
@@ -1546,18 +1853,36 @@ def _audit_oracle_host(
                         )
                 elif target_candidates:
                     # STATUS may be blocked. One known descriptor per transport
-                    # can still prove a listener via an Oracle-specific refusal.
-                    listener_targets = _probe_listener_targets(
-                        host,
-                        port,
-                        timeout,
-                        protocol_candidates=protocol_candidates,
-                        target_candidates=target_candidates[:1],
-                        wallet=wallet,
-                        ssl_server_dn=ssl_server_dn,
-                        insecure=insecure,
-                        stop_on_available=True,
-                    )
+                    # can still prove a listener via a bounded TNS frame. A
+                    # foreign HTTP endpoint can otherwise hold the full driver
+                    # beyond the detect timeout after STATUS fails.
+                    descriptor = target_candidates[0]
+                    verified_protocols = [
+                        proto
+                        for proto in protocol_candidates
+                        if (proto == "tcps" and wallet)
+                        or tns_service_fingerprint(
+                            host,
+                            port,
+                            service=descriptor.get("service"),
+                            sid=descriptor.get("sid"),
+                            timeout=min(float(timeout), 1.0),
+                            protocol=proto,
+                            insecure=insecure,
+                        )
+                    ]
+                    if verified_protocols:
+                        listener_targets = _probe_listener_targets(
+                            host,
+                            port,
+                            timeout,
+                            protocol_candidates=verified_protocols,
+                            target_candidates=target_candidates[:1],
+                            wallet=wallet,
+                            ssl_server_dn=ssl_server_dn,
+                            insecure=insecure,
+                            stop_on_available=True,
+                        )
                     listener_reachable = _listener_probe_is_oracle(listener_targets)
                     if listener_reachable and len(target_candidates) > 1:
                         confirmed_probe = next(
@@ -1681,6 +2006,27 @@ def _audit_oracle_host(
                         selected_sid = candidate_sid
                         selected_credential = credential
                         break
+                    if terminal == "cancelled":
+                        break
+                if terminal_status == "cancelled":
+                    reason = next(
+                        str(item["cancelled_reason"])
+                        for item in reversed(credential_attempts)
+                        if item.get("cancelled_reason")
+                    )
+                    return _cancelled_oracle_record(
+                        record,
+                        reason,
+                        "auth_metadata" if selected_credential else "auth",
+                        selected=selected_credential,
+                        credential_candidates=credential_candidates,
+                        credential_attempts=credential_attempts,
+                        listener_reachable=listener_reachable,
+                        selected_protocol=selected_protocol,
+                        selected_service=selected_service,
+                        selected_sid=selected_sid,
+                        started=started,
+                    )
                 if selected_credential is not None:
                     if selected_client_handoff:
                         proof, retained = selected_client_handoff.pop(0)
@@ -1692,6 +2038,20 @@ def _audit_oracle_host(
                             # before any action/data request is attempted.
                             try:
                                 verified_context = _retained_oracle_context(active_client, timeout)
+                            except NestedSchedulerCancelled as exc:
+                                return _cancelled_oracle_record(
+                                    record,
+                                    str(exc).strip() or "cancelled",
+                                    "retained_preflight",
+                                    selected=selected_credential,
+                                    credential_candidates=credential_candidates,
+                                    credential_attempts=credential_attempts,
+                                    listener_reachable=listener_reachable,
+                                    selected_protocol=selected_protocol,
+                                    selected_service=selected_service,
+                                    selected_sid=selected_sid,
+                                    started=started,
+                                )
                             except Exception:
                                 close_quietly(active_client)
                                 active_client = None
@@ -1702,22 +2062,37 @@ def _audit_oracle_host(
                         # A closed/stale handoff or a legacy auth override gets
                         # the same fresh connection used before this optimization.
                         # No data or action has run, and none is replayed.
-                        active_client = _open_client(
-                            host,
-                            port,
-                            service=selected_service,
-                            sid=selected_sid,
-                            protocol=selected_protocol,
-                            timeout=timeout,
-                            wallet=wallet,
-                            ssl_server_dn=ssl_server_dn,
-                            insecure=insecure,
-                            username=str(selected_credential.get("username") or ""),
-                            password=None
-                            if selected_credential.get("password") is None
-                            else str(selected_credential.get("password")),
-                            as_sysdba=as_sysdba,
-                        )
+                        try:
+                            active_client = _open_client(
+                                host,
+                                port,
+                                service=selected_service,
+                                sid=selected_sid,
+                                protocol=selected_protocol,
+                                timeout=timeout,
+                                wallet=wallet,
+                                ssl_server_dn=ssl_server_dn,
+                                insecure=insecure,
+                                username=str(selected_credential.get("username") or ""),
+                                password=None
+                                if selected_credential.get("password") is None
+                                else str(selected_credential.get("password")),
+                                as_sysdba=as_sysdba,
+                            )
+                        except NestedSchedulerCancelled as exc:
+                            return _cancelled_oracle_record(
+                                record,
+                                str(exc).strip() or "cancelled",
+                                "fresh_login",
+                                selected=selected_credential,
+                                credential_candidates=credential_candidates,
+                                credential_attempts=credential_attempts,
+                                listener_reachable=listener_reachable,
+                                selected_protocol=selected_protocol,
+                                selected_service=selected_service,
+                                selected_sid=selected_sid,
+                                started=started,
+                            )
                     active_client_owned = True
                     status = "weak_default_creds" if selected_credential.get("default") else "valid_credentials"
                     auth_required = True
@@ -1754,15 +2129,25 @@ def _audit_oracle_host(
                         }
                     )
                     return record
+                selected_policy = _selected_listener_auth_required(
+                    listener_targets,
+                    protocol=selected_protocol,
+                    service=selected_service,
+                    sid=selected_sid,
+                )
                 record.update(
                     {
                         "is_oracle": True,
                         "status": "auth_required",
-                        "auth_required": True,
+                        "auth_required": selected_policy,
                         "transport_mode": selected_protocol,
                         "connect_service": selected_service,
                         "connect_sid": selected_sid,
-                        "error": probe_errors[-1] if probe_errors else "authentication required",
+                        "error": probe_errors[-1]
+                        if probe_errors
+                        else "authentication required"
+                        if selected_policy is True
+                        else None,
                     }
                 )
                 return record
@@ -1827,10 +2212,12 @@ def _audit_oracle_host(
             collection_options: dict[str, Any] = (
                 {"verified_context": verified_context} if verified_context is not None else {}
             )
+            partial_state: dict[str, Any] = {}
             try:
                 data = _collect_oracle_data(
                     active_client,
                     **collection_options,
+                    partial_state=partial_state,
                     host=host,
                     port=port,
                     protocol=selected_protocol,
@@ -1871,6 +2258,7 @@ def _audit_oracle_host(
                     **(
                         {
                             "discover_ctx": discover_ctx,
+                            "discovery_proof": record,
                             "on_discovery_ready": lambda metadata: _emit_oracle_discovery_prefix(
                                 record, discover_ctx, metadata
                             ),
@@ -1879,6 +2267,13 @@ def _audit_oracle_host(
                         else {}
                     ),
                 )
+            except NestedSchedulerCancelled as exc:
+                reason = str(exc).strip() or "cancelled"
+                finalize = partial_state.get("interrupted")
+                if callable(finalize):
+                    data = finalize(reason)
+                else:
+                    data = {"error": reason, "partial": True, "cancelled": True, "operational_failure": True}
             except Exception as exc:
                 data = {"error": normalize_oracle_error(exc), "partial": True}
             if listener_dump:
@@ -1893,6 +2288,8 @@ def _audit_oracle_host(
             )
             return record
         except OracleDependencyError:
+            raise
+        except NestedSchedulerCancelled:
             raise
         except Exception as exc:
             last_error = normalize_oracle_error(exc)
@@ -2040,8 +2437,16 @@ def _audit_oracle_host_stage(
         {"auth_required", "account_locked", "account_expired", "invalid_credentials"}
     )
     auth_result = "ok" if is_oracle and status in auth_ok_statuses else detect_result
-    telemetry.stage(_STAGE_AUTH_INFERENCE, auth_result, detect_error if auth_result == "error" else None, 0)
-    if run_deep_checks and status in _ORACLE_DEEP_STATUSES:
+    auth_error = detect_error if auth_result == "error" else None
+    if record.get("cancelled") and record.get("cancelled_phase") == "auth":
+        auth_result = "error"
+        auth_error = str(record.get("error") or "cancelled")
+    telemetry.stage(_STAGE_AUTH_INFERENCE, auth_result, auth_error, 0)
+    if record.get("cancelled") and record.get("cancelled_phase") != "data":
+        reason = str(record.get("error") or "cancelled")
+        telemetry.stage(_STAGE_ACCESS_CAPABILITIES, "skip", reason, 0)
+        telemetry.stage(_STAGE_DATA, "skip", reason, 0)
+    elif run_deep_checks and status in _ORACLE_DEEP_STATUSES:
         telemetry.stage(_STAGE_ACCESS_CAPABILITIES, "ok", None, 0)
         data_error = str(record.get("error") or "") or None
         telemetry.stage(_STAGE_DATA, "error" if data_error else "ok", data_error, elapsed_ms)
@@ -2049,6 +2454,18 @@ def _audit_oracle_host_stage(
         telemetry.stage(_STAGE_ACCESS_CAPABILITIES, "skip", "deep checks disabled", 0)
         telemetry.stage(_STAGE_DATA, "skip", "deep checks disabled", 0)
     durations = {str(item.get("stage_name") or ""): int(item.get("duration_ms") or 0) for item in telemetry.stages}
+    for target in record.get("listener_targets") or []:
+        if isinstance(target, dict) and target.get("auth_required_reason"):
+            telemetry.debug(
+                f"oracle listener auth protocol={target.get('protocol')} service={target.get('service')} "
+                f"sid={target.get('sid')} reason={target['auth_required_reason']}"
+            )
+    for field, evidence in as_dict(record.get("capability_evidence")).items():
+        if isinstance(evidence, dict) and evidence.get("state") != "not_requested":
+            telemetry.debug(
+                f"oracle capability field={field} state={evidence.get('state')} scope={evidence.get('scope')} "
+                f"complete={evidence.get('complete')} reason={evidence.get('error')}"
+            )
     telemetry.debug(
         f"stage_timing_summary status={status} attempts=1/{attempts} "
         f"detect_ms={durations.get(_STAGE_DETECT_PROTOCOL, 0)} "
@@ -2152,7 +2569,9 @@ def _format_credential_attempts_records(record: dict[str, Any], output_format: s
         return []
 
     inconclusive = sum(
-        1 for attempt in attempts if isinstance(attempt, dict) and attempt.get("credential_state") == "unverified"
+        1
+        for attempt in attempts
+        if isinstance(attempt, dict) and (attempt.get("ok") is None or attempt.get("credential_state") == "unverified")
     )
     prefix = _nxc_prefix(record)
     selected_username = record.get("effective_username")
@@ -2162,7 +2581,7 @@ def _format_credential_attempts_records(record: dict[str, Any], output_format: s
         if not isinstance(attempt, dict):
             continue
         state = attempt.get("credential_state")
-        if state == "unverified":
+        if attempt.get("ok") is None or state == "unverified":
             continue
         username = str(attempt.get("username") or "-")
         password = attempt.get("password")
@@ -2577,6 +2996,7 @@ def _render_colored_oracle_line(console: Console, line: str) -> bool:
             CountColorRule("Tables", "true_red", unknown_color="orange", zero_color="bright_green"),
         ),
         regexes=(
+            RegexColorRule(r"\bauth required:unknown\b", "orange"),
             RegexColorRule(r"\d+ credential check\(s\) inconclusive", "orange"),
             RegexColorRule(r"\b(?:available|total):0\b", "bright_green"),
             RegexColorRule(r"\b(?:available|total):[1-9]\d*\b", "true_red"),
@@ -2586,6 +3006,7 @@ def _render_colored_oracle_line(console: Console, line: str) -> bool:
                 "orange",
             ),
         ),
+        extra_spans=discovery_color_spans,
     ):
         return True
     if line.startswith(_ORACLE_TAG) and "\t" in line:

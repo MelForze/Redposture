@@ -16,6 +16,7 @@ from ...rendering import (
     BooleanColorRule,
     CountColorRule,
     RegexColorRule,
+    format_count_value,
     render_colored_marker_line,
     render_tagged_detail_line,
 )
@@ -110,14 +111,15 @@ def _format_detect_record(record: dict[str, Any], output_format: str) -> str:
     elif "rce" in record:
         line = line.replace(" (version:", " (rce:unknown) (version:")
     count_field = {
-        "nexus": ("nexus_repository_count", "repositories"),
-        "harbor": ("harbor_project_count", "projects"),
-        "gitlab": ("gitlab_repository_count", "repositories"),
+        "nexus": ("nexus_repository_count", "repositories", "nexus_repository_details"),
+        "harbor": ("harbor_project_count", "projects", "harbor_projects"),
+        "gitlab": ("gitlab_repository_count", "repositories", "gitlab_repositories"),
     }.get(product)
     if count_field is not None:
         count = record.get(count_field[0])
-        if isinstance(count, int) and not isinstance(count, bool):
-            line += f" ({count_field[1]}:{count})"
+        partial = actions._registry_inventory_partial(record, count_field[2])
+        if isinstance(count, int) and not isinstance(count, bool) or partial:
+            line += f" ({count_field[1]}:{format_count_value(count, state='partial' if partial else None)})"
     return line
 
 
@@ -221,7 +223,11 @@ def _format_detail_records(record: dict[str, Any], output_format: str) -> list[s
             display_record["repository_tags"] = {
                 name: _ordered_tags(tags) if isinstance(tags, list) else tags for name, tags in all_tags.items()
             }
-    if display_record.get("images") is None and not display_record.get("images_error"):
+    if (
+        display_record.get("images") is None
+        and not display_record.get("images_error")
+        and not actions._registry_inventory_partial(record, "images")
+    ):
         display_record["show_images"] = False
     if (
         display_record.get("selected_repository_tags") is None
@@ -229,7 +235,11 @@ def _format_detail_records(record: dict[str, Any], output_format: str) -> list[s
         and not display_record.get("images_error")
     ):
         display_record["show_tags"] = False
-    if display_record.get("nexus_assets") is None and "data_transport_attempts" not in display_record:
+    if (
+        display_record.get("nexus_assets") is None
+        and "data_transport_attempts" not in display_record
+        and not actions._registry_inventory_partial(record, "nexus_assets")
+    ):
         display_record["assets"] = False
     if not display_record.get("show_images"):
         if not display_record.get("show_repositories"):
@@ -289,7 +299,10 @@ def _format_detail_records(record: dict[str, Any], output_format: str) -> list[s
         for old, (field, label) in _COUNTED_SECTIONS.items():
             if payload == f" [*] {old}":
                 values = record.get(field)
-                count = len(values) if isinstance(values, list) else 0
+                partial = actions._registry_inventory_partial(record, field)
+                count = format_count_value(
+                    actions._registry_inventory_count(values, incomplete=partial), state="partial" if partial else None
+                )
                 payload = f" [*] {old} ({label}:{count})"
                 break
         if payload.startswith(" [*] Tags Enumeration "):
@@ -301,10 +314,12 @@ def _format_detail_records(record: dict[str, Any], output_format: str) -> list[s
                 else:
                     tags = record.get("selected_repository_tags")
                 errors = record.get("repository_tag_errors")
-                if isinstance(errors, dict) and repo in errors and not tags:
-                    tag_count_text = "unknown"
-                else:
-                    tag_count_text = str(len(tags) if isinstance(tags, list) else 0)
+                partial = bool(isinstance(errors, dict) and repo in errors) or actions._registry_inventory_partial(
+                    record, "selected_repository_tags"
+                )
+                tag_count_text = format_count_value(
+                    actions._registry_inventory_count(tags, incomplete=partial), state="partial" if partial else None
+                )
                 payload += f" (tags:{tag_count_text})"
         lines.append(f"{prefix}{payload}")
     return _order_inventory_sections(lines, inspection_error=str(record.get("inspection_error") or "").strip())

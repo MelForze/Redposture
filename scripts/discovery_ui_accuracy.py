@@ -69,9 +69,12 @@ class UIHTTP:
             )
         if "_settings" in path and path.startswith("/" + index):
             return 200, {index: {"settings": {}}}, {}
+        if path.split("?", 1)[0] == "/" + index + "/_alias":
+            assert method == "GET"
+            return 200, {index: {"aliases": {}}}, {}
         if "_count" in path:
             return 200, {"count": 1}, {}
-        if method == "DELETE":
+        if method == "DELETE" and path.split("?", 1)[0] in {"/_pit", "/_search/point_in_time"}:
             return 200, {"succeeded": True, "num_freed": 1}, {}
         if "_pit" in path or "point_in_time" in path:
             return 200, {"id": "ui-context", "pit_id": "ui-context"}, {}
@@ -92,6 +95,26 @@ class UIHTTP:
         if path == "/_component_template":
             return 200, {"component_templates": []}, {}
         if path in {"/_template", "/_ingest/pipeline"}:
+            return 200, {}, {}
+        # The locked content labels stay unchanged while the reader also
+        # visits its newer configuration families. Model complete, empty,
+        # permitted collections; an unhandled route must still fail below.
+        config_path = path.split("?", 1)[0]
+        if config_path == "/_cluster/state/metadata":
+            assert method == "GET"
+            return 200, {"metadata": {"stored_scripts": {}}}, {}
+        if config_path in {
+            "/_snapshot",
+            "/_ilm/policy",
+            "/_slm/policy",
+            "/_security/user",
+            "/_security/role",
+            "/_security/role_mapping",
+            "/_plugins/_security/api/internalusers",
+            "/_plugins/_security/api/roles",
+            "/_plugins/_security/api/rolesmapping",
+        }:
+            assert method == "GET"
             return 200, {}, {}
         raise AssertionError(("unhandled backend request", method, path))
 

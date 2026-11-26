@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import asdict, replace
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -19,6 +20,7 @@ from ...detection_io import DetectCall, run_sync
 from ...discovery_options import DEFAULT_DISCOVER_MAX_BYTES, DEFAULT_DISCOVER_TIME, UNLIMITED_DISCOVER_BYTES
 from ...discovery_rendering import format_discovery_finding_line
 from ...discovery_values import DiskBackedText
+from ...http_headers import http_auth_header_context, merge_custom_http_headers
 from .discover import (
     DiscoverConfig,
     discover_task_logs,
@@ -223,10 +225,19 @@ def _looks_like_dag_collection(resp: AirflowResponse) -> bool:
     dags = data["dags"]
     total_entries = data.get("total_entries")
     return (
-        all(isinstance(item, dict) for item in dags)
+        _collection_rows_valid(dags, "dags")
         and isinstance(total_entries, int)
         and not isinstance(total_entries, bool)
         and total_entries >= len(dags)
+    )
+
+
+def _collection_rows_valid(items: Any, collection_key: str) -> bool:
+    field = {"dags": "dag_id", "variables": "key", "connections": "connection_id"}.get(collection_key)
+    return (
+        field is not None
+        and isinstance(items, list)
+        and all(isinstance(item, dict) and isinstance(item.get(field), str) and item[field] != "" for item in items)
     )
 
 
@@ -298,7 +309,7 @@ def _detect_classify_anonymous_steps(client: AirflowClient, generation: str) -> 
             sso_evidence=sso.evidence,
         )
     if viewer.transport_error:
-        return AnonymousResult(reachable=False)
+        return AnonymousResult(reachable=False, resource_errors={"dags": _response_reason(viewer)})
     keys_access = yield DetectCall(_resource_access, (client, endpoints["keys"], "variables"), {"authed": False})
     connections_access = yield DetectCall(
         _resource_access, (client, endpoints["connections"], "connections"), {"authed": False}
@@ -307,7 +318,13 @@ def _detect_classify_anonymous_steps(client: AirflowClient, generation: str) -> 
     connections_allowed = (
         True if connections_access.status == "allowed" else False if connections_access.status == "denied" else None
     )
-    if viewer.http_status in {401, 403}:
+    dags_access = _resource_access_from_response(viewer, "dags", max_items=None)
+    resource_errors = {
+        name: access.error_detail or str(access.error)
+        for name, access in (("dags", dags_access), ("keys", keys_access), ("connections", connections_access))
+        if access.status == "unknown"
+    }
+    if dags_access.status == "denied":
         return AnonymousResult(
             reachable=True,
             auth_required=True,
@@ -315,20 +332,14 @@ def _detect_classify_anonymous_steps(client: AirflowClient, generation: str) -> 
             keys_allowed=keys_allowed,
             connections_allowed=connections_allowed,
             auth_method="native",
+            resource_errors=resource_errors,
         )
-    if viewer.http_status != 200:
+    if dags_access.status != "allowed":
         return AnonymousResult(
             reachable=True,
             keys_allowed=keys_allowed,
             connections_allowed=connections_allowed,
-        )
-    if not _looks_like_dag_collection(viewer):
-        # A reverse proxy or an unrecognized login page may answer 200. Only an
-        # Airflow DAG collection proves anonymous DAG access.
-        return AnonymousResult(
-            reachable=True,
-            keys_allowed=keys_allowed,
-            connections_allowed=connections_allowed,
+            resource_errors=resource_errors,
         )
     return AnonymousResult(
         reachable=True,
@@ -337,13 +348,57 @@ def _detect_classify_anonymous_steps(client: AirflowClient, generation: str) -> 
         keys_allowed=keys_allowed,
         connections_allowed=connections_allowed,
         auth_method="anonymous",
+        resource_errors=resource_errors,
     )
 
 
 # --- credentials -----------------------------------------------------------
 
 
+def _header_context() -> dict[str, Any] | None:
+    context = http_auth_header_context()
+    if not context.custom_header_names:
+        return None
+    return {
+        "source": "custom_headers",
+        "custom_header_names": list(context.custom_header_names),
+        "reason": "custom HTTP authentication headers do not independently verify the supplied pair",
+    }
+
+
+def _request_headers() -> tuple[tuple[str, str], ...]:
+    # Internal handoff key only. Never serialize operator authentication values.
+    return tuple(sorted((name.lower(), value) for name, value in merge_custom_http_headers(None).items()))
+
+
+def _response_reason(resp: AirflowResponse) -> str:
+    return "; ".join(
+        part
+        for part in (
+            f"status={resp.http_status}",
+            resp.transport_error or "",
+            "response_truncated" if resp.truncated else "",
+            resp.body.decode("utf-8", "replace"),
+        )
+        if part
+    )
+
+
 def verify_credential(pool_client_factory: Any, generation: str, username: str, password: str) -> CredentialResult:
+    result = _verify_credential(pool_client_factory, generation, username, password)
+    context = _header_context()
+    if context is not None:
+        # The response and its completed resource proof still describe the real
+        # HTTP request. Neither fixed Basic/Cookie nor a custom token manager
+        # can independently prove that it validated the body/input pair.
+        reason = str(context["reason"])
+        if result.reason:
+            reason += "; " + result.reason
+        return replace(result, state="verification_unavailable", reason=reason)
+    return result
+
+
+def _verify_credential(pool_client_factory: Any, generation: str, username: str, password: str) -> CredentialResult:
     """Verify one credential for the pinned generation.
 
     2.x: HTTP Basic against the DAG collection (200 valid / 401 invalid / 403
@@ -354,27 +409,37 @@ def verify_credential(pool_client_factory: Any, generation: str, username: str, 
         client = pool_client_factory()
         resp = client.post_json(_AUTH_TOKEN_PATH, {"username": username, "password": password})
         if resp.transport_error:
-            return CredentialResult(state="transient_failure", username=username)
+            return CredentialResult(state="transient_failure", username=username, reason=_response_reason(resp))
+        if resp.truncated:
+            return CredentialResult(state="verification_unavailable", username=username, reason=_response_reason(resp))
         if resp.http_status == 401:
             return CredentialResult(
                 state="invalid" if _looks_like_airflow_token_rejection(resp) else "verification_unavailable",
                 username=username,
                 error_code=str(resp.http_status),
+                reason=_response_reason(resp),
             )
         if resp.http_status == 403:
-            return CredentialResult(state="verification_unavailable", username=username, error_code="403")
+            return CredentialResult(
+                state="verification_unavailable", username=username, error_code="403", reason=_response_reason(resp)
+            )
         data = resp.json()
         token = data.get("access_token") if isinstance(data, dict) else None
         if resp.http_status in {200, 201} and isinstance(token, str) and token:
             return CredentialResult(state="valid", username=username, bearer_token=str(token))
-        return CredentialResult(state="transient_failure", username=username, error_code=str(resp.http_status))
+        return CredentialResult(
+            state="transient_failure",
+            username=username,
+            error_code=str(resp.http_status),
+            reason=_response_reason(resp),
+        )
 
     client = pool_client_factory(basic_user=username, basic_password=password)
     resp = client.get(_ENDPOINTS["v1"]["dags"], authed=True)
     if resp.transport_error:
-        return CredentialResult(state="transient_failure", username=username)
+        return CredentialResult(state="transient_failure", username=username, reason=_response_reason(resp))
     if resp.http_status == 401 and _looks_like_airflow_problem(resp, 401):
-        return CredentialResult(state="invalid", username=username, error_code="401")
+        return CredentialResult(state="invalid", username=username, error_code="401", reason=_response_reason(resp))
     if resp.http_status in {401, 403}:
         if resp.http_status == 403 and _looks_like_airflow_problem(resp, 403):
             for path, collection in (
@@ -427,7 +492,12 @@ def verify_credential(pool_client_factory: Any, generation: str, username: str, 
                 return CredentialResult(
                     state="invalid", username=username, error_code=str(resp.http_status), proof_surface="web"
                 )
-        return CredentialResult(state="verification_unavailable", username=username, error_code=str(resp.http_status))
+        return CredentialResult(
+            state="verification_unavailable",
+            username=username,
+            error_code=str(resp.http_status),
+            reason=_response_reason(resp),
+        )
     dag_access = _resource_access_from_response(resp, "dags", max_items=None)
     if resp.http_status == 200 and dag_access.status == "allowed":
         return CredentialResult(
@@ -448,7 +518,12 @@ def verify_credential(pool_client_factory: Any, generation: str, username: str, 
                 ),
             ),
         )
-    return CredentialResult(state="verification_unavailable", username=username, error_code=str(resp.http_status))
+    return CredentialResult(
+        state="verification_unavailable",
+        username=username,
+        error_code=str(resp.http_status),
+        reason=_response_reason(resp),
+    )
 
 
 # --- authenticated resource access ----------------------------------------
@@ -469,28 +544,44 @@ def _resource_access_from_response(
     resp: AirflowResponse, collection_key: str, *, max_items: int | None = 1
 ) -> ResourceAccess:
     if resp.transport_error:
-        return ResourceAccess(status="unknown", error="transport_error")
-    if resp.http_status in {401, 403}:
-        return ResourceAccess(status="denied", http_status=resp.http_status)
-    if resp.http_status != 200:
-        return ResourceAccess(status="unknown", http_status=resp.http_status, error=f"http_{resp.http_status}")
+        return ResourceAccess(
+            status="unknown", http_status=resp.http_status, error="transport_error", error_detail=_response_reason(resp)
+        )
     if resp.truncated:
-        return ResourceAccess(status="unknown", http_status=200, error="response_truncated")
+        return ResourceAccess(
+            status="unknown",
+            http_status=resp.http_status,
+            error="response_truncated",
+            error_detail=_response_reason(resp),
+        )
+    if resp.http_status in {401, 403}:
+        return ResourceAccess(status="denied", http_status=resp.http_status, error_detail=_response_reason(resp))
+    if resp.http_status != 200:
+        return ResourceAccess(
+            status="unknown",
+            http_status=resp.http_status,
+            error=f"http_{resp.http_status}",
+            error_detail=_response_reason(resp),
+        )
     payload = resp.json()
     if not isinstance(payload, dict):
-        return ResourceAccess(status="unknown", http_status=200, error="invalid_collection")
+        return ResourceAccess(
+            status="unknown", http_status=200, error="invalid_collection", error_detail=_response_reason(resp)
+        )
     items = payload.get(collection_key)
     total = payload.get("total_entries")
     if (
         not isinstance(items, list)
-        or any(not isinstance(item, dict) for item in items)
+        or not _collection_rows_valid(items, collection_key)
         or not isinstance(total, int)
         or isinstance(total, bool)
         or total < 0
         or (max_items is not None and len(items) > max_items)
         or len(items) > total
     ):
-        return ResourceAccess(status="unknown", http_status=200, error="invalid_collection")
+        return ResourceAccess(
+            status="unknown", http_status=200, error="invalid_collection", error_detail=_response_reason(resp)
+        )
     return ResourceAccess(status="allowed", count=total, http_status=200)
 
 
@@ -514,7 +605,7 @@ def _auth_resource_evidence(
         and response.request_url == response.final_url == endpoint + path
         and access.status in {"allowed", "denied"}
     )
-    return AuthResourceEvidence(endpoint, username, password, observed) if observed else None
+    return AuthResourceEvidence(endpoint, username, password, observed, _request_headers()) if observed else None
 
 
 def classify_capabilities(client: AirflowClient, generation: str) -> AirflowCapabilities:
@@ -607,6 +698,9 @@ class AirflowLifecycleState:
         return selected
 
     def close(self) -> None:
+        self.bearer_tokens.clear()
+        self.bearer_token = None
+        self.version_probe = None
         self.pool.close()
 
 
@@ -699,12 +793,34 @@ def _detect_detect_record_steps(ctx: Any) -> Any:
         record["version"] = detection.version
     if detection.status == "confirmed" and detection.api_generation:
         anon = yield DetectCall(classify_anonymous, (client, detection.api_generation), {})
+        context = _header_context()
+        if context is not None:
+            record["http_auth_context"] = context
+            record["auth_inference_reason"] = context["reason"]
+            record["request_dags_allowed"] = anon.dags_allowed
+            record["request_keys_allowed"] = anon.keys_allowed
+            record["request_connections_allowed"] = anon.connections_allowed
+            record["request_auth_method"] = anon.auth_method
+            anon = replace(
+                anon,
+                auth_required=None,
+                dags_allowed=None,
+                keys_allowed=None,
+                connections_allowed=None,
+                auth_method="custom_headers",
+            )
         record["auth_required"] = anon.auth_required
         record["dags_allowed"] = anon.dags_allowed
         record["anonymous_dags_allowed"] = anon.dags_allowed
         record["keys_allowed"] = anon.keys_allowed
         record["connections_allowed"] = anon.connections_allowed
         record["auth_method"] = anon.auth_method
+        if anon.resource_errors:
+            record["anonymous_resource_errors"] = dict(anon.resource_errors)
+            debug = getattr(ctx, "debug_emit", None)
+            if callable(debug):
+                for resource, reason in anon.resource_errors.items():
+                    debug(f"airflow anonymous {resource} verification unavailable reason={reason}")
         if anon.auth_required is False:
             # A public DAG endpoint returns the same successful response with
             # or without Basic credentials.  Treating that response as proof of
@@ -752,6 +868,14 @@ def auth_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
         return dict(prior)
     generation = str(prior.get("api_generation") or "v1")
     merged = dict(prior)
+    for name in tuple(merged):
+        if name.startswith("authenticated_") or name in {
+            "credential_capabilities",
+            "request_capabilities",
+            "credential_proof_surface",
+            "credential_verification_reason",
+        }:
+            merged.pop(name, None)
 
     def factory(basic_user: str | None = None, basic_password: str | None = None) -> AirflowClient:
         return _client_for(ctx, basic_user=basic_user, basic_password=basic_password)
@@ -768,6 +892,14 @@ def auth_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
         credential_state = "verification_unavailable"
         error_code = "anonymous_access_already_succeeded"
     merged["credential_state"] = credential_state
+    context = _header_context()
+    if context is not None:
+        merged["http_auth_context"] = context
+    if result.reason:
+        merged["credential_verification_reason"] = result.reason
+        debug = getattr(ctx, "debug", None)
+        if callable(debug):
+            debug("Airflow credential verification: " + result.reason)
     if result.proof_surface:
         merged["credential_proof_surface"] = result.proof_surface
     merged["credential_results"] = [{"username": result.username, "state": credential_state, "error_code": error_code}]
@@ -784,7 +916,7 @@ def auth_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
         else None
     )
     merged["default_credentials"] = getattr(credential, "source", "") == "default" and merged["provided_credentials_ok"]
-    if merged["provided_credentials_ok"]:
+    if merged["provided_credentials_ok"] or context is not None:
         try:
             merged = (
                 capabilities_record(ctx, merged, auth_evidence=result.resource_evidence)
@@ -802,6 +934,45 @@ def capabilities_record(
     ctx: Any, prior: dict[str, Any], *, auth_evidence: AuthResourceEvidence | None = None
 ) -> dict[str, Any]:
     merged = dict(prior)
+    context = _header_context()
+    if context is not None:
+        generation = str(prior.get("api_generation") or "v1")
+        credential = ctx.credential
+        state = getattr(ctx, "lifecycle_state", None)
+        token = (
+            state.bearer_tokens.get((str(credential.username), str(credential.password)))
+            if isinstance(state, AirflowLifecycleState)
+            else None
+        )
+        client = (
+            _client_for(ctx, bearer_token=token)
+            if generation == "v2"
+            else _client_for(
+                ctx,
+                basic_user=getattr(credential, "username", None),
+                basic_password=getattr(credential, "password", None),
+            )
+        )
+        observed = (
+            dict(auth_evidence.resources)
+            if (
+                auth_evidence is not None
+                and auth_evidence.username == getattr(credential, "username", None)
+                and auth_evidence.password == getattr(credential, "password", None)
+                and auth_evidence.endpoint
+                == str(getattr(client, "base_url", "")) + str(getattr(client, "base_path", ""))
+                and auth_evidence.request_headers == _request_headers()
+            )
+            else {}
+        )
+        endpoints = _ENDPOINTS[generation]
+        merged["http_auth_context"] = context
+        merged["request_capabilities"] = {
+            name: asdict(observed.get(name) or _resource_access(client, endpoints[name], collection))
+            for name, collection in (("dags", "dags"), ("keys", "variables"), ("connections", "connections"))
+        }
+        merged.pop("_credential_capabilities_pending", None)
+        return merged
     if isinstance(prior.get("credential_capabilities"), dict):
         return merged
     if prior.get("credential_proof_surface") == "web" or str(prior.get("credential_state") or "") not in {
@@ -815,10 +986,20 @@ def capabilities_record(
     if generation == "v2":
         state = getattr(ctx, "lifecycle_state", None)
         token = (
-            state.bearer_tokens.get((str(credential.username), str(credential.password)), state.bearer_token)
+            state.bearer_tokens.get((str(credential.username), str(credential.password)))
             if isinstance(state, AirflowLifecycleState)
             else None
         )
+        if token is None:
+            for name in ("dags", "keys", "connections"):
+                merged[f"authenticated_{name}_access"] = "unknown"
+                merged[f"authenticated_{name}_count"] = None
+                merged[f"authenticated_{name}_error"] = "selected credential bearer token unavailable"
+            merged["credential_capabilities"] = {
+                key: value for key, value in merged.items() if key.startswith("authenticated_")
+            }
+            merged.pop("_credential_capabilities_pending", None)
+            return merged
         client = _client_for(ctx, bearer_token=token)
     else:
         client = _client_for(
@@ -831,6 +1012,7 @@ def capabilities_record(
         and isinstance(getattr(credential, "password", None), str)
         and auth_evidence.username == credential.username
         and auth_evidence.password == credential.password
+        and auth_evidence.request_headers == _request_headers()
         and auth_evidence.endpoint == str(getattr(client, "base_url", "")) + str(getattr(client, "base_path", ""))
     ):
         observed = dict(auth_evidence.resources)
@@ -853,6 +1035,8 @@ def capabilities_record(
         merged[f"authenticated_{name}_http_status"] = access.http_status
         if access.error:
             merged[f"authenticated_{name}_error"] = access.error
+        if access.error_detail:
+            merged[f"authenticated_{name}_error_detail"] = access.error_detail
     merged.pop("_credential_capabilities_pending", None)
     merged["credential_capabilities"] = {
         key: value for key, value in merged.items() if key.startswith("authenticated_")
@@ -862,6 +1046,8 @@ def capabilities_record(
 
 def discover_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
     merged = dict(prior)
+    if _header_context() is not None and not isinstance(merged.get("request_capabilities"), dict):
+        merged = capabilities_record(ctx, merged)
     discover_requested = bool(getattr(ctx.args, "discover", False))
     dump_requested = bool(getattr(ctx.args, "dump", False))
     show_dags_value = getattr(ctx.args, "show_dags", False)
@@ -897,7 +1083,11 @@ def discover_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
     generation = str(prior.get("api_generation") or "")
     if prior.get("detection_status") != "confirmed" or generation not in {"v1", "v2"}:
         return merged
-    if prior.get("credential_proof_surface") == "web" and prior.get("auth_required") is True:
+    if (
+        prior.get("credential_proof_surface") == "web"
+        and prior.get("auth_required") is True
+        and _header_context() is None
+    ):
         if show_dags_requested:
             merged["dag_ids_error"] = "api_credentials_unverified"
         if show_dagsources_requested:
@@ -923,14 +1113,15 @@ def discover_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
         return merged
     credential = ctx.credential
     credential_ok = prior.get("provided_credentials_ok") is True
+    actual_header_read = _header_context() is not None
     if generation == "v2":
         state = getattr(ctx, "lifecycle_state", None)
         token = (
             state.bearer_tokens.get((str(credential.username), str(credential.password)))
-            if isinstance(state, AirflowLifecycleState) and credential_ok
+            if isinstance(state, AirflowLifecycleState) and (credential_ok or actual_header_read)
             else None
         )
-        if credential_ok and token is None:
+        if credential_ok and token is None and _header_context() is None:
             if show_dagsources_requested:
                 merged["dag_sources_error"] = "bearer_token_unavailable"
             if discover_requested:
@@ -952,8 +1143,12 @@ def discover_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
     else:
         client = _client_for(
             ctx,
-            basic_user=str(credential.username) if credential_ok else None,
-            basic_password=str(credential.password) if credential_ok else None,
+            basic_user=str(credential.username)
+            if (credential_ok or actual_header_read) and credential.username is not None
+            else None,
+            basic_password=str(credential.password)
+            if (credential_ok or actual_header_read) and credential.password is not None
+            else None,
         )
 
     show_dags_limit = (
@@ -970,7 +1165,7 @@ def discover_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
     # These read-only sections precede discovery in both the final renderer and
     # the live output. Do not issue their requests when an authenticated API is
     # known to be closed and no credential has been verified.
-    can_read = credential_ok or prior.get("auth_required") is not True
+    can_read = credential_ok or prior.get("auth_required") is not True or _header_context() is not None
     if show_dags_requested:
         if can_read:
             dags = list_dag_ids(client, generation, limit=show_dags_limit)
@@ -1058,8 +1253,12 @@ def discover_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
         include_dag_sources=True,
         include_variables=True,
         include_connections=True,
+        include_server_config=can_read
+        and not any(getattr(ctx.args, name, None) for name in ("dag", "dagsource", "key", "connection"))
+        and not (dump_requested and show_dagsources_requested),
     )
     live_emit = getattr(ctx, "live_emit", None)
+    checkpoint = None
 
     if discover_requested and callable(live_emit):
         from . import render
@@ -1081,21 +1280,34 @@ def discover_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
             disk_emit = getattr(ctx, "live_discovery_value", None)
             if not callable(disk_emit):
                 return False
+            if checkpoint is not None:
+                disk_ack = getattr(ctx, "live_discovery_value_ack", None)
+                return (
+                    checkpoint.emit(
+                        lambda: disk_ack(
+                            "AIRFLOW", ctx.host, ctx.port, finding_type=finding.get("type"), value=value, place=place
+                        )
+                    )
+                    if callable(disk_ack)
+                    else False
+                )
             disk_emit("AIRFLOW", ctx.host, ctx.port, finding_type=finding.get("type"), value=value, place=place)
             return True
-        live_emit(
-            [
-                format_discovery_finding_line(
-                    "AIRFLOW",
-                    ctx.host,
-                    ctx.port,
-                    severity=finding.get("confidence"),
-                    finding_type=finding.get("type"),
-                    value=value,
-                    place=place,
-                )
-            ]
-        )
+        finding_lines = [
+            format_discovery_finding_line(
+                "AIRFLOW",
+                ctx.host,
+                ctx.port,
+                severity=finding.get("confidence"),
+                finding_type=finding.get("type"),
+                value=value,
+                place=place,
+            )
+        ]
+        if checkpoint is not None:
+            ack = getattr(ctx, "live_emit_ack", None)
+            return checkpoint.emit(lambda: ack(finding_lines)) if callable(ack) else False
+        live_emit(finding_lines)
         return True
 
     nested_scheduler = getattr(ctx, "nested_scheduler", None)
@@ -1107,6 +1319,13 @@ def discover_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
     discovery_started_at = getattr(ctx, "discovery_started_at", None)
     if discovery_started_at is not None:
         discover_kwargs["started_at"] = discovery_started_at
+    from .completed_discovery import open_checkpoint
+
+    checkpoint = open_checkpoint(ctx, merged, client, generation)
+    if checkpoint is not None:
+        discover_kwargs["_completed_checkpoint"] = checkpoint
+        previous_cancelled = discover_kwargs.get("cancelled")
+        discover_kwargs["cancelled"] = lambda: checkpoint.stopped() or bool(previous_cancelled and previous_cancelled())
     report = discover_task_logs(client, generation, config, **discover_kwargs)
     merged["discover_report"] = report
     if callable(live_emit):

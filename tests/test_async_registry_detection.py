@@ -81,13 +81,11 @@ def test_all_vendor_records_and_requests_match(monkeypatch, product, positive):
         "console": None,
     }
     ctx.lifecycle_state = actions.registry_lifecycle_state_factory(ctx)
-    actions._BEARER_TOKEN_CACHE.clear()
     expected = actions.detect_registry(ctx, opts)
     expected_calls = calls[:]
     ctx.lifecycle_state.close()
     calls.clear()
     ctx.lifecycle_state = actions.registry_lifecycle_state_factory(ctx)
-    actions._BEARER_TOKEN_CACHE.clear()
 
     class Native:
         timeout = 1

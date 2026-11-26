@@ -3,9 +3,22 @@
     "anonymous": "denied",
     "anonymous_endpoints": [],
     "api_endpoint": "http://127.0.0.1:15672",
+    "attempted_credentials": [
+      {
+        "credential_error": null,
+        "credential_http_status": 401,
+        "credential_state": "rejected",
+        "error": null,
+        "password": "wrong",
+        "source": "provided",
+        "status": "detected",
+        "username": "guest"
+      }
+    ],
     "auth_required": true,
     "credential_error": null,
     "credential_http_status": 401,
+    "credential_password": "wrong",
     "credential_state": "rejected",
     "credential_type": "basic",
     "credential_username": "guest",

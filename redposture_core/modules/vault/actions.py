@@ -20,7 +20,9 @@ from ...discovery_frontier import DiscoveryFrontier
 from ...discovery_sources import SourceManifest
 from ...discovery_spool import SpoolingRecords
 from ...discovery_values import DiskBackedText
+from ...http_headers import HttpAuthHeaderContext, http_auth_header_context
 from ...json_stream import JSONPath, JSONScalarStream
+from ...scheduler import NestedSchedulerCancelled
 from ...storage_discovery import DiscoveryCollector
 from ..token_api import ReadBudget, json_value
 from .policy import safe_vault_path
@@ -132,6 +134,38 @@ def _json(response: HttpResponse) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
+def _catalog_entries(data: dict[str, Any] | None) -> dict[str, Any] | None:
+    if data is None:
+        return None
+    # Current Vault wraps the catalogue in data; older responses also exposed
+    # the mounts directly. A generic empty object is not a typed empty catalogue.
+    entries = data.get("data") if "data" in data else data if data else None
+    if not isinstance(entries, dict) or not all(
+        isinstance(name, str)
+        and len(name) > 1
+        and name.endswith("/")
+        and isinstance(item, dict)
+        and isinstance(item.get("type"), str)
+        and bool(item["type"])
+        for name, item in entries.items()
+    ):
+        return None
+    return entries
+
+
+def _response_reason(response: HttpResponse, path: str) -> str:
+    reason = f"GET {path} returned status={response.status}"
+    if response.error:
+        reason += f"; {response.error}"
+    if response.truncated:
+        reason += "; incomplete response"
+    data = _json(response)
+    errors = data.get("errors") if data is not None else None
+    if isinstance(errors, list):
+        reason += "".join(f"; {item}" for item in errors if isinstance(item, str))
+    return reason
+
+
 def _base(ctx: Any, scheme: str) -> str:
     return build_http_target_url(ctx.host, ctx.port, "/", default_scheme=scheme, override_bound_scheme=True).rstrip("/")
 
@@ -168,6 +202,40 @@ def _vault_health(data: dict[str, Any] | None) -> bool:
 
 def _header(response: HttpResponse, name: str) -> str:
     return next((str(value) for key, value in response.headers.items() if key.lower() == name.lower()), "")
+
+
+def _header_evidence(
+    context: HttpAuthHeaderContext,
+    response: HttpResponse | None,
+    *,
+    read_ok: bool,
+    phase: str,
+) -> dict[str, Any]:
+    if not context.custom_header_names:
+        return {}
+    status = response.status if response is not None else 0
+    reason = "anonymous policy is not established: request carries custom HTTP authentication headers: " + ", ".join(
+        context.custom_header_names
+    )
+    if phase == "auth" and not context.matches_intended_credentials:
+        reason = "submitted token is replaced or confounded by custom HTTP authentication headers: " + ", ".join(
+            context.custom_header_names
+        )
+    reason += f"; {phase} HTTP status={status}"
+    if response is not None and response.error:
+        reason += f"; {response.error}"
+    return {
+        "http_auth_context": {
+            "source": "custom_headers",
+            "header_names": list(context.custom_header_names),
+            "replaced_header_names": list(context.replaced_header_names),
+            "request_access": "allowed" if read_ok else "denied" if status in {401, 403} else "unknown",
+            "phase": phase,
+            "reason": reason,
+        },
+        "auth_inference_error": reason,
+        "debug_events": [f"http_auth_context source=custom_headers {reason}"],
+    }
 
 
 def detect_record(ctx: Any) -> dict[str, Any]:
@@ -220,8 +288,33 @@ def detect_requests(ctx: Any) -> DetectionRequests:
             sealed = data["sealed"]
             mounts = (yield (base, "/v1/sys/mounts")) if initialized and not sealed else None
             mounts_data = _json(mounts) if mounts is not None and mounts.status == 200 else None
-            anonymous = bool(mounts_data and isinstance(mounts_data.get("data"), dict))
-            auth_required = False if anonymous else True if mounts is not None and mounts.status in {401, 403} else None
+            entries = _catalog_entries(mounts_data)
+            header_context = http_auth_header_context()
+            read_ok = entries is not None
+            denied = mounts is not None and mounts.status in {401, 403} and not mounts.error and not mounts.truncated
+            completed_catalog: dict[str, Any] = {}
+            if entries is not None:
+                completed_catalog = {
+                    "mounts_count": len(entries),
+                    "mounts_access": "allowed",
+                    "inventory_source": "custom_headers" if header_context.custom_header_names else "anonymous",
+                    "mounts_observation_phase": "detect",
+                }
+                if getattr(ctx.args, "show_mounts", False):
+                    completed_catalog["mounts"] = _mount_rows(entries)
+            anonymous = None if header_context.custom_header_names else True if read_ok else False if denied else None
+            auth_required = False if anonymous else True if denied else None
+            if header_context.custom_header_names:
+                auth_required = None
+            policy_evidence = _header_evidence(header_context, mounts, read_ok=read_ok, phase="detect")
+            if not policy_evidence and anonymous is None:
+                reason = (
+                    f"anonymous mount catalogue not requested (initialized:{initialized}) (sealed:{sealed})"
+                    if mounts is None
+                    else _response_reason(mounts, "/v1/sys/mounts")
+                    + "; response did not contain a complete mount catalogue"
+                )
+                policy_evidence = {"auth_inference_error": reason, "debug_events": [reason]}
             return {
                 "host": ctx.host,
                 "port": ctx.port,
@@ -244,6 +337,8 @@ def detect_requests(ctx: Any) -> DetectionRequests:
                 "auth_required": auth_required,
                 "anonymous_access": anonymous,
                 "api_endpoint": base,
+                **completed_catalog,
+                **policy_evidence,
             }
         if index == 0 and response.status > 0 and not http_response_requires_https(response.status, response.body):
             break
@@ -265,6 +360,7 @@ def auth_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
     if not token:
         return result
     response = _request(_client(ctx), str(prior["api_endpoint"]), "/v1/auth/token/lookup-self", token=token)
+    header_context = http_auth_header_context({"X-Vault-Token": token})
     data = _json(response)
     identity = data.get("data") if isinstance(data, dict) else None
     valid = bool(
@@ -273,10 +369,12 @@ def auth_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
         and isinstance(identity.get("id"), str)
         and hmac.compare_digest(identity["id"].encode(), token.encode())
         and isinstance(identity.get("policies"), list)
+        and all(isinstance(policy, str) for policy in identity["policies"])
     )
     errors = data.get("errors") if isinstance(data, dict) else None
     invalid = (
-        response.status in {400, 401, 403}
+        header_context.matches_intended_credentials
+        and response.status in {400, 401, 403}
         and isinstance(errors, list)
         and any(isinstance(item, str) and "invalid token" in item.lower() for item in errors)
     )
@@ -288,9 +386,25 @@ def auth_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
         if valid
         else "Vault explicitly rejected token"
         if invalid
-        else "lookup-self did not verify token"
+        else "lookup-self did not verify token; " + _response_reason(response, "/v1/auth/token/lookup-self")
     )
+    if not valid and not invalid:
+        result["debug_events"] = list(prior.get("debug_events") or []) + [result["credential_verification_reason"]]
     result["auth_http_status"] = response.status
+    evidence = _header_evidence(
+        header_context,
+        response,
+        read_ok=response.status == 200
+        and isinstance(identity, dict)
+        and isinstance(identity.get("id"), str)
+        and isinstance(identity.get("policies"), list),
+        phase="auth",
+    )
+    if evidence:
+        evidence["debug_events"] = list(prior.get("debug_events") or []) + evidence["debug_events"]
+        result.update(evidence)
+        if not valid and not invalid:
+            result["credential_verification_reason"] = evidence["auth_inference_error"]
     result["status"] = (
         "valid_credentials"
         if valid
@@ -305,7 +419,31 @@ def auth_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
         result["token_ttl"] = identity.get("ttl") if type(identity.get("ttl")) is int else None
         result["token_renewable"] = identity.get("renewable") if type(identity.get("renewable")) is bool else None
         result["weak_token_accepted"] = getattr(credential, "source", "") == "default"
+    if not valid and not invalid:
+        debug = getattr(ctx, "debug_emit", None)
+        if callable(debug):
+            debug("vault token verification unavailable reason=" + result["credential_verification_reason"])
     return result
+
+
+def _mount_rows(entries: dict[str, Any]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for name, item in sorted(entries.items()):
+        if not isinstance(name, str) or not isinstance(item, dict):
+            continue
+        rows.append(
+            {
+                "path": name,
+                "type": item.get("type") if isinstance(item.get("type"), str) else None,
+                "description": item.get("description") if isinstance(item.get("description"), str) else None,
+                "options": item.get("options") if isinstance(item.get("options"), dict) else {},
+                "running_plugin_version": item.get("running_plugin_version")
+                if isinstance(item.get("running_plugin_version"), str)
+                else None,
+                "running_sha256": item.get("running_sha256") if isinstance(item.get("running_sha256"), str) else None,
+            }
+        )
+    return rows
 
 
 def _inventory_section(
@@ -316,11 +454,15 @@ def _inventory_section(
     budget: ReadBudget | None = None,
     *,
     stream_large_mounts: bool = False,
+    diagnostics: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]] | None, str]:
     if budget is not None and not budget.allowed():
         return None, "unknown"
     scoped = client if budget is None else budget.scoped(client)
     response = _request(scoped, base, path, token=token, timeout=budget.timeout() if budget is not None else None)
+    if diagnostics is not None:
+        diagnostics["http_status"] = response.status
+        diagnostics["error"] = _response_reason(response, path)
     if (
         stream_large_mounts
         and budget is not None
@@ -340,21 +482,11 @@ def _inventory_section(
     if budget is not None and not budget.consume(response):
         return None, "unknown"
     data = _json(response)
-    entries = data.get("data", data) if isinstance(data, dict) else None
-    if response.status == 200 and isinstance(entries, dict):
-        rows: list[dict[str, Any]] = []
-        for name, item in sorted(entries.items()):
-            if not isinstance(name, str) or not isinstance(item, dict):
-                continue
-            rows.append(
-                {
-                    "path": name,
-                    "type": item.get("type") if isinstance(item.get("type"), str) else None,
-                    "description": item.get("description") if isinstance(item.get("description"), str) else None,
-                    "options": item.get("options") if isinstance(item.get("options"), dict) else {},
-                }
-            )
-        return rows, "allowed"
+    entries = _catalog_entries(data)
+    if response.status == 200 and entries is not None:
+        return _mount_rows(entries), "allowed"
+    if response.error or response.truncated:
+        return None, "unknown"
     return None, "denied" if response.status in {401, 403} else "rate_limited" if response.status == 429 else "unknown"
 
 
@@ -399,7 +531,7 @@ def _stream_mounts(
     def on_string(path: JSONPath, value: str, final: bool) -> None:
         nonlocal invalid
         parent = path[:-1]
-        if parent in active and path[-1] in {"type", "description"}:
+        if parent in active and path[-1] in {"type", "description", "running_plugin_version", "running_sha256"}:
             field = str(path[-1])
             row = active[parent]
         elif path[-2:] == ("options", "version") and path[:-2] in active:
@@ -694,18 +826,32 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
     base = str(prior["api_endpoint"])
     credential = getattr(ctx, "credential", None)
     token = getattr(credential, "token", None) if prior.get("token_valid") is True else None
+    if http_auth_header_context().custom_header_names:
+        result["inventory_source"] = "custom_headers"
     budget = ReadBudget(ctx.args, started_at=getattr(ctx, "discovery_started_at", None)) if discover else None
-    collector = DiscoveryCollector("vault", ctx, prior) if discover else None
+    from .completed_discovery import build_collector
+
+    collector = build_collector(ctx, prior, fallback=DiscoveryCollector) if discover else None
     if collector is not None:
         collector.source_manifest = SourceManifest()
         collector.source_manifest.request("vault.mounts", scope="metadata_catalog_only")
+        collector.declare_sources("static_pki_urls", "static_pki_cluster", "static_ldap_configuration")
     requested: list[str] = []
     access: list[str] = []
     if show_mounts or discover:
         requested.append("mounts")
-        mounts, status = _inventory_section(client, base, "/v1/sys/mounts", token, budget, stream_large_mounts=discover)
+        diagnostics: dict[str, Any] = {}
+        mounts, status = _inventory_section(
+            client, base, "/v1/sys/mounts", token, budget, stream_large_mounts=discover, diagnostics=diagnostics
+        )
         access.append(status)
         result["mounts_access"] = status
+        if mounts is None:
+            result["mounts_error"] = diagnostics.get("error") or "mount catalogue unavailable"
+            if prior.get("mounts_access") == "allowed" and type(prior.get("mounts_count")) is int:
+                result["mounts_access"] = "allowed"
+                result["mounts_latest_access"] = status
+                result["mounts_snapshot_partial"] = True
         if collector is not None:
             assert collector.source_manifest is not None
             collector.source_manifest.finish(
@@ -715,6 +861,14 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
                 collector.source_manifest.read("vault.mounts", len(mounts))
         if mounts is not None:
             result["mounts_count"] = len(mounts)
+            result["inventory_source"] = (
+                "custom_headers"
+                if http_auth_header_context().custom_header_names
+                else "provided_token"
+                if token
+                else "anonymous"
+            )
+            result["mounts_observation_phase"] = "data"
             result["mounts"] = mounts if show_mounts else None
             if show_mounts and isinstance(mounts, SpoolingRecords):
                 result["mounts_snapshot_partial"] = True
@@ -735,8 +889,11 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
                 result["kv_discovery_partial"] = partial
                 result["kv_discovery_reasons"] = reasons
                 result["kv_secrets_read"] = read_count
+                from .discover_config import ENGINES, discover_static_mount
+
                 if getattr(ctx.args, "mount", None) and not any(
-                    item["path"] == ctx.args.mount and item.get("type") in {"kv", "generic", "cubbyhole", "transit"}
+                    item["path"] == ctx.args.mount
+                    and item.get("type") in {"kv", "generic", "cubbyhole", "transit", *ENGINES}
                     for item in mounts
                 ):
                     result["kv_discovery_partial"] = True
@@ -755,12 +912,30 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
                         discover_transit_mount(
                             client, base, str(mount["path"]), token, budget, collector, collector.source_manifest
                         )
-                    elif mount.get("type") not in {"kv", "generic", "cubbyhole", "system"}:
+                    elif mount.get("type") not in {"kv", "generic", "cubbyhole", "system", *ENGINES}:
                         collector.source_manifest.request("vault.unsupported_engines", implemented=False)
                         collector.source_manifest.finish("vault.unsupported_engines", complete=False, unsupported=True)
                         collector.partial(
                             "vault/" + str(mount.get("path")), "unsupported_readonly_engine:" + str(mount.get("type"))
                         )
+                checkpoint = getattr(collector, "checkpoint_inventory", None)
+                if callable(checkpoint):
+                    checkpoint(result)
+                try:
+                    for mount in mounts:
+                        if (not selected or mount.get("path") == selected) and mount.get("type") in ENGINES:
+                            discover_static_mount(client, base, mount, token, budget, collector)
+                except NestedSchedulerCancelled as exc:
+                    # Catalogue metadata alone is not a completed content
+                    # frontier. Preserve only an already acknowledged object.
+                    static_sources = collector.source_manifest.result()
+                    if not any(row["id"].startswith("vault.static_") and row["read"] for row in static_sources):
+                        raise
+                    collector.partial("vault/static_configuration", "cancelled")
+                    result.update(partial=True, cancelled=True, error=str(exc), inventory_status="partial")
+                    result["inventory_requested"] = requested
+                    result["content_discovery"] = collector.result()
+                    return result
                 result["content_discovery"] = collector.result()
         elif discover:
             result["kv_discovery_partial"] = True
@@ -781,7 +956,7 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
         and not result.get("kv_discovery_partial")
         and not result.get("mounts_snapshot_partial")
         else "partial"
-        if "allowed" in access
+        if "allowed" in access or result.get("mounts_snapshot_partial")
         else "unavailable"
     )
     result["inventory_requested"] = requested

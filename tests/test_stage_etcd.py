@@ -648,9 +648,9 @@ def test_audit_etcd_authenticated_reads_propagate_token_and_render_selected_defa
             assert isinstance(payload, dict)
             token_calls.append((payload, auth_token))
             if payload.get("count_only"):
-                return 200, "{}"
+                return 200, '{"header":{"revision":"3"}}'
             if payload.get("key") == etcd._b64_encode_text("/wanted"):
-                return 200, '{"kvs":[]}'
+                return 200, '{"header":{"revision":"3"},"kvs":[]}'
             return 200, '{"kvs":[],"more":false}'
         raise AssertionError(path)
 
@@ -1038,7 +1038,7 @@ def test_dump_v2_and_v3_helpers_cover_error_and_success_paths(monkeypatch: pytes
     ) -> tuple[int, str]:
         _ = (host, port, method, timeout, payload)
         if path.endswith("/missing"):
-            return 404, ""
+            return 404, '{"errorCode":100,"message":"Key not found"}'
         if path.endswith("/broken"):
             return 500, ""
         if path.endswith("/invalid-json"):
@@ -1051,7 +1051,7 @@ def test_dump_v2_and_v3_helpers_cover_error_and_success_paths(monkeypatch: pytes
 
     monkeypatch.setattr("redposture_core.stage_etcd._http_json_request", fake_http_v2)
     assert etcd._dump_v2_key("127.0.0.1", 2379, "/missing", 1.0) == (
-        {"key": "/missing", "value": "<not found>", "error": None},
+        {"key": "/missing", "value": "<not found>", "error": None, "found": False},
         None,
     )
     assert etcd._dump_v2_key("127.0.0.1", 2379, "/broken", 1.0) == (None, "/v2/keys/broken returned status 500")
@@ -1064,11 +1064,11 @@ def test_dump_v2_and_v3_helpers_cover_error_and_success_paths(monkeypatch: pytes
         "/v2/keys/invalid-node returned invalid node",
     )
     assert etcd._dump_v2_key("127.0.0.1", 2379, "/dir", 1.0) == (
-        {"key": "/dir", "value": "<dir>", "error": None},
+        {"key": "/dir", "value": "<dir>", "error": None, "found": True},
         None,
     )
     assert etcd._dump_v2_key("127.0.0.1", 2379, "/ok", 1.0) == (
-        {"key": "/ok", "value": "1", "error": None},
+        {"key": "/ok", "value": "1", "error": None, "found": True},
         None,
     )
 
@@ -1080,8 +1080,8 @@ def test_dump_v2_and_v3_helpers_cover_error_and_success_paths(monkeypatch: pytes
         [{"key": "/a", "value": "1", "error": None}],
         None,
     )
-    assert etcd._dump_v3_key("127.0.0.1", 2379, "/key", 1.0) == (
-        {"key": "/a", "value": "1", "error": None},
+    assert etcd._dump_v3_key("127.0.0.1", 2379, "/a", 1.0) == (
+        {"key": "/a", "value": "1", "error": None, "found": True},
         None,
     )
 
@@ -1098,18 +1098,18 @@ def test_dump_v2_and_v3_helpers_cover_error_and_success_paths(monkeypatch: pytes
     assert etcd._dump_v3_key("127.0.0.1", 2379, "/key", 1.0) == (None, "/v3/kv/range returned invalid JSON")
 
     monkeypatch.setattr("redposture_core.stage_etcd._http_json_request", lambda *_args, **_kwargs: (200, '{"kvs":"x"}'))
-    assert etcd._dump_v3_all("127.0.0.1", 2379, 1.0) == ([], None)
+    assert etcd._dump_v3_all("127.0.0.1", 2379, 1.0) == (None, "/v3/kv/range returned invalid key-value array")
     assert etcd._dump_v3_key("127.0.0.1", 2379, "/key", 1.0) == (
-        {"key": "/key", "value": "<not found>", "error": None},
         None,
+        "/v3/kv/range returned invalid selected-key array",
     )
 
     monkeypatch.setattr(
         "redposture_core.stage_etcd._http_json_request", lambda *_args, **_kwargs: (200, '{"kvs":["x"]}')
     )
     assert etcd._dump_v3_key("127.0.0.1", 2379, "/key", 1.0) == (
-        {"key": "/key", "value": "<not found>", "error": None},
         None,
+        "/v3/kv/range returned invalid selected-key entry",
     )
 
 

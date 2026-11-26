@@ -3,20 +3,60 @@
     "auth_required": true,
     "banner": "Oracle AI Database 26ai Free Release 23.26.3.0.0 - Develop, Learn, and Run for Free\nVersion 23.26.3.0.0",
     "capabilities": {
-      "can_list_dblinks": false,
+      "can_list_dblinks": null,
       "can_list_tables": true,
       "can_list_users": true,
-      "can_privesc_check": false,
+      "can_privesc_check": null,
       "can_query": true,
-      "can_read_hashes": false
+      "can_read_hashes": null
+    },
+    "capability_evidence": {
+      "can_list_dblinks": {
+        "complete": false,
+        "error": null,
+        "scope": null,
+        "state": "not_requested"
+      },
+      "can_list_tables": {
+        "complete": true,
+        "error": null,
+        "observed_count": 184,
+        "scope": "ALL_TABLES in selected schema",
+        "state": "allowed"
+      },
+      "can_list_users": {
+        "complete": true,
+        "error": null,
+        "result_scope": "DBA_USERS",
+        "scope": "DBA_USERS",
+        "state": "allowed"
+      },
+      "can_privesc_check": {
+        "complete": false,
+        "error": null,
+        "scope": null,
+        "state": "not_requested"
+      },
+      "can_query": {
+        "complete": true,
+        "error": null,
+        "scope": "completed USERENV query from DUAL",
+        "state": "allowed"
+      },
+      "can_read_hashes": {
+        "complete": false,
+        "error": null,
+        "scope": null,
+        "state": "not_requested"
+      }
     },
     "cdb_name": "FREE",
     "con_name": "FREEPDB1",
     "connect_service": "FREEPDB1",
     "connect_sid": null,
     "content_discovery": {
-      "bytes_inspected": 1026106,
-      "bytes_read": 1026106,
+      "bytes_inspected": 3721198,
+      "bytes_read": 5917939,
       "emitted_fingerprints": [],
       "findings": [
         {
@@ -81,6 +121,106 @@
           "source": "authenticated",
           "type": "password",
           "value": "ReadOnlyOracle!2026"
+        },
+        {
+          "confidence": "low",
+          "detectors": [
+            "entropy_candidate"
+          ],
+          "fingerprint": "<DOCKER_ID>",
+          "locations": [
+            {
+              "catalogue": "SYS.ALL_SOURCE",
+              "column": "TEXT",
+              "database": "FREEPDB1",
+              "first_line": 1,
+              "last_line": 374,
+              "literal_end_char": 8774,
+              "literal_kind": "comment",
+              "literal_start_char": 8712,
+              "object": "SYS.ALL_SOURCE",
+              "object_name": "DBMS_SQLQ",
+              "object_path": "$.catalog.FREEPDB1[\"SYS.ALL_SOURCE\"].SYS.DBMS_SQLQ.PACKAGE.origin_con_id=1.text",
+              "object_type": "PACKAGE",
+              "origin_con_id": 1,
+              "owner": "SYS",
+              "source": "authenticated",
+              "source_kind": "stored_program_sources"
+            },
+            {
+              "catalogue": "SYS.ALL_SOURCE",
+              "column": "TEXT",
+              "database": "FREEPDB1",
+              "first_line": 1,
+              "last_line": 374,
+              "literal_end_char": 8961,
+              "literal_kind": "comment",
+              "literal_start_char": 8899,
+              "object": "SYS.ALL_SOURCE",
+              "object_name": "DBMS_SQLQ",
+              "object_path": "$.catalog.FREEPDB1[\"SYS.ALL_SOURCE\"].SYS.DBMS_SQLQ.PACKAGE.origin_con_id=1.text",
+              "object_type": "PACKAGE",
+              "origin_con_id": 1,
+              "owner": "SYS",
+              "source": "authenticated",
+              "source_kind": "stored_program_sources"
+            },
+            {
+              "catalogue": "SYS.ALL_SOURCE",
+              "column": "TEXT",
+              "database": "FREEPDB1",
+              "first_line": 1,
+              "last_line": 374,
+              "literal_end_char": 9156,
+              "literal_kind": "comment",
+              "literal_start_char": 9094,
+              "object": "SYS.ALL_SOURCE",
+              "object_name": "DBMS_SQLQ",
+              "object_path": "$.catalog.FREEPDB1[\"SYS.ALL_SOURCE\"].SYS.DBMS_SQLQ.PACKAGE.origin_con_id=1.text",
+              "object_type": "PACKAGE",
+              "origin_con_id": 1,
+              "owner": "SYS",
+              "source": "authenticated",
+              "source_kind": "stored_program_sources"
+            }
+          ],
+          "object_path": "$.catalog.FREEPDB1[\"SYS.ALL_SOURCE\"].SYS.DBMS_SQLQ.PACKAGE.origin_con_id=1.text",
+          "occurrence_count": 3,
+          "source": "authenticated",
+          "type": "high_entropy",
+          "value": "SQL_QUARANTINE_3z0mwuq3aqsm8cfe7a0e4"
+        },
+        {
+          "confidence": "low",
+          "detectors": [
+            "entropy_candidate"
+          ],
+          "fingerprint": "<DOCKER_ID>",
+          "locations": [
+            {
+              "catalogue": "SYS.ALL_SOURCE",
+              "column": "TEXT",
+              "database": "FREEPDB1",
+              "first_line": 1,
+              "last_line": 374,
+              "literal_end_char": 9647,
+              "literal_kind": "comment",
+              "literal_start_char": 9581,
+              "object": "SYS.ALL_SOURCE",
+              "object_name": "DBMS_SQLQ",
+              "object_path": "$.catalog.FREEPDB1[\"SYS.ALL_SOURCE\"].SYS.DBMS_SQLQ.PACKAGE.origin_con_id=1.text",
+              "object_type": "PACKAGE",
+              "origin_con_id": 1,
+              "owner": "SYS",
+              "source": "authenticated",
+              "source_kind": "stored_program_sources"
+            }
+          ],
+          "object_path": "$.catalog.FREEPDB1[\"SYS.ALL_SOURCE\"].SYS.DBMS_SQLQ.PACKAGE.origin_con_id=1.text",
+          "occurrence_count": 1,
+          "source": "authenticated",
+          "type": "high_entropy",
+          "value": "SQL_QUARANTINE_3z0mwuq3aqsm8"
         },
         {
           "confidence": "low",
@@ -343,6 +483,46 @@
           "implemented": true,
           "read": 0,
           "requested": 0,
+          "unsupported": false
+        },
+        {
+          "complete": true,
+          "denied": 0,
+          "id": "oracle.stored_program_sources",
+          "implemented": true,
+          "read": 1701,
+          "requested": 1,
+          "scope": "visible_returned_objects_on_selected_database_and_owner",
+          "unsupported": false
+        },
+        {
+          "complete": true,
+          "denied": 0,
+          "id": "oracle.scheduler_job_definitions",
+          "implemented": true,
+          "read": 0,
+          "requested": 1,
+          "scope": "visible_returned_objects_on_selected_database_and_owner",
+          "unsupported": false
+        },
+        {
+          "complete": true,
+          "denied": 0,
+          "id": "oracle.scheduler_job_arguments",
+          "implemented": true,
+          "read": 0,
+          "requested": 1,
+          "scope": "visible_returned_objects_on_selected_database_and_owner",
+          "unsupported": false
+        },
+        {
+          "complete": true,
+          "denied": 0,
+          "id": "oracle.legacy_job_definitions",
+          "implemented": true,
+          "read": 0,
+          "requested": 1,
+          "scope": "visible_returned_objects_on_selected_database_and_owner",
           "unsupported": false
         }
       ],

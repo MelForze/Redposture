@@ -150,7 +150,7 @@ def test_selected_v3_key_uses_stream_after_buffered_limit(monkeypatch: Any) -> N
         discovery_budget=etcd._EtcdDiscoveryBudget(time.monotonic() + 30, 300_000_000, collector),
     )
     assert error is None
-    assert entry == {"key": "/qa/password", "value": "qa-selected-secret", "error": None}
+    assert entry == {"key": "/qa/password", "value": "qa-selected-secret", "error": None, "found": True}
     assert [item["value"] for item in collector.result()["findings"]] == ["qa-selected-secret"]
 
 

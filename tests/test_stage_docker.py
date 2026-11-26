@@ -597,8 +597,8 @@ def test_docker_inventory_error_and_empty_exec_output_branches(monkeypatch: pyte
         container_selector="web",
         exec_cmd="true",
     )
-    assert record["capabilities"]["can_list_images"] is False
-    assert record["capabilities"]["can_read_system_info"] is False
+    assert record["capabilities"]["can_list_images"] is None
+    assert record["capabilities"]["can_read_system_info"] is None
     assert record["partial"] is True
     assert record["data_complete"] is False
     assert record["partial_errors"]["images"] == "images denied"

@@ -70,12 +70,18 @@ def test_kafka_acl_probe_response_tristate_without_mutating_a_broker(
         correlation = int(kwargs["correlation_id"])
         api_key = int(kwargs["api_key"])
         topic = kafka._encode_kafka_string("orders")
+        if api_key in (kafka.KAFKA_CREATE_TOPICS, kafka.KAFKA_DELETE_TOPICS):
+            body = kwargs["body"]
+            assert isinstance(body, bytes)
+            reader = kafka._KafkaReader(body)
+            assert reader.read_i32() == 1
+            topic = kafka._encode_kafka_string(reader.read_string(nullable=False) or "")
         if api_key == kafka.KAFKA_CREATE_TOPICS:
             return struct.pack(">iii", correlation, 0, 1) + topic + struct.pack(">h", status) + struct.pack(">h", -1)
         if api_key == kafka.KAFKA_DELETE_TOPICS:
             return struct.pack(">iii", correlation, 0, 1) + topic + struct.pack(">h", status)
         if api_key == kafka.KAFKA_PRODUCE:
-            return struct.pack(">ii", correlation, 1) + topic + struct.pack(">iihqq", 1, 0, status, 0, 0)
+            return struct.pack(">ii", correlation, 1) + topic + struct.pack(">iihqqi", 1, 0, status, 0, 0, 0)
         raise AssertionError(api_key)
 
     monkeypatch.setattr(kafka, "_send_kafka_request", response)

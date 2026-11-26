@@ -211,7 +211,6 @@
       "version_source": "server_header"
     },
     "nexus_repositories": null,
-    "nexus_repository_count": 11,
     "nexus_repository_details": null,
     "port": 15004,
     "probe_status": 404,

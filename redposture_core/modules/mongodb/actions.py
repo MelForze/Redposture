@@ -8,6 +8,7 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import nullcontext
+from functools import partial
 from typing import Any, cast
 
 from ...clients import transport
@@ -34,6 +35,7 @@ from ...credential_evidence import attempt_capabilities
 from ...discovery_spool import SpoolingRecords
 from ...discovery_values import iter_json_chunks
 from ...rendering import (
+    BooleanColorRule,
     CountColorRule,
     RegexColorRule,
     format_count_value,
@@ -53,6 +55,7 @@ from ...storage_discovery import DiscoveryCollector
 from ...utils import (
     utc_now_iso,
 )
+from .completed_data import MongoDataCheckpoint
 
 # Connection-error classification + framed reads are shared via the transport layer.
 _is_timeout_error = transport.is_connection_timeout
@@ -377,13 +380,136 @@ def _mongodb_tls_kwargs(
     }
 
 
+def _database_listing_error(exc: Exception) -> str:
+    code = getattr(exc, "code", None)
+    if code in {13, 18} or (code is None and is_auth_error(exc)):
+        return "authentication required"
+    return normalize_mongodb_error(exc)
+
+
+def _database_listing_access(names: list[str] | None, error: str | None) -> bool | None:
+    if names is not None:
+        return True
+    return False if error == "authentication required" else None
+
+
 def _try_list_databases(client: MongoAuditClient) -> tuple[list[str] | None, str | None]:
     try:
         return client.list_database_names(), None
     except Exception as exc:
-        if is_auth_error(exc):
-            return None, "authentication required"
-        return None, normalize_mongodb_error(exc)
+        return None, _database_listing_error(exc)
+
+
+class _MongoFrontierCancelled(NestedSchedulerCancelled):
+    def __init__(self, reason: str, frontier: dict[str, Any]) -> None:
+        super().__init__(reason)
+        self.frontier = frontier
+
+
+def _check_mongodb_cancelled(cancelled: Callable[[], bool] | None) -> None:
+    if cancelled is not None and cancelled():
+        raise NestedSchedulerCancelled("cancelled during MongoDB auth/data")
+
+
+def _mongodb_credential_frontier(
+    template: dict[str, Any],
+    attempts: list[dict[str, Any]],
+    *,
+    complete: bool,
+    auth_required: bool | None,
+    anon_error: str | None,
+    hello: dict[str, Any],
+    version: str | None,
+) -> dict[str, Any]:
+    """Project only completed identity/catalogue facts, never unread data."""
+    history = [
+        {
+            **attempt,
+            "credential_capabilities": dict(attempt.get("credential_capabilities") or {}),
+        }
+        for attempt in attempts
+    ]
+    accepted = next((attempt for attempt in history if attempt.get("ok") is True), None)
+    explicit = [attempt for attempt in history if not attempt.get("default")]
+    explicit_ok = any(attempt.get("ok") is True for attempt in explicit)
+    state = (
+        "valid"
+        if explicit_ok
+        else "invalid"
+        if complete and explicit and all(attempt.get("ok") is False for attempt in explicit)
+        else "unverified"
+        if explicit
+        else None
+    )
+    caps = dict(accepted.get("credential_capabilities") or {}) if accepted else {}
+    first = accepted or (history[0] if history else {})
+    identity_template = {
+        key: template.get(key)
+        for key in (
+            "host",
+            "port",
+            "service",
+            "auth_db",
+            "database",
+            "show_databases",
+            "show_collections",
+            "show_indexes",
+            "dump_documents",
+            "dump_limit",
+        )
+    }
+    return {
+        **identity_template,
+        "timestamp": utc_now_iso(),
+        "is_mongodb": True,
+        "status": ("weak_default_creds" if accepted.get("default") else "valid_credentials")
+        if accepted
+        else "auth_required",
+        "auth_required": auth_required,
+        "auth_required_error": anon_error if auth_required is None else None,
+        "hello": json_safe(hello),
+        "server_version": version,
+        "provided_credentials": bool(history),
+        "provided_username": first.get("username"),
+        "provided_password": first.get("password"),
+        "effective_username": accepted.get("username") if accepted else None,
+        "credential_attempts": history,
+        "credential_capabilities": caps,
+        "credential_state": state,
+        "provided_credentials_ok": True if state == "valid" else False if state == "invalid" else None,
+        "defcreds_enabled": any(bool(attempt.get("default")) for attempt in history),
+        # Credential catalogue counts belong to the verified actor, not to
+        # a later selected-database data request that has not completed.
+        "database_count": None,
+        "capabilities": {
+            "can_list_databases": None,
+            "can_list_collections": None,
+            "can_count_documents": None,
+            "can_read_documents": None,
+            "can_list_indexes": None,
+            "can_run_command": None,
+        },
+        "error": None,
+    }
+
+
+def _mongodb_anonymous_data_frontier(
+    template: dict[str, Any],
+    attempts: list[dict[str, Any]],
+    *,
+    hello: dict[str, Any],
+    version: str | None,
+) -> dict[str, Any]:
+    """Keep proven public access separate from unverified submitted identities.
+
+    Caller must already have completed the anonymous bootstrap and allowed the
+    existing data path. This does not override the rejected-pair deep gate.
+    """
+    frontier = _mongodb_credential_frontier(
+        template, attempts, complete=True, auth_required=False, anon_error=None, hello=hello, version=version
+    )
+    frontier.update(status="open_no_auth", effective_username=None, credential_capabilities={})
+    return frontier
 
 
 def _try_credentials(
@@ -400,12 +526,14 @@ def _try_credentials(
     selected_clients: list[tuple[Any, Any]] | None = None,
     session_cache: SessionHandoff | None = None,
     metadata_only: bool = False,
+    frontier_observer: Callable[[list[dict[str, Any]], bool], None] | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     """Try every candidate; return the first success + the complete attempt log.
 
     A7 fix: transient network failures (connection refused/reset/timeout, DNS
-    blips) are NOT recorded as credential attempts — the credential was never
-    actually validated. Instead we mark them with `transient=True` so callers
+    blips) are NOT recorded as rejected credentials — the credential was never
+    actually validated. Instead we retain `ok=None` and `transient=True` so callers
     can distinguish "credentials rejected" (server said no) from "we never got
     to ask the server". Previously any exception looked like a rejected
     credential, so a brief network hiccup during the defcreds loop reported
@@ -413,9 +541,21 @@ def _try_credentials(
     """
     attempts: list[dict[str, Any]] = []
     selected: dict[str, Any] | None = None
-    for candidate in credential_candidates:
+    for candidate_index, candidate in enumerate(credential_candidates):
+        _check_mongodb_cancelled(cancelled)
         username = candidate.get("username")
         password = candidate.get("password")
+        pending = {
+            "username": username,
+            "password": password,
+            "ok": None,
+            "source": candidate.get("source") or ("default" if candidate.get("default") else "provided"),
+            "default": bool(candidate.get("default")),
+            "error": None,
+            "credential_state": "unverified",
+        }
+        if frontier_observer is not None:
+            frontier_observer([*attempts, pending], False)
         raw_client: Any = None
         lease: SessionLease | None = None
         try:
@@ -437,8 +577,11 @@ def _try_credentials(
                 )
             )
             raw_client = mongo.client
+            _check_mongodb_cancelled(cancelled)
             authenticated_hello = mongo.hello()
+            _check_mongodb_cancelled(cancelled)
             identity = mongo.run_command("admin", {"connectionStatus": 1}).get("authInfo")
+            _check_mongodb_cancelled(cancelled)
             users = identity.get("authenticatedUsers") if isinstance(identity, dict) else None
             if not isinstance(users, list) or not any(
                 isinstance(item, dict) and item.get("user") == username and item.get("db") == auth_db for item in users
@@ -452,31 +595,43 @@ def _try_credentials(
                 "error": None,
                 "credential_state": "valid",
             }
+            if frontier_observer is not None:
+                frontier_observer([*attempts, attempt], False)
             evidence: dict[str, Any] = {}
             from ...server_implementation import mongodb_implementation
 
             build_info: dict[str, Any] = {}
             try:
+                _check_mongodb_cancelled(cancelled)
                 build_info = mongo.server_info()
+                _check_mongodb_cancelled(cancelled)
+            except NestedSchedulerCancelled:
+                raise
             except Exception as exc:
                 evidence["implementation_probe_error"] = normalize_mongodb_error(exc)
             implementation = mongodb_implementation(authenticated_hello, build_info)
             if implementation is not None:
                 evidence["server_implementation"] = implementation
             try:
+                _check_mongodb_cancelled(cancelled)
                 names, database_error = _try_list_databases(mongo)
+                _check_mongodb_cancelled(cancelled)
                 evidence["database_count"] = len(names) if names is not None else None
                 evidence["database_error"] = database_error
                 count = 0
                 if names is not None:
                     count_names = getattr(mongo, "count_collection_names", None)
                     for database_name in names:
+                        _check_mongodb_cancelled(cancelled)
                         count += (
                             count_names(database_name)
                             if callable(count_names)
                             else len(mongo.list_collection_names(database_name))
                         )
+                        _check_mongodb_cancelled(cancelled)
                 evidence["collection_count"] = count if names is not None else None
+            except NestedSchedulerCancelled:
+                raise
             except Exception as exc:
                 evidence["collection_count"] = None
                 evidence["capability_error"] = normalize_mongodb_error(exc)
@@ -484,26 +639,33 @@ def _try_credentials(
             if selected is None and selected_clients is not None and lease is None and session_cache is not None:
                 lease = session_cache.track(key, mongo, mongo.close)
             attempts.append(attempt)
+            if frontier_observer is not None:
+                frontier_observer(attempts, candidate_index == len(credential_candidates) - 1)
             if selected is None:
                 selected = attempt
                 if selected_clients is not None:
                     selected_clients.append((mongo, lease))
                     lease = None
                     raw_client = None
+        except NestedSchedulerCancelled:
+            raise
         except Exception as exc:
             transient = is_transient_network_error(exc) and not is_auth_error(exc)
-            rejection = getattr(exc, "code", None) == 18 or "authentication failed" in str(exc).lower()
+            code = getattr(exc, "code", None)
+            rejection = code == 18 or (code is None and "authentication failed" in str(exc).lower())
             attempts.append(
                 {
                     "username": username,
                     "password": password,
-                    "ok": False,
+                    "ok": False if rejection else None,
                     "default": bool(candidate.get("default")),
                     "error": normalize_mongodb_error(exc),
                     "transient": transient,
                     "credential_state": "invalid" if rejection else "unverified",
                 }
             )
+            if frontier_observer is not None:
+                frontier_observer(attempts, candidate_index == len(credential_candidates) - 1)
         finally:
             if lease is not None and session_cache is not None:
                 session_cache.finish(lease)
@@ -527,6 +689,48 @@ def _selected_databases(
     return []
 
 
+def _metadata_failure_evidence(exc: Exception, error: str) -> bool | None:
+    code = getattr(exc, "code", None)
+    if code is not None:
+        return False if code == 13 else None
+    if error in {"authorization denied", "authentication failed", "command requires authentication"}:
+        return False
+    return None
+
+
+def _summarize_capability_outcomes(
+    outcomes: dict[str, list[bool | None]], capabilities: dict[str, Any]
+) -> tuple[dict[str, dict[str, Any]], bool]:
+    coverage: dict[str, dict[str, Any]] = {}
+    total_successes = total_failures = 0
+    for capability, values in outcomes.items():
+        if not values:
+            continue
+        successes = sum(value is True for value in values)
+        unverified = sum(value is None for value in values)
+        failures = len(values) - successes
+        capabilities[capability] = True if successes else None if unverified else False
+        result = {
+            "state": (
+                "partial"
+                if successes and failures
+                else "allowed"
+                if successes
+                else "unknown"
+                if unverified
+                else "denied"
+            ),
+            "successes": successes,
+            "failures": failures,
+        }
+        if unverified:
+            result["unverified"] = unverified
+        coverage[capability] = result
+        total_successes += successes
+        total_failures += failures
+    return coverage, total_successes > 0 and total_failures > 0
+
+
 def _collect_mongodb_data(
     client: MongoAuditClient,
     *,
@@ -544,9 +748,18 @@ def _collect_mongodb_data(
     index_filter: str | None = None,
     nosql_command: dict[str, Any] | None = None,
     discovery_collector: DiscoveryCollector | None = None,
+    database_error: str | None = None,
+    cancelled: Callable[[], bool] | None = None,
+    data_checkpoint: MongoDataCheckpoint | None = None,
 ) -> dict[str, Any]:
+    _check_mongodb_cancelled(cancelled)
+    server_options_error_detail: str | None = None
     if discovery_collector is not None:
         discovery_collector.declare_sources("database_catalog", "collection_catalog", "document_streams")
+        if isinstance(client, MongoAuditClient):
+            from .server_options import scan_server_options
+
+            server_options_error_detail = scan_server_options(discovery_collector, client)
         if database_names is not None:
             with discovery_collector.source_attempt(
                 "mongodb.database_catalog", scope="selected_identity_cached_database_names", content=False
@@ -567,14 +780,16 @@ def _collect_mongodb_data(
     nosql_command_result: dict[str, Any] | None = None
     nosql_command_error: str | None = None
     capabilities: dict[str, bool | None] = {
-        "can_list_databases": database_names is not None,
+        "can_list_databases": _database_listing_access(database_names, database_error),
         "can_list_collections": None,
+        "can_count_documents": None,
         "can_read_documents": None,
         "can_list_indexes": None,
         "can_run_command": None,
     }
-    capability_outcomes: dict[str, list[bool]] = {
+    capability_outcomes: dict[str, list[bool | None]] = {
         "can_list_collections": [],
+        "can_count_documents": [],
         "can_read_documents": [],
         "can_list_indexes": [],
         "can_run_command": [],
@@ -582,7 +797,7 @@ def _collect_mongodb_data(
 
     def note(
         capability: str,
-        ok: bool,
+        ok: bool | None,
         operation: str,
         *,
         database: str | None = None,
@@ -590,7 +805,9 @@ def _collect_mongodb_data(
         error: str | None = None,
     ) -> None:
         capability_outcomes[capability].append(ok)
-        row: dict[str, Any] = {"operation": operation, "ok": ok}
+        row: dict[str, Any] = {"operation": operation, "ok": ok is True}
+        if ok is None:
+            row["access_state"] = "unknown"
         if database is not None:
             row["database"] = database
         if collection is not None:
@@ -600,6 +817,17 @@ def _collect_mongodb_data(
             if error not in operation_errors:
                 operation_errors.append(error)
         operation_results.append(row)
+        if data_checkpoint is not None:
+            data_checkpoint.note(capability, ok, row)
+
+    def append_row(family: str, target: list[dict[str, Any]], row: dict[str, Any]) -> None:
+        target.append(row)
+        if data_checkpoint is not None:
+            data_checkpoint.add(family, row)
+
+    def finish_operation() -> None:
+        if data_checkpoint is not None:
+            data_checkpoint.finish_operation()
 
     target_map: dict[str, list[str] | None] = {}
     if collection_targets_by_database:
@@ -621,6 +849,7 @@ def _collect_mongodb_data(
             target_map[db_name] = None
 
     for db_name, explicit_collections in target_map.items():
+        _check_mongodb_cancelled(cancelled)
         if discovery_collector is not None and not discovery_collector.allowed():
             break
         try:
@@ -637,12 +866,14 @@ def _collect_mongodb_data(
                         if explicit_collections is not None
                         else sorted(client.list_collection_names(db_name))
                     )
+                    _check_mongodb_cancelled(cancelled)
                     if evidence is not None:
                         evidence.accept()
                         if not collections and discovery_collector is not None:
                             discovery_collector.mark_accessible_source()
                     if explicit_collections is None:
                         note("can_list_collections", True, "list_collections", database=db_name)
+                    finish_operation()
                 except Exception as exc:
                     if evidence is not None:
                         evidence.status = 403 if is_auth_error(exc) else None
@@ -655,41 +886,59 @@ def _collect_mongodb_data(
                 discovery_collector.partial(
                     "mongodb/collection_catalog", "access_denied" if is_auth_error(exc) else error
                 )
-            note("can_list_collections", False, "list_collections", database=db_name, error=error)
+            note(
+                "can_list_collections",
+                _metadata_failure_evidence(exc, error),
+                "list_collections",
+                database=db_name,
+                error=error,
+            )
+            finish_operation()
             continue
 
         for collection_name in collections:
+            _check_mongodb_cancelled(cancelled)
             if discovery_collector is not None and not discovery_collector.allowed():
                 break
             try:
+                _check_mongodb_cancelled(cancelled)
                 count = (
                     client.count_documents(db_name, collection_name)
                     if discovery_collector is None or show_collections
                     else None
                 )
+                _check_mongodb_cancelled(cancelled)
                 if count is not None:
                     note(
-                        "can_read_documents",
+                        "can_count_documents",
                         True,
                         "count_documents",
                         database=db_name,
                         collection=collection_name,
                     )
+            except NestedSchedulerCancelled:
+                raise
             except Exception as exc:
                 count = None
+                error = normalize_mongodb_error(exc)
                 note(
-                    "can_read_documents",
-                    False,
+                    "can_count_documents",
+                    _metadata_failure_evidence(exc, error),
                     "count_documents",
                     database=db_name,
                     collection=collection_name,
-                    error=normalize_mongodb_error(exc),
+                    error=error,
                 )
-            collection_rows.append({"database": db_name, "collection": collection_name, "documents": count})
+            append_row(
+                "collections", collection_rows, {"database": db_name, "collection": collection_name, "documents": count}
+            )
+            finish_operation()
 
             if show_indexes or index_filter:
                 try:
+                    _check_mongodb_cancelled(cancelled)
                     indexes = client.list_indexes(db_name, collection_name)
+                    _check_mongodb_cancelled(cancelled)
                     note(
                         "can_list_indexes",
                         True,
@@ -700,16 +949,22 @@ def _collect_mongodb_data(
                     for item in indexes:
                         if index_filter and str(item.get("name") or "") != index_filter:
                             continue
-                        index_rows.append({"database": db_name, "collection": collection_name, "index": item})
+                        append_row(
+                            "indexes", index_rows, {"database": db_name, "collection": collection_name, "index": item}
+                        )
+                except NestedSchedulerCancelled:
+                    raise
                 except Exception as exc:
+                    error = normalize_mongodb_error(exc)
                     note(
                         "can_list_indexes",
-                        False,
+                        _metadata_failure_evidence(exc, error),
                         "list_indexes",
                         database=db_name,
                         collection=collection_name,
-                        error=normalize_mongodb_error(exc),
+                        error=error,
                     )
+                finish_operation()
 
             if dump_documents or query_requested:
                 limit = (
@@ -737,6 +992,7 @@ def _collect_mongodb_data(
                                     "deadline": discovery_collector.deadline,
                                     "batch_size": 1,
                                 }
+                            _check_mongodb_cancelled(cancelled)
                             docs = client.find_documents(
                                 db_name,
                                 collection_name,
@@ -745,6 +1001,7 @@ def _collect_mongodb_data(
                                 limit=limit,
                                 **discovery_kwargs,
                             )
+                            _check_mongodb_cancelled(cancelled)
                             if discovery_collector is not None:
                                 discovery_collector.mark_accessible_source()
                                 if limit is not None and len(docs) >= limit:
@@ -764,9 +1021,14 @@ def _collect_mongodb_data(
                             )
                             target = query_rows if query_requested else document_rows
                             for doc in docs:
-                                target.append({"database": db_name, "collection": collection_name, "document": doc})
+                                append_row(
+                                    "query_documents" if query_requested else "documents",
+                                    target,
+                                    {"database": db_name, "collection": collection_name, "document": doc},
+                                )
                             if evidence is not None:
                                 evidence.accept()
+                            finish_operation()
                         except Exception as exc:
                             if evidence is not None:
                                 evidence.status = 403 if is_auth_error(exc) else None
@@ -780,7 +1042,11 @@ def _collect_mongodb_data(
                     if isinstance(exc, MongoBudgetStop):
                         target = query_rows if query_requested else document_rows
                         for doc in exc.documents:
-                            target.append({"database": db_name, "collection": collection_name, "document": doc})
+                            append_row(
+                                "query_documents" if query_requested else "documents",
+                                target,
+                                {"database": db_name, "collection": collection_name, "document": doc},
+                            )
                         if exc.documents:
                             note(
                                 "can_read_documents",
@@ -789,61 +1055,60 @@ def _collect_mongodb_data(
                                 database=db_name,
                                 collection=collection_name,
                             )
+                        finish_operation()
                         continue
                     if isinstance(exc, MongoPartialReadError):
                         target = query_rows if query_requested else document_rows
                         for doc in exc.documents:
-                            target.append({"database": db_name, "collection": collection_name, "document": doc})
+                            append_row(
+                                "query_documents" if query_requested else "documents",
+                                target,
+                                {"database": db_name, "collection": collection_name, "document": doc},
+                            )
                         # A returned document proves read access even if count
                         # and the eventual getMore both failed.
                         capability_outcomes["can_read_documents"].append(True)
+                        if data_checkpoint is not None:
+                            data_checkpoint.positive_prefix("can_read_documents")
                         if discovery_collector is not None and not discovery_kwargs:
                             for doc in exc.documents:
                                 if not discovery_collector.add(
                                     f"database.{db_name}.collection.{collection_name}.document", doc
                                 ):
                                     break
+                    error = normalize_mongodb_error(exc)
                     note(
                         "can_read_documents",
-                        False,
+                        _metadata_failure_evidence(exc, error),
                         "find_documents",
                         database=db_name,
                         collection=collection_name,
-                        error=normalize_mongodb_error(exc),
+                        error=error,
                     )
+                    finish_operation()
 
     if nosql_command is not None:
         try:
+            _check_mongodb_cancelled(cancelled)
             nosql_command_result = client.run_command(command_database, nosql_command)
+            _check_mongodb_cancelled(cancelled)
             note("can_run_command", True, "run_command", database=command_database)
+        except NestedSchedulerCancelled:
+            raise
         except Exception as exc:
             nosql_command_error = normalize_mongodb_error(exc)
             note(
                 "can_run_command",
-                False,
+                _metadata_failure_evidence(exc, nosql_command_error),
                 "run_command",
                 database=command_database,
                 error=nosql_command_error,
             )
+        if data_checkpoint is not None:
+            data_checkpoint.command_reply(nosql_command_result, nosql_command_error)
+        finish_operation()
 
-    capability_coverage: dict[str, dict[str, Any]] = {}
-    for capability, outcomes in capability_outcomes.items():
-        if not outcomes:
-            continue
-        successes = sum(1 for outcome in outcomes if outcome)
-        failures = len(outcomes) - successes
-        capabilities[capability] = successes > 0
-        capability_coverage[capability] = {
-            "state": "partial" if successes and failures else "allowed" if successes else "denied",
-            "successes": successes,
-            "failures": failures,
-        }
-    coverage_successes = sum(int(item["successes"]) for item in capability_coverage.values())
-    coverage_failures = sum(int(item["failures"]) for item in capability_coverage.values())
-    # A request is also partial when one requested capability is completely
-    # denied while another succeeds.  Looking only for a mixed state inside a
-    # single capability hid that cross-operation partial coverage.
-    partial = coverage_successes > 0 and coverage_failures > 0
+    capability_coverage, partial = _summarize_capability_outcomes(capability_outcomes, capabilities)
 
     result = {
         "database_names": database_names if show_databases else None,
@@ -867,6 +1132,8 @@ def _collect_mongodb_data(
     }
     if discovery_collector is not None:
         result["content_discovery"] = discovery_collector.result()
+        if server_options_error_detail is not None:
+            result["server_options_error_detail"] = server_options_error_detail
     return result
 
 
@@ -898,6 +1165,7 @@ def _base_record(
         "is_mongodb": False,
         "status": "fail",
         "auth_required": None,
+        "auth_required_error": None,
         "provided_credentials": False,
         "provided_credentials_ok": None,
         "credential_state": None,
@@ -940,6 +1208,19 @@ def _base_record(
     }
 
 
+def _emit_mongodb_error_detail(record: dict[str, Any], *, debug: bool, debug_emit: Any, cancelled: Any = None) -> None:
+    """Emit diagnostic text only; it must never enter machine/debug-event noise."""
+    detail = record.get("error_detail")
+    if not debug or not detail or not callable(debug_emit):
+        return
+    if callable(cancelled) and cancelled():
+        return
+    debug_emit(
+        f"mongodb_error_detail host={record.get('host')} port={record.get('port')} "
+        f"detail={json.dumps(str(detail), ensure_ascii=False)}"
+    )
+
+
 def _audit_mongodb_host(
     host: str,
     port: int,
@@ -968,9 +1249,11 @@ def _audit_mongodb_host(
     audit_ctx: Any | None = None,
     session_cache: SessionHandoff | None = None,
     anonymous_bootstrap: dict[str, Any] | None = None,
+    data_render_limits: dict[str, int | None] | None = None,
 ) -> dict[str, Any]:
     attempts = max(1, int(retries) + 1)
     last_error: str | None = None
+    last_error_detail: str | None = None
     selected_database = str(database or "").strip() or None
     auth_database = str(auth_db or "admin").strip() or "admin"
     record_template = _base_record(
@@ -996,6 +1279,9 @@ def _audit_mongodb_host(
     # A12 fix: persist credential_attempts across retries so the final fail
     # record still shows what was tried before the connection ultimately died.
     persisted_credential_attempts: list[dict[str, Any]] = []
+    cancelled = getattr(audit_ctx, "cancelled", None)
+    cancelled = cancelled if callable(cancelled) else None
+    publisher = getattr(audit_ctx, "publish_completed_frontier", None)
     for attempt in range(attempts):
         started = time.monotonic()
         client: MongoAuditClient | None = None
@@ -1004,7 +1290,9 @@ def _audit_mongodb_host(
         selected_clients: list[tuple[Any, Any]] = []
         active_lease: SessionLease | None = None
         audit_complete = False
+        last_frontier: dict[str, Any] | None = None
         try:
+            _check_mongodb_cancelled(cancelled)
             anon_databases: list[str] | None
             anon_error: str | None
             reuse_bootstrap = (
@@ -1032,29 +1320,67 @@ def _audit_mongodb_host(
                     auth_db=auth_database,
                     **_mongodb_tls_kwargs(tls, tls_ca, tls_cert_key, tls_insecure),
                 )
+                _check_mongodb_cancelled(cancelled)
                 hello = client.hello()
+                _check_mongodb_cancelled(cancelled)
                 version = None
                 try:
                     info = client.server_info()
                     version = str(info.get("version") or "").strip() or None
                 except Exception:
                     version = str(hello.get("version") or "").strip() or None
+                _check_mongodb_cancelled(cancelled)
                 anon_databases, anon_error = _try_list_databases(client)
-            # "authentication required" is the canonical marker _try_list_databases sets
-            # when is_auth_error matched, but some servers surface auth failures under
-            # other normalized messages ("not authorized", "authentication failed"). If we
-            # later authenticate successfully, the check at line 548 below promotes the
-            # inference to True for any non-transport anon failure.
-            auth_required = anon_databases is None and anon_error == "authentication required"
+                _check_mongodb_cancelled(cancelled)
+            # Only the anonymous operation determines this scoped gate. A
+            # failed response is not evidence of open access, and successful
+            # authentication later cannot turn that failure into a denial.
+            anonymous_access = _database_listing_access(anon_databases, anon_error)
+            auth_required = None if anonymous_access is None else not anonymous_access
             credential_attempts: list[dict[str, Any]] = []
             selected_credential: dict[str, Any] | None = None
             active_client = client
+
+            def observe_frontier(
+                history: list[dict[str, Any]],
+                complete: bool,
+                *,
+                auth_policy: bool | None = auth_required,
+                anonymous_error: str | None = anon_error,
+                known_hello: dict[str, Any] = hello,
+                known_version: str | None = version,
+            ) -> None:
+                nonlocal last_frontier
+                if not callable(publisher):
+                    return
+                _check_mongodb_cancelled(cancelled)
+                sourced = [
+                    {
+                        **row,
+                        "source": credential_candidates[index].get("source")
+                        or ("default" if credential_candidates[index].get("default") else "provided"),
+                    }
+                    for index, row in enumerate(history)
+                ]
+                last_frontier = _mongodb_credential_frontier(
+                    record_template,
+                    sourced,
+                    complete=complete,
+                    auth_required=auth_policy,
+                    anon_error=anonymous_error,
+                    hello=known_hello,
+                    version=known_version,
+                )
+                if not publisher(last_frontier):
+                    raise NestedSchedulerCancelled("cancelled during MongoDB auth/data")
 
             if credential_candidates:
                 ownership_options: dict[str, Any] = (
                     {
                         "selected_clients": selected_clients,
                         "session_cache": session_cache,
+                        "frontier_observer": observe_frontier if callable(publisher) else None,
+                        "cancelled": cancelled,
                         "metadata_only": not any(
                             (
                                 selected_database,
@@ -1085,6 +1411,7 @@ def _audit_mongodb_host(
                     **ownership_options,
                     **_mongodb_tls_kwargs(tls, tls_ca, tls_cert_key, tls_insecure),
                 )
+                _check_mongodb_cancelled(cancelled)
                 # A12: cache the attempt log immediately after _try_credentials
                 # returns, before any subsequent step can raise and lose it.
                 if credential_attempts:
@@ -1124,15 +1451,12 @@ def _audit_mongodb_host(
                             version = str(authenticated_info.get("version") or "").strip() or None
                         except Exception:
                             pass
+                    _check_mongodb_cancelled(cancelled)
                     database_names, database_error = _try_list_databases(active_client)
+                    _check_mongodb_cancelled(cancelled)
                     status = "weak_default_creds" if selected_credential.get("default") else "valid_credentials"
                     effective_username = selected_credential.get("username")
                     effective_password = selected_credential.get("password")
-                    # Auth succeeded; if anon could not list databases (any auth-shaped or
-                    # normalized-error response) that's evidence the server enforced auth,
-                    # regardless of the exact anon_error string. Only report auth_required
-                    # as False when the anon listing itself succeeded.
-                    auth_required = anon_databases is None
                 elif anon_databases is not None:
                     database_names = anon_databases
                     database_error = None
@@ -1159,7 +1483,6 @@ def _audit_mongodb_host(
                     status = "auth_required"
                     effective_username = credential_candidates[0].get("username")
                     effective_password = credential_candidates[0].get("password")
-                    auth_required = True
             elif anon_databases is not None:
                 database_names = anon_databases
                 database_error = None
@@ -1190,6 +1513,77 @@ def _audit_mongodb_host(
             # client; an async client is never moved to this sync worker.
             if allow_data_actions:
                 assert active_client is not None
+            data_checkpoint: MongoDataCheckpoint | None = None
+            checkpoint_opener = getattr(audit_ctx, "open_completed_data_checkpoint", None)
+            ordinary_dump = dump_documents and not bool(
+                getattr(getattr(audit_ctx, "args", None), "_discover_implicit_dump", False)
+            )
+            data_requested = bool(
+                show_databases
+                or show_collections
+                or show_indexes
+                or index_filter
+                or collection_targets
+                or collection_targets_by_database
+                or ordinary_dump
+                or query_filter is not None
+                or nosql_command is not None
+            )
+            anonymous_data = allow_data_actions and selected_credential is None and anonymous_access is True
+            if anonymous_data and data_requested and callable(publisher):
+                history = last_frontier.get("credential_attempts") if last_frontier is not None else []
+                last_frontier = _mongodb_anonymous_data_frontier(
+                    record_template,
+                    history if isinstance(history, list) else [],
+                    hello=hello,
+                    version=version,
+                )
+                if not publisher(last_frontier):
+                    raise NestedSchedulerCancelled("cancelled during MongoDB anonymous data")
+            if (
+                allow_data_actions
+                and data_requested
+                and callable(checkpoint_opener)
+                and last_frontier is not None
+                and (selected_credential is not None or anonymous_data)
+            ):
+                requested = set()
+                if show_collections or collection_targets or dump_documents or query_filter is not None:
+                    requested.add("collections")
+                if show_indexes or index_filter:
+                    requested.add("indexes")
+                if ordinary_dump:
+                    requested.add("documents")
+                if query_filter is not None:
+                    requested.add("query_documents")
+                resource = checkpoint_opener(
+                    last_frontier,
+                    partial(
+                        MongoDataCheckpoint,
+                        requested=frozenset(requested),
+                        database_names=database_names,
+                        database_access=_database_listing_access(database_names, database_error),
+                        show_databases=show_databases,
+                        render_limits=data_render_limits,
+                        request_context={
+                            "query_filter": record_template.get("query_filter"),
+                            "projection": record_template.get("projection"),
+                            "nosql_command": record_template.get("nosql_command"),
+                            "nosql_command_database": (selected_database or "admin")
+                            if nosql_command is not None
+                            else None,
+                        },
+                    ),
+                )
+                if resource is not None:
+                    if not isinstance(resource, MongoDataCheckpoint):
+                        raise ValueError("invalid Mongo completed-data checkpoint")
+                    data_checkpoint = resource
+            collector_options: dict[str, Any] = {}
+            if cancelled is not None:
+                collector_options["cancelled"] = cancelled
+            if data_checkpoint is not None:
+                collector_options["data_checkpoint"] = data_checkpoint
             data = _collect_mongodb_data(
                 cast(MongoAuditClient, active_client),
                 database_names=database_names,
@@ -1206,7 +1600,10 @@ def _audit_mongodb_host(
                 index_filter=index_filter if allow_data_actions else None,
                 nosql_command=nosql_command if allow_data_actions else None,
                 discovery_collector=discovery_collector,
+                database_error=database_error,
+                **collector_options,
             )
+            _check_mongodb_cancelled(cancelled)
             explicit_attempts = [item for item in credential_attempts if not item.get("default")]
             credential_state = (
                 "valid"
@@ -1225,6 +1622,7 @@ def _audit_mongodb_host(
                     "is_mongodb": True,
                     "status": status,
                     "auth_required": auth_required,
+                    "auth_required_error": anon_error if auth_required is None else None,
                     "provided_credentials": bool(credential_candidates),
                     "provided_username": effective_username if credential_candidates else None,
                     "provided_password": effective_password if credential_candidates else None,
@@ -1233,7 +1631,7 @@ def _audit_mongodb_host(
                     # first, the defcreds probes were never exercised and the
                     # report should not claim defcreds coverage.
                     "defcreds_enabled": any(bool(item.get("default")) for item in credential_attempts),
-                    "effective_username": effective_username,
+                    "effective_username": effective_username if selected_credential is not None else None,
                     "credential_attempts": credential_attempts,
                     "credential_capabilities": dict(selected_credential.get("credential_capabilities") or {})
                     if selected_credential is not None
@@ -1256,8 +1654,14 @@ def _audit_mongodb_host(
             # will never succeed on a retry — burning the retry budget just
             # multiplies latency across large scans.
             last_error = normalize_mongodb_error(exc)
+            last_error_detail = str(exc)
             break
+        except NestedSchedulerCancelled as exc:
+            if last_frontier is not None:
+                raise _MongoFrontierCancelled(str(exc), last_frontier) from exc
+            raise
         except Exception as exc:
+            _check_mongodb_cancelled(cancelled)
             if is_legacy_wire_error(exc):
                 try:
                     legacy_hello = probe_legacy_mongodb_hello(
@@ -1292,6 +1696,7 @@ def _audit_mongodb_host(
                     )
                     return record
             last_error = normalize_mongodb_error(exc)
+            last_error_detail = str(exc)
             if attempt >= attempts - 1:
                 break
             time.sleep(_retry_delay(attempt))
@@ -1316,6 +1721,7 @@ def _audit_mongodb_host(
             "status": "fail",
             "is_mongodb": False,
             "error": last_error or "connection failed",
+            "error_detail": last_error_detail,
             # A12 fix: surface any credential probes that reached the server
             # before the terminal failure — otherwise the final record silently
             # loses evidence of what was tried.
@@ -1362,6 +1768,12 @@ def _audit_mongodb_host_stage(
 ) -> dict[str, Any]:
     started = time.monotonic()
     bootstrap_options: dict[str, Any] = {}
+    if callable(getattr(audit_ctx, "open_completed_data_checkpoint", None)):
+        bootstrap_options["data_render_limits"] = {
+            "show_databases_limit": show_databases_limit,
+            "show_collections_limit": show_collections_limit,
+            "show_indexes_limit": show_indexes_limit,
+        }
     if isinstance(lifecycle_state, MongoLifecycleState):
         bootstrap_options["session_cache"] = lifecycle_state.sessions
     if isinstance(lifecycle_state, MongoLifecycleState) and run_deep_checks and credential_candidates and not database:
@@ -1380,34 +1792,46 @@ def _audit_mongodb_host_stage(
         proof = lifecycle_state.take_bootstrap(key)
         if proof is not None:
             bootstrap_options["anonymous_bootstrap"] = proof
-    record = _audit_mongodb_host(
-        host,
-        port,
-        timeout,
-        retries,
-        credential_candidates,
-        auth_db,
-        database,
-        show_databases if run_deep_checks else False,
-        show_collections if run_deep_checks else False,
-        show_indexes if run_deep_checks else False,
-        collection_targets if run_deep_checks else [],
-        collection_targets_by_database if run_deep_checks else {},
-        dump_documents if run_deep_checks else False,
-        dump_limit if run_deep_checks else None,
-        query_filter if run_deep_checks else None,
-        projection if run_deep_checks else None,
-        document_selector if run_deep_checks else None,
-        index_filter if run_deep_checks else None,
-        nosql_command if run_deep_checks else None,
-        tls=tls,
-        tls_ca=tls_ca,
-        tls_cert_key=tls_cert_key,
-        tls_insecure=tls_insecure,
-        discover=discover and run_deep_checks,
-        audit_ctx=audit_ctx,
-        **bootstrap_options,
-    )
+    try:
+        record = _audit_mongodb_host(
+            host,
+            port,
+            timeout,
+            retries,
+            credential_candidates,
+            auth_db,
+            database,
+            show_databases if run_deep_checks else False,
+            show_collections if run_deep_checks else False,
+            show_indexes if run_deep_checks else False,
+            collection_targets if run_deep_checks else [],
+            collection_targets_by_database if run_deep_checks else {},
+            dump_documents if run_deep_checks else False,
+            dump_limit if run_deep_checks else None,
+            query_filter if run_deep_checks else None,
+            projection if run_deep_checks else None,
+            document_selector if run_deep_checks else None,
+            index_filter if run_deep_checks else None,
+            nosql_command if run_deep_checks else None,
+            tls=tls,
+            tls_ca=tls_ca,
+            tls_cert_key=tls_cert_key,
+            tls_insecure=tls_insecure,
+            discover=discover and run_deep_checks,
+            audit_ctx=audit_ctx,
+            **bootstrap_options,
+        )
+    except _MongoFrontierCancelled as exc:
+        record = {
+            **exc.frontier,
+            "cancelled": True,
+            "partial": True,
+            "error": str(exc),
+            "deep_error": str(exc),
+            "detection_preserved": True,
+            "operational_failure": True,
+            "credential_stop_reason": "cancelled",
+        }
     if isinstance(lifecycle_state, MongoLifecycleState) and not run_deep_checks and not credential_candidates:
         lifecycle_state.remember_bootstrap(
             _mongo_session_key(
@@ -1432,6 +1856,9 @@ def _audit_mongodb_host_stage(
     is_mongodb = bool(result.get("is_mongodb"))
     attempts = max(1, int(retries) + 1)
     elapsed_ms = int((time.monotonic() - started) * 1000)
+    _emit_mongodb_error_detail(
+        result, debug=debug, debug_emit=debug_emit, cancelled=getattr(audit_ctx, "cancelled", None)
+    )
     telemetry = StageTelemetryBuilder(host=host, port=port, attempts=attempts, debug=debug, debug_emit=debug_emit)
 
     detect_result = "ok" if is_mongodb else ("error" if status == "fail" else "skip")
@@ -1526,7 +1953,7 @@ def _format_record(record: dict[str, Any], output_format: str) -> str:
         if (
             len(attempts) > 1
             or record.get("credential_state") == "unverified"
-            or any(item.get("credential_state") == "unverified" for item in attempts)
+            or any(item.get("ok") is None or item.get("credential_state") == "unverified" for item in attempts)
         ):
             return ""
         if record.get("provided_credentials"):
@@ -1585,7 +2012,7 @@ def _format_credential_attempts_records(record: dict[str, Any], output_format: s
     attempts = _credential_attempt_rows(record)
     if output_format == "json":
         return []
-    inconclusive = sum(1 for item in attempts if item.get("credential_state") == "unverified")
+    inconclusive = sum(1 for item in attempts if item.get("ok") is None or item.get("credential_state") == "unverified")
     if len(attempts) < 2 and not inconclusive:
         return []
     prefix = _nxc_prefix(record)
@@ -1595,7 +2022,7 @@ def _format_credential_attempts_records(record: dict[str, Any], output_format: s
     for attempt in attempts:
         if not isinstance(attempt, dict):
             continue
-        if attempt.get("credential_state") == "unverified":
+        if attempt.get("ok") is None or attempt.get("credential_state") == "unverified":
             continue
         username = str(attempt.get("username") or "-")
         password = attempt.get("password")
@@ -1612,6 +2039,8 @@ def _format_credential_attempts_records(record: dict[str, Any], output_format: s
 
 
 def _format_databases_detail_records(record: dict[str, Any], output_format: str) -> list[str]:
+    if record.get("_mongodb_data_checkpoint_streamed"):
+        return []
     names = record.get("database_names")
     if not isinstance(names, list):
         return []
@@ -1645,6 +2074,8 @@ def _format_databases_detail_records(record: dict[str, Any], output_format: str)
 
 
 def _format_collections_detail_records(record: dict[str, Any], output_format: str) -> list[str]:
+    if record.get("_mongodb_data_checkpoint_streamed"):
+        return []
     rows = record.get("collections")
     if not isinstance(rows, list) or not rows:
         return []
@@ -1676,12 +2107,14 @@ def _format_collections_detail_records(record: dict[str, Any], output_format: st
         lines = [f"{prefix} [*] Collections"]
     for row in displayed_rows:
         count = row.get("documents") if isinstance(row, dict) else None
-        count_text = str(count) if isinstance(count, int) else "unknown"
+        count_text = format_count_value(count)
         lines.append(f"{prefix} {row.get('database')}.{row.get('collection')} (documents:{count_text})")
     return lines
 
 
 def _format_indexes_detail_records(record: dict[str, Any], output_format: str) -> list[str]:
+    if record.get("_mongodb_data_checkpoint_streamed"):
+        return []
     rows = record.get("indexes")
     if not isinstance(rows, list) or not rows:
         return []
@@ -1719,6 +2152,8 @@ def _format_indexes_detail_records(record: dict[str, Any], output_format: str) -
 
 
 def _format_documents_detail_records(record: dict[str, Any], output_format: str) -> list[str]:
+    if record.get("_mongodb_data_checkpoint_streamed"):
+        return []
     rows = record.get("documents")
     if not isinstance(rows, list) or not rows:
         return []
@@ -1745,6 +2180,8 @@ def _format_documents_detail_records(record: dict[str, Any], output_format: str)
 
 
 def _format_query_detail_records(record: dict[str, Any], output_format: str) -> list[str]:
+    if record.get("_mongodb_data_checkpoint_streamed"):
+        return []
     rows = record.get("query_documents")
     error = record.get("query_error")
     if not rows and not error:
@@ -1778,6 +2215,8 @@ def _format_query_detail_records(record: dict[str, Any], output_format: str) -> 
 def _format_partial_operation_records(record: dict[str, Any], output_format: str) -> list[str]:
     """Make per-database/collection failures visible in manual text output."""
 
+    if record.get("_mongodb_data_checkpoint_streamed"):
+        return []
     raw_results = record.get("operation_results")
     if not isinstance(raw_results, list):
         return []
@@ -1801,6 +2240,8 @@ def _format_partial_operation_records(record: dict[str, Any], output_format: str
 
 
 def _format_nosql_command_detail_records(record: dict[str, Any], output_format: str) -> list[str]:
+    if record.get("_mongodb_data_checkpoint_streamed"):
+        return []
     command = record.get("nosql_command")
     result = record.get("nosql_command_result")
     error = record.get("nosql_command_error")
@@ -1840,6 +2281,12 @@ def _render_colored_mongodb_line(console: Console, line: str) -> bool:
         console,
         line,
         tag=_MONGODB_TAG,
+        include_auth_required=False,
+        booleans=(
+            BooleanColorRule(
+                "auth required", true_color="bright_green", false_color="true_red", unknown_color="orange"
+            ),
+        ),
         counts=(
             CountColorRule("DBs", "true_red", unknown_color="orange", zero_color="bright_green"),
             CountColorRule("collections", "true_red", unknown_color="orange", zero_color="bright_green"),

@@ -108,7 +108,8 @@ def run_minio(
             if show_buckets:
                 assert " app" in before and " backup" in before
             if show_objects:
-                assert "Objects Enumeration (Count:2)" in before
+                expected_count = "unknown" if listing_error else "2"
+                assert f"Objects Enumeration (Count:{expected_count})" in before
                 assert "app/config.env" in before and objects[-1].key in before
                 assert stream_paths and all(not p.exists() for p in stream_paths)
             assert on_finding is not None

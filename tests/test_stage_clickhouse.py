@@ -1581,8 +1581,14 @@ def test_clickhouse_normalization_and_query_helpers(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(clickhouse_stage, "_check_table_read_access", lambda *_args, **_kwargs: (True, None))
 
     session = _session()
-    assert clickhouse_stage._query_database_names(session) == (["default", "analytics"], None)
-    assert clickhouse_stage._query_readable_tables(session) == (["default.users", "analytics.events"], None)
+    assert clickhouse_stage._query_database_names(session) == (
+        ["default", "analytics"],
+        "invalid database catalogue row",
+    )
+    assert clickhouse_stage._query_readable_tables(session) == (
+        ["default.users", "analytics.events"],
+        "invalid table catalogue row",
+    )
     assert clickhouse_stage._query_table_columns(session, "default", "users", only_columns=None) == (
         ["id", "email"],
         None,
@@ -1609,7 +1615,9 @@ def test_clickhouse_capability_and_exec_sql_helpers(monkeypatch: pytest.MonkeyPa
         if sql == "SELECT name FROM system.tables LIMIT 1":
             return [["users"]], None
         if "redposture_exec_probe" in sql:
-            return [["ok"]], None
+            from tests.state_evidence_helpers import clickhouse_probe_rows
+
+            return clickhouse_probe_rows(sql), None
         if sql == "select 1":
             return [["1"], ["2"], ["3"]], None
         if sql == "SYSTEM FLUSH LOGS":

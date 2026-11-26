@@ -17,7 +17,7 @@ from ...stage_runtime import (
     merge_audit_credential_runs,
     sort_default_audit_credential_runs,
 )
-from . import actions, async_detect, policy, render
+from . import actions, async_detect, completed_data, policy, render
 
 _DEFAULT_PORT = 27017
 _DEFAULT_PORTS: tuple[int, ...] | None = (27017, 27018, 27019, 8081)
@@ -49,6 +49,9 @@ def build_mongodb_spec(args: Any) -> ModuleAuditSpec:
         continue_after_credential_success=bool(getattr(args, "defcreds", False)),
         continue_after_credential_error=bool(getattr(args, "defcreds", False)),
         credential_attempt_detail_fields=("credential_capabilities",),
+        preserve_completed_frontier=True,
+        materialize_completed_data_checkpoint=completed_data.materialize_checkpoint,
+        close_completed_data_checkpoint=completed_data.close_checkpoint,
     )
 
 

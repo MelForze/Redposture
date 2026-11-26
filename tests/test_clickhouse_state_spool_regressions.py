@@ -20,6 +20,7 @@ from redposture_core.modules.clickhouse.discover.findings import FindingStore
 from redposture_core.modules.clickhouse.discover.models import ColumnInventory, TableInventory
 from redposture_core.modules.clickhouse.discover.native_values import NativeValues
 from redposture_core.modules.clickhouse.discover.reader import ReadResult
+from tests.clickhouse_configuration_helpers import empty_configuration_response
 
 
 @pytest.mark.parametrize("shape", ["spool", "container", "text"])
@@ -88,7 +89,7 @@ def test_partial_rows_are_scanned_without_copying_the_entire_prefix(monkeypatch)
             host="qa",
             port=9000,
             config=engine.DiscoverConfig(chunk_rows=count, detectors=("password",)),
-            query_rows=lambda query: ([], None),
+            query_rows=empty_configuration_response,
         )
     finally:
         tracemalloc.stop()
@@ -130,7 +131,7 @@ def test_completed_portion_originals_are_released_before_later_ranges(monkeypatc
         host="qa",
         port=9000,
         config=engine.DiscoverConfig(chunk_rows=2, detectors=("password",)),
-        query_rows=lambda query: ([], None),
+        query_rows=empty_configuration_response,
     )
     assert report["status"] == "complete" and report["finding_count"] == count
     assert scanned == list(range(count))

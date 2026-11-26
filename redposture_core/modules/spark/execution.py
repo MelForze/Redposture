@@ -168,6 +168,7 @@ def collect(ctx: Any, record: dict[str, Any], state: Any) -> dict[str, Any]:
         state.execution = output
         artifact_path: Path | None = None
         submission_id: str | None = None
+        submission_unresolved = False
         running = False
         marker = "RP_SPARK_" + secrets.token_hex(12) + ":"
         timeout = float(getattr(ctx.args, "execute_timeout", 30.0))
@@ -188,8 +189,23 @@ def collect(ctx: Any, record: dict[str, Any], state: Any) -> dict[str, Any]:
                 "appArgs": [artifact_path.as_uri(), ""],
                 "environmentVariables": {},
             }
+            submission_unresolved = True
             response = api(ctx, record, "spark", "POST", "/v1/submissions/create", request, timeout=timeout)
             created = json_value(response)
+            if (
+                not response.error
+                and not response.truncated
+                and (
+                    response.status in {400, 401, 403, 404, 405, 429}
+                    or (
+                        response.status in {200, 201}
+                        and isinstance(created, dict)
+                        and created.get("success") is False
+                        and not created.get("submissionId")
+                    )
+                )
+            ):
+                submission_unresolved = False
             submission_id = str(created.get("submissionId") or "") if isinstance(created, dict) else ""
             if (
                 response.status not in {200, 201}
@@ -199,6 +215,7 @@ def collect(ctx: Any, record: dict[str, Any], state: Any) -> dict[str, Any]:
             ):
                 raise ValueError(response.error or f"Spark submission HTTP {response.status}")
             running = True
+            submission_unresolved = False
             # The remote artifact enforces the command deadline. Scheduling the driver
             # and publishing its log needs a separate, bounded allowance.
             deadline = time.monotonic() + timeout + min(15.0, max(5.0, timeout / 2))
@@ -237,6 +254,12 @@ def collect(ctx: Any, record: dict[str, Any], state: Any) -> dict[str, Any]:
         except (OSError, RuntimeError, ValueError, TypeError, json.JSONDecodeError) as exc:
             output["error"] = str(exc)
         finally:
+            if submission_unresolved:
+                # Removing the local artifact cannot prove that a possibly
+                # accepted remote submission stopped. Its ID is not verified;
+                # neither replay the POST nor kill unrelated drivers.
+                output["cleanup"] = "failed"
+                output["cleanup_error"] = "Spark submission ID unknown; remote cleanup could not be confirmed"
             if submission_id and running:
                 try:
                     killed = api(

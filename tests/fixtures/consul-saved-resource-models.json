@@ -1,0 +1,82 @@
+{
+  "anonymous": {
+    "/v1/kv/?keys&recurse": {
+      "status": 200,
+      "body": []
+    },
+    "/v1/catalog/services": {
+      "status": 200,
+      "body": {}
+    },
+    "/v1/agent/members": {
+      "status": 200,
+      "body": []
+    }
+  },
+  "management": {
+    "/v1/kv/?keys&recurse": {
+      "status": 200,
+      "body": [
+        "qa/app/config",
+        "qa/backup/config",
+        "qa/worker/config"
+      ]
+    },
+    "/v1/catalog/services": {
+      "status": 200,
+      "body": {
+        "consul": [],
+        "qa-visible": []
+      }
+    },
+    "/v1/agent/members": {
+      "status": 200,
+      "body": [
+        {
+          "Name": "state-qa",
+          "Addr": "127.0.0.1",
+          "Port": 8301,
+          "Tags": {
+            "acls": "1",
+            "build": "1.17.3:009041f8",
+            "dc": "dc1",
+            "ft_fs": "1",
+            "ft_si": "1",
+            "grpc_port": "8502",
+            "grpc_tls_port": "8503",
+            "id": "25de4e77-c3ce-c78a-397c-30b56c7ecd43",
+            "port": "8300",
+            "raft_vsn": "3",
+            "role": "consul",
+            "segment": "",
+            "vsn": "2",
+            "vsn_max": "3",
+            "vsn_min": "2",
+            "wan_join_port": "8302"
+          },
+          "Status": 1,
+          "ProtocolMin": 1,
+          "ProtocolMax": 5,
+          "ProtocolCur": 2,
+          "DelegateMin": 2,
+          "DelegateMax": 5,
+          "DelegateCur": 4
+        }
+      ]
+    }
+  },
+  "invalid": {
+    "/v1/kv/?keys&recurse": {
+      "status": 403,
+      "body": "ACL not found"
+    },
+    "/v1/catalog/services": {
+      "status": 403,
+      "body": "ACL not found"
+    },
+    "/v1/agent/members": {
+      "status": 403,
+      "body": "ACL not found"
+    }
+  }
+}

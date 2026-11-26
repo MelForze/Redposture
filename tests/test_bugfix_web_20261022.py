@@ -175,7 +175,10 @@ def test_consul_lifecycle_recovery_only_confirms_basic_after_denial(
     detected = consul.detect_consul(ctx, options)
     record = consul.authenticate_consul(ctx, detected, options)
     assert record["auth_valid"] is (True if anonymous == "denied" else None)
-    assert record["status"] == ("valid_credentials" if anonymous == "denied" else "unknown_auth")
+    expected_status = (
+        "valid_credentials" if anonymous == "denied" else "open_no_auth" if anonymous == "public" else "unknown_auth"
+    )
+    assert record["status"] == expected_status
     if anonymous != "denied":
         assert "unverified" in consul._auth_summary_line(record)
         assert "failed" not in consul._auth_summary_line(record)

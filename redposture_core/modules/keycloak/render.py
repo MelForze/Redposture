@@ -7,7 +7,13 @@ from typing import Any
 
 from ...auth_detection import auth_required_text
 from ...console import Console
-from ...rendering import BooleanColorRule, RegexColorRule, render_colored_marker_line, render_tagged_detail_line
+from ...rendering import (
+    BooleanColorRule,
+    RegexColorRule,
+    format_count_value,
+    render_colored_marker_line,
+    render_tagged_detail_line,
+)
 
 
 def _prefix(record: dict[str, Any]) -> str:
@@ -30,6 +36,9 @@ def _format_record(record: dict[str, Any], output_format: str) -> str:
         return f"{_prefix(record)} [+] Bearer token accepted"
     if record.get("credential_state") == "invalid":
         return f"{_prefix(record)} [-] Bearer token rejected"
+    if record.get("credential_state") == "unknown":
+        reason = "custom HTTP authentication headers" if record.get("http_auth_context") else "verification unavailable"
+        return f"{_prefix(record)} [*] Bearer token unverified (reason:{reason})"
     return ""
 
 
@@ -44,7 +53,10 @@ def _format_inventory_records(record: dict[str, Any], output_format: str) -> lis
         lines.extend(f"{prefix} [+] Public Realm Name={name}" for name in public_realms)
     realms = record.get("visible_realms")
     if isinstance(realms, list):
-        lines.append(f"{prefix} [*] Realms Enumeration (realms:{len(realms)})")
+        count = format_count_value(
+            len(realms), state="partial" if record.get("realms_partial") or record.get("realms_truncated") else None
+        )
+        lines.append(f"{prefix} [*] Realms Enumeration (realms:{count})")
         settings = {
             item["realm"]: item
             for item in record.get("realm_settings", [])
@@ -55,7 +67,7 @@ def _format_inventory_records(record: dict[str, Any], output_format: str) -> lis
             config = settings.get(name)
             if config is None:
                 lines.append(f"{prefix} [+] Realm Name={name}")
-                if record.get("provided_credentials_ok") is True and isinstance(denied, dict) and name in denied:
+                if isinstance(denied, dict) and name in denied:
                     lines.append(f"{prefix} [*] Realm Settings Name={name} (access:{denied[name]})")
                 continue
             password_policy = config.get("password_policy")
@@ -73,11 +85,16 @@ def _format_inventory_records(record: dict[str, Any], output_format: str) -> lis
                 f"(SSL required:{config.get('ssl_required') or 'unknown'}) "
                 f"(password policy:{policy})"
             )
-    elif record.get("provided_credentials_ok") is True and record.get("realms_access") in {"denied", "unknown"}:
+    elif record.get("realms_access") in {"denied", "unknown"}:
         lines.append(f"{prefix} [*] Realms Enumeration (access:{record['realms_access']})")
+    if record.get("realms_partial") or record.get("realms_truncated"):
+        lines.append(f"{prefix} [*] Realms coverage:partial")
     clients = record.get("visible_clients")
     if isinstance(clients, list):
-        lines.append(f"{prefix} [*] Clients Enumeration (clients:{len(clients)})")
+        count = format_count_value(
+            len(clients), state="partial" if record.get("clients_partial") or record.get("clients_truncated") else None
+        )
+        lines.append(f"{prefix} [*] Clients Enumeration (clients:{count})")
         settings = {
             f"{item['realm']}/{item['client_id']}": item
             for item in record.get("client_settings", [])
@@ -108,16 +125,16 @@ def _format_inventory_records(record: dict[str, Any], output_format: str) -> lis
                     for value in origins
                 )
     denied_clients = record.get("clients_access")
-    if record.get("provided_credentials_ok") is True and isinstance(denied_clients, dict):
+    if isinstance(denied_clients, dict):
         lines.extend(
             f"{prefix} [*] Clients Name={realm} (access:{status})" for realm, status in sorted(denied_clients.items())
         )
-    if record.get("clients_partial"):
+    if record.get("clients_partial") or record.get("clients_truncated"):
         lines.append(f"{prefix} [*] Clients coverage:partial")
         errors = record.get("clients_errors")
         if isinstance(errors, dict):
             lines.extend(
-                f"{prefix} [*] Clients Realm={json.dumps(realm, ensure_ascii=False)} (reason:{reason})"
+                f"{prefix} [*] Clients Realm={json.dumps(realm, ensure_ascii=False)} (reason:{json.dumps(str(reason)[:160], ensure_ascii=False)})"
                 for realm, reason in sorted(errors.items())
             )
     return lines
@@ -146,6 +163,7 @@ def _render_colored_keycloak_line(console: Console, line: str) -> bool:
         ),
         regexes=(
             RegexColorRule(r"\((?:realms|clients|redirect URIs|web origins):0\)", "bright_green"),
+            RegexColorRule(r"\((?:realms|clients|redirect URIs|web origins):0\+\)", "orange"),
             RegexColorRule(r"\((?:realms|clients|redirect URIs|web origins):[1-9]\d*\+?\)", "true_red"),
             RegexColorRule(r"\(auth required:unknown\)", "orange"),
             RegexColorRule(
@@ -164,6 +182,7 @@ def _render_colored_keycloak_line(console: Console, line: str) -> bool:
             RegexColorRule(r"\(realm:[^)]+\)", "orange"),
             RegexColorRule(r"\((?:realms|clients|redirect URIs|web origins):unknown\)", "orange"),
             RegexColorRule(r"coverage:partial", "orange"),
+            RegexColorRule(r"Bearer token unverified.*", "orange"),
             RegexColorRule(r'Realm="(?:\\.|[^"\\])*"', "orange"),
             RegexColorRule(r"\(reason:[^)]+\)", "orange"),
         ),

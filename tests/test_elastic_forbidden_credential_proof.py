@@ -90,7 +90,21 @@ def test_known_backend_authorization_denial_retains_accepted_without_identity(mo
     monkeypatch.setattr(
         actions,
         "_elastic_request",
-        lambda *a, **k: (403, b'{"error":{"type":"security_exception","reason":"action unauthorized"}}', {}, None),
+        lambda *a, **k: (
+            (
+                403,
+                b'{"error":{"type":"security_exception","reason":"action [cluster:monitor/main] is unauthorized for user [qa]"}}',
+                {},
+                None,
+            )
+            if (k.get("headers") or {}).get("Authorization") == "Basic cWE6d3Jvbmc="
+            else (
+                401,
+                b'{"error":{"type":"security_exception","reason":"unable to authenticate with provided credentials"}}',
+                {},
+                None,
+            )
+        ),
     )
     result = actions._probe_authenticate(
         "qa.invalid",
@@ -116,6 +130,13 @@ def test_gateway_block_on_one_api_does_not_hide_identity_on_the_other(monkeypatc
         calls.append(path)
         if path == endpoints[0]:
             return 403, b"<html>Gateway denied</html>", {}, None
+        if (kwargs.get("headers") or {}).get("Authorization") != "Basic cWE6cHc=":
+            return (
+                401,
+                b'{"error":{"type":"security_exception","reason":"unable to authenticate with provided credentials"}}',
+                {},
+                None,
+            )
         return 200, json.dumps({"username": "qa"}).encode(), {}, None
 
     monkeypatch.setattr(actions, "_elastic_request", request)
@@ -132,7 +153,7 @@ def test_gateway_block_on_one_api_does_not_hide_identity_on_the_other(monkeypatc
         capability_state=state,
     )
     assert result.valid is True and result.username == "qa"
-    assert calls == list(endpoints) and state.supported_auth_endpoint == endpoints[1]
+    assert calls == [*endpoints, endpoints[1], endpoints[1]] and state.supported_auth_endpoint == endpoints[1]
     assert not state.unsupported_auth_endpoints and not state.unsupported_auth_details
 
 
@@ -164,7 +185,20 @@ def test_backend_auth_denial_semantics_survive_identity_and_root_paths(monkeypat
     def request(_host, _port, path, _timeout, **kwargs):
         if fallback and path != "/":
             return 404, b"{}", {}, None
-        return status, b'{"error":{"type":"security_exception","reason":"action unauthorized"}}', {}, None
+        candidate = (kwargs.get("headers") or {}).get("Authorization") == "Basic cWE6cHc="
+        if status == 403 and candidate:
+            return (
+                403,
+                b'{"error":{"type":"security_exception","reason":"action [cluster:monitor/main] is unauthorized for user [qa]"}}',
+                {},
+                None,
+            )
+        return (
+            401,
+            b'{"error":{"type":"security_exception","reason":"unable to authenticate with provided credentials"}}',
+            {},
+            None,
+        )
 
     monkeypatch.setattr(actions, "_elastic_request", request)
     result = actions._probe_authenticate(

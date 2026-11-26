@@ -1939,39 +1939,39 @@ def _probe_topic_read_permission(
     # when max_bytes=1 truncates the batch to zero records.
     try:
         reader = _KafkaReader(payload)
-        _ = reader.read_i32()  # correlation
+        if reader.read_i32() != correlation - 1:
+            return None, correlation
         _ = reader.read_i32()  # throttle_time_ms
+        top_error = 0
         if fetch_api_version >= 7:
             top_error = reader.read_i16()
-            if top_error == 29:
-                return False, correlation
             _ = reader.read_i32()  # session_id
-        topic_count = reader.read_i32()
-        for _ in range(max(0, topic_count)):
-            _ = reader.read_string(nullable=False) or ""
-            partition_count = reader.read_i32()
-            for _ in range(max(0, partition_count)):
-                _ = reader.read_i32()  # partition_id
-                error_code = reader.read_i16()
-                _ = reader.read_i64()  # high_watermark
-                _ = reader.read_i64()  # last_stable_offset
-                if fetch_api_version >= 5:
-                    _ = reader.read_i64()  # log_start_offset
-                aborted_count = reader.read_i32()
-                if aborted_count > 0:
-                    for _ in range(aborted_count):
-                        _ = reader.read_i64()  # producer_id
-                        _ = reader.read_i64()  # first_offset
-                records_size = reader.read_i32()
-                if records_size > 0:
-                    _ = reader._read(records_size)  # noqa: SLF001
-                if error_code == 29:
-                    return False, correlation
-                if error_code == 0:
-                    return True, correlation
-                # Any other code (LEADER_NOT_AVAILABLE, NOT_LEADER, etc.)
-                # is inconclusive for the Read ACL — don't paint a marker.
-                return None, correlation
+        if reader.read_i32() != 1 or reader.read_string(nullable=False) != topic:
+            return None, correlation
+        if reader.read_i32() != 1 or reader.read_i32() != partition:
+            return None, correlation
+        error_code = reader.read_i16()
+        _ = reader.read_i64()  # high_watermark
+        _ = reader.read_i64()  # last_stable_offset
+        if fetch_api_version >= 5:
+            _ = reader.read_i64()  # log_start_offset
+        aborted_count = reader.read_i32()
+        if aborted_count < -1 or aborted_count > reader.remaining() // 16:
+            return None, correlation
+        for _ in range(max(0, aborted_count)):
+            _ = reader.read_i64()  # producer_id
+            _ = reader.read_i64()  # first_offset
+        records_size = reader.read_i32()
+        if records_size < -1:
+            return None, correlation
+        if records_size >= 0:
+            _ = reader._read(records_size)  # noqa: SLF001 - opaque records, not a message decode
+        if reader.remaining():
+            return None, correlation
+        if top_error == 29 or (top_error == 0 and error_code == 29):
+            return False, correlation
+        if top_error == 0 and error_code == 0:
+            return True, correlation
         return None, correlation
     except (ValueError, struct.error):
         return None, correlation
@@ -2129,21 +2129,22 @@ def _probe_topic_write_permission(
     # [ partition, error_code, base_offset, log_append_time ] ] | throttle_time
     try:
         reader = _KafkaReader(payload)
-        _ = reader.read_i32()  # correlation
-        topic_count = reader.read_i32()
-        for _ in range(max(0, topic_count)):
-            _ = reader.read_string(nullable=False) or ""
-            partition_count = reader.read_i32()
-            for _ in range(max(0, partition_count)):
-                _ = reader.read_i32()  # partition_id
-                error_code = reader.read_i16()
-                _ = reader.read_i64()  # base_offset
-                _ = reader.read_i64()  # log_append_time (v2+)
-                if error_code == 29:
-                    return False, correlation
-                if error_code == 0:
-                    return True, correlation
-                return None, correlation
+        if reader.read_i32() != correlation - 1 or reader.read_i32() != 1:
+            return None, correlation
+        if reader.read_string(nullable=False) != topic or reader.read_i32() != 1:
+            return None, correlation
+        if reader.read_i32() != partition:
+            return None, correlation
+        error_code = reader.read_i16()
+        _ = reader.read_i64()  # base_offset
+        _ = reader.read_i64()  # log_append_time (v2+)
+        _ = reader.read_i32()  # throttle_time_ms (v1+)
+        if reader.remaining():
+            return None, correlation
+        if error_code == 29:
+            return False, correlation
+        if error_code == 0:
+            return True, correlation
         return None, correlation
     except (ValueError, struct.error):
         return None, correlation
@@ -2183,6 +2184,9 @@ def _produce_message_once(
         error_code = reader.read_i16()
         offset = reader.read_i64()
         _ = reader.read_i64()  # log append time
+        _ = reader.read_i32()  # throttle_time_ms (Produce v1+)
+        if reader.remaining():
+            raise ValueError("trailing Produce response data")
     except (ValueError, struct.error):
         result["reason"] = "malformed Produce response; record may have been written"
         return result, correlation + 1
@@ -2342,18 +2346,23 @@ def _probe_create_topic_permission(
     # CreateTopics v2 response: correlation | throttle_time_ms | topics [ name, error_code, error_message ]
     try:
         reader = _KafkaReader(payload)
-        _ = reader.read_i32()  # correlation
-        _ = reader.read_i32()  # throttle_time_ms
-        topic_count = reader.read_i32()
-        for _ in range(max(0, topic_count)):
-            _ = reader.read_string(nullable=False) or ""
-            error_code = reader.read_i16()
-            _ = reader.read_string(nullable=True)  # error_message (v1+)
-            if error_code in (29, 31):
-                return False, correlation
-            if error_code in (0, 36):  # 0 = NO_ERROR, 36 = TOPIC_ALREADY_EXISTS
-                return True, correlation
+        if reader.read_i32() != correlation - 1:
             return None, correlation
+        _ = reader.read_i32()  # throttle_time_ms
+        if reader.read_i32() != 1 or reader.read_string(nullable=False) != probe_name:
+            return None, correlation
+        error_code = reader.read_i16()
+        message_size = reader.read_i16()  # nullable error_message (v1+)
+        if message_size < -1:
+            return None, correlation
+        if message_size >= 0:
+            _ = reader._read(message_size)  # noqa: SLF001 - message text is not an ACL verdict
+        if reader.remaining():
+            return None, correlation
+        if error_code in (29, 31):
+            return False, correlation
+        if error_code in (0, 36):  # 0 = NO_ERROR, 36 = TOPIC_ALREADY_EXISTS
+            return True, correlation
         return None, correlation
     except (ValueError, struct.error):
         return None, correlation
@@ -2405,19 +2414,20 @@ def _probe_delete_topic_permission(
     # DeleteTopics v1 response: correlation | throttle_time_ms | responses [ name, error_code ]
     try:
         reader = _KafkaReader(payload)
-        _ = reader.read_i32()  # correlation
-        _ = reader.read_i32()  # throttle_time_ms
-        response_count = reader.read_i32()
-        for _ in range(max(0, response_count)):
-            _ = reader.read_string(nullable=False) or ""
-            error_code = reader.read_i16()
-            if error_code in (29, 31):
-                return False, correlation
-            # 3 = UNKNOWN_TOPIC_OR_PARTITION — perfect signal that Delete
-            # ACL would have applied; the topic just wasn't there.
-            if error_code in (0, 3):
-                return True, correlation
+        if reader.read_i32() != correlation - 1:
             return None, correlation
+        _ = reader.read_i32()  # throttle_time_ms
+        if reader.read_i32() != 1 or reader.read_string(nullable=False) != probe_name:
+            return None, correlation
+        error_code = reader.read_i16()
+        if reader.remaining():
+            return None, correlation
+        if error_code in (29, 31):
+            return False, correlation
+        # This remains the existing scoped ACL inference, not an actual
+        # successful deletion; --probe-topic records the real lifecycle.
+        if error_code in (0, 3):
+            return True, correlation
         return None, correlation
     except (ValueError, struct.error):
         return None, correlation

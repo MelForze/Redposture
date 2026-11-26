@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import threading
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, cast
+from urllib.parse import urlsplit
 
 import pytest
 
 from redposture_core.cli_args import parse_args
+from redposture_core.clients.s3_sigv4 import EMPTY_PAYLOAD_HASH, sign_request
 from redposture_core.modules.minio import actions
 from redposture_core.modules.minio.stage import build_minio_plan, build_minio_spec
 from redposture_core.stage_runtime import AuditCommandRunner
@@ -45,6 +48,21 @@ class _ApiHandler(_BaseHandler):
         authorization = self.headers.get("Authorization", "")
         server.calls.append((self.path, authorization))
         path = self.path.partition("?")[0]
+        if authorization and "Credential=minioadmin/" in authorization:
+            parsed = urlsplit(self.path)
+            expected = sign_request(
+                method="GET",
+                host=self.headers["Host"],
+                path=parsed.path,
+                query=parsed.query,
+                payload_hash=EMPTY_PAYLOAD_HASH,
+                access_key="minioadmin",
+                secret_key="minioadmin",
+                timestamp=datetime.strptime(self.headers["x-amz-date"], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc),
+            )
+            if authorization != expected["Authorization"]:
+                self.reply(403, b"<Error><Code>SignatureDoesNotMatch</Code></Error>")
+                return
         if path == "/minio/health/live":
             self.reply(200)
         elif path == "/" and (not authorization or server.redirect_signed_root):

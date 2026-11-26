@@ -2142,7 +2142,11 @@ def test_cluster_create_acl_probe_uses_broker_defaults(monkeypatch: pytest.Monke
 
     def fake_send(_sock, **kwargs):
         requests.append(kwargs)
-        return struct.pack(">iii", 7, 0, 1) + _kstr("probe") + struct.pack(">h", 0) + struct.pack(">h", -1)
+        reader = kafka_client._KafkaReader(kwargs["body"])
+        assert reader.read_i32() == 1
+        name = reader.read_string(nullable=False)
+        assert name is not None
+        return struct.pack(">iii", 7, 0, 1) + _kstr(name) + struct.pack(">h", 0) + struct.pack(">h", -1)
 
     monkeypatch.setattr(kafka_client, "_send_kafka_request", fake_send)
 

@@ -2166,7 +2166,7 @@ def authenticate_zookeeper(ctx: Any, detect_record: Any, options: Mapping[str, A
             elif auth_ok and probe_verdict == "unverified_anonymous":
                 provided_ok = None
                 credential_verdict = "unverified_anonymous"
-                status = "open_no_auth"
+                status = "open_no_auth" if state.auth_required is False else "auth_required"
                 client.close()
             elif probe_verdict == "rejected":
                 provided_ok = False
@@ -3196,7 +3196,7 @@ def _format_record(record: dict[str, Any], output_format: str) -> str:
         if record.get("credential_verdict") == "unsupported_sasl":
             return f"{prefix} [*] digest credential verification unsupported: SASL required"
         if _credential_attempt_denied_on_protected_nodes(record, record):
-            return f"{prefix} [-] {_credentials_label(record)} (no access to protected znodes; credentials unverified)"
+            return f"{prefix} [*] {_credentials_label(record)} (no access to protected znodes; credentials unverified)"
         return f"{prefix} [*] credential verification inconclusive; see --debug/JSON"
 
     if status == "open_no_auth":
@@ -3280,7 +3280,7 @@ def _format_credential_attempts_records(record: dict[str, Any], output_format: s
         if not accepted:
             if _credential_attempt_denied_on_protected_nodes(record, attempt):
                 lines.append(
-                    f"{prefix} [-] {username}:{password_text} (no access to protected znodes; credentials unverified)"
+                    f"{prefix} [*] {username}:{password_text} (no access to protected znodes; credentials unverified)"
                 )
             elif attempt.get("credential_verdict") == "unsupported_sasl":
                 unsupported_sasl += 1
@@ -3313,7 +3313,7 @@ def _format_credential_verification_records(
     skipped = record.get("credential_attempts_skipped")
     reason_text = "no protected znodes for verification" if reason == "no protected znode found" else reason
     skipped_note = f" ({skipped} pair(s) not attempted)" if isinstance(skipped, int) and skipped > 0 else ""
-    line = f"{prefix} [-] credential verification unavailable ({reason_text}){skipped_note}"
+    line = f"{prefix} [*] credential verification unavailable ({reason_text}){skipped_note}"
     return [line]
 
 
@@ -3588,8 +3588,9 @@ def _format_znodes_detail_records(record: dict[str, Any], output_format: str, *,
 
 def _render_colored_zookeeper_line(console: Console, line: str) -> bool:
     for tag in ("ZOOKEEPER", "KEEPER"):
-        if line.startswith(tag) and " [-] " in line:
-            payload = line.split(" [-] ", 1)[1]
+        if line.startswith(tag) and any(marker in line for marker in (" [*] ", " [-] ")):
+            marker = " [*] " if " [*] " in line else " [-] "
+            payload = line.split(marker, 1)[1]
             if payload.endswith("(no access to protected znodes; credentials unverified)") or payload.startswith(
                 "credential verification unavailable ("
             ):

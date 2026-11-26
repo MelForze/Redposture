@@ -36,7 +36,14 @@ from ...discovery_frontier import DiscoveryFrontier
 from ...discovery_options import DEFAULT_DISCOVER_TIME, UNLIMITED_DISCOVER_BYTES
 from ...discovery_sources import SourceManifest
 from ...discovery_spool import SpoolingRecords
-from ...rendering import BooleanColorRule, CountColorRule, render_colored_marker_line, render_tagged_detail_line
+from ...http_headers import http_auth_header_context
+from ...rendering import (
+    BooleanColorRule,
+    CountColorRule,
+    format_count_value,
+    render_colored_marker_line,
+    render_tagged_detail_line,
+)
 from ...shell_capture import DEFAULT_CAPTURE_BYTES, hex_preview, is_binary
 from ...storage_discovery import DiscoveryCollector
 from ...utils import (
@@ -163,6 +170,10 @@ class KubeListResult:
     access_confirmed: bool = False
     complete: bool = False
 
+    @property
+    def access_evidence(self) -> bool | None:
+        return True if self.access_confirmed else False if self.status in {401, 403} else None
+
     def __iter__(self) -> Iterator[Any]:
         yield self.items
         yield self.status
@@ -175,6 +186,11 @@ class KubeResourceResult:
     error: str | None
     access_confirmed: bool = False
     complete: bool = False
+    access_denied: bool = False
+
+    @property
+    def access_evidence(self) -> bool | None:
+        return True if self.access_confirmed else False if self.access_denied else None
 
     def __iter__(self) -> Iterator[Any]:
         yield self.items
@@ -286,6 +302,21 @@ def _kube_api_headers(token: str | None, username: str | None, password: str | N
     if username is not None or password is not None:
         headers["Authorization"] = _basic_auth_value(username or "", password or "")
     return headers
+
+
+def _kube_custom_auth_context(
+    token: str | None = None, username: str | None = None, password: str | None = None
+) -> dict[str, Any] | None:
+    context = http_auth_header_context(_kube_api_headers(token, username, password))
+    if not context.custom_header_names:
+        return None
+    names = ", ".join(context.custom_header_names)
+    return {
+        "source": "custom_headers",
+        "header_names": list(context.custom_header_names),
+        "replaced_header_names": list(context.replaced_header_names),
+        "reason": f"custom HTTP authentication headers ({names}); no independent anonymous credential control",
+    }
 
 
 def _kube_http_response(client: Any, method: str, url: str, **options: Any) -> Any:
@@ -1580,6 +1611,7 @@ def _list_pods(
 ) -> KubeResourceResult:
     results: list[dict[str, Any]] = []
     access_confirmed = False
+    all_denied = False
     complete = True
     if namespaces:
         target_namespaces = namespaces
@@ -1605,7 +1637,7 @@ def _list_pods(
         )
         items, _status, error = list_result
         if items is None:
-            return KubeResourceResult(None, error, False, False)
+            return KubeResourceResult(None, error, access_denied=list_result.access_evidence is False)
         partial_errors: list[str] = [error] if error else []
         access_confirmed = list_result.access_confirmed
         complete = list_result.complete
@@ -1632,6 +1664,7 @@ def _list_pods(
             )
     else:
         partial_errors = []
+        all_denied = True
         for namespace in target_namespaces:
             encoded_ns = urllib.parse.quote(namespace, safe="")
             list_result = _coerce_list_result(
@@ -1651,6 +1684,7 @@ def _list_pods(
                 )
             )
             items, _status, error = list_result
+            all_denied = all_denied and list_result.access_evidence is False
             if items is None:
                 error_text = f"{namespace}: {error}" if error else f"{namespace}: request failed"
                 partial_errors.append(error_text)
@@ -1685,7 +1719,9 @@ def _list_pods(
     final_error = "; ".join(partial_errors) or None
     if access_confirmed and final_error and not final_error.startswith("partial:"):
         final_error = f"partial: {final_error}"
-    return KubeResourceResult(results if access_confirmed else None, final_error, access_confirmed, complete)
+    return KubeResourceResult(
+        results if access_confirmed else None, final_error, access_confirmed, complete, all_denied
+    )
 
 
 def _list_secrets(
@@ -2687,6 +2723,7 @@ def _audit_kubeapi_host(
             )
 
         allowed = {
+            "custom_header_access",
             "open_no_auth",
             "anonymous_limited",
             "auth_valid",
@@ -2784,6 +2821,17 @@ def _merge_stage2_record(detect_record: dict[str, Any], deep_record: dict[str, A
     )
     for field in deep_fields:
         merged[field] = deep_record.get(field)
+    for field in (
+        "token",
+        "auth_observed_identity",
+        "http_auth_context",
+        "auth_inference_error",
+        "inventory_source",
+        "custom_header_scopes",
+        "custom_header_auth_scopes",
+    ):
+        if field in deep_record:
+            merged[field] = deep_record[field]
     return merged
 
 
@@ -2839,12 +2887,18 @@ def _status_summary_line(record: dict[str, Any]) -> str | None:
         password = str(record.get("_password_display") or "")
 
     counts: list[str] = []
-    if bool(record.get("show_namespaces")):
-        counts.append(f"(namespaces:{len(record.get('namespaces') or [])})")
-    if bool(record.get("show_pods")):
-        counts.append(f"(pods:{len(record.get('pods') or [])})")
-    if bool(record.get("show_secrets")):
-        counts.append(f"(secrets:{len(record.get('secrets') or [])})")
+    for resource in ("namespaces", "pods", "secrets"):
+        if not record.get(f"show_{resource}"):
+            continue
+        rows = record.get(resource)
+        count = None
+        partial = False
+        if record.get(f"can_list_{resource}") is True and isinstance(rows, list):
+            partial = bool(record.get(f"{resource}_partial") or record.get(f"{resource}_error"))
+            if rows or not partial:
+                count = len(rows)
+        count_text = format_count_value(count, state="partial" if partial else None)
+        counts.append(f"({resource}:{count_text})")
     counts_text = f" {' '.join(counts)}" if counts else ""
 
     if auth_mode == "none":
@@ -2872,6 +2926,9 @@ def _status_summary_line(record: dict[str, Any]) -> str | None:
         if auth_error:
             body += f" err={_clip(auth_error, 80)}"
         return body
+    if record.get("http_auth_context"):
+        label = "token auth" if auth_mode == "token" else "authentication"
+        return f"[*] {label} unverified (reason:custom HTTP authentication headers)"
     body = "[!] token auth verification unavailable" if auth_mode == "token" else "[!] authentication check unavailable"
     if auth_error:
         body += f" err={_clip(auth_error, 80)}"
@@ -2890,6 +2947,8 @@ def _format_detail_records(record: dict[str, Any], output_format: str, *, debug:
 
     prefix = _kxc_prefix(record)
     lines: list[str] = []
+    if debug and record.get("auth_error"):
+        lines.append(f"{prefix} [*] Authentication verification err={record['auth_error']}")
     anonymous_identity = str(record.get("auth_mode") or "none") == "none"
 
     if bool(record.get("show_namespaces")):
@@ -3029,7 +3088,11 @@ def _render_colored_kubeapi_line(console: Console, line: str) -> bool:
         console,
         line,
         tag=_KUBE_TAG,
+        include_auth_required=False,
         booleans=(
+            BooleanColorRule(
+                "auth required", true_color="bright_green", false_color="true_red", unknown_color="orange"
+            ),
             BooleanColorRule(
                 "namespaces access", true_color="true_red", false_color="bright_green", unknown_color="orange"
             ),
@@ -3041,7 +3104,11 @@ def _render_colored_kubeapi_line(console: Console, line: str) -> bool:
             CountColorRule("namespaces", "true_red", unknown_color="orange", zero_color="bright_green"),
             CountColorRule("keys", "true_red", unknown_color="orange", zero_color="bright_green"),
         ),
-        regexes=((r"coverage:partial.*", "orange"),),
+        regexes=(
+            (r"coverage:partial.*", "orange"),
+            (r"(?:token auth|authentication) unverified.*", "orange"),
+            (r"Authentication verification err=.*", "orange"),
+        ),
     ):
         return True
     if line.startswith(_KUBE_TAG) and "\t" in line:
@@ -3426,6 +3493,27 @@ def detect_kubeapi_steps(ctx: Any, options: dict[str, Any]) -> Steps[dict[str, A
         result["credential_verification_status"] = (
             "available" if basic_status == 401 and re.search(r"(?:^|,)\s*Basic\b", challenge, re.I) else "unavailable"
         )
+    custom_context = _kube_custom_auth_context()
+    if custom_context is not None:
+        # access_* describes the request actually made. It is still usable
+        # for data, but cannot serve as an anonymous credential differential.
+        state.anonymous_namespaces = None
+        state.anonymous_namespaces_error = str(custom_context["reason"])
+        state.anonymous_namespace_status = 0
+        state.anonymous_pod_probe = None
+        state.anonymous_access = "unknown"
+        result.update(
+            auth_required=None,
+            anonymous_access="unknown",
+            auth_inference_error=custom_context["reason"],
+            http_auth_context=custom_context,
+            inventory_source="custom_headers",
+            status="custom_header_access",
+            custom_header_scopes={
+                "namespaces": {"access": namespace_access, "status": ns_status, "error": ns_error},
+                "pods": {"access": pod_probe[0], "status": pod_probe[1], "error": pod_probe[2]},
+            },
+        )
     return result
 
 
@@ -3448,10 +3536,38 @@ def _verify_self_subject_review(
         password=password,
         json_body={"apiVersion": "authentication.k8s.io/v1", "kind": "SelfSubjectReview"},
     )
-    if status == 401:
-        return False, None, _kube_status_message(status, payload) or "authentication rejected"
+    header_context = http_auth_header_context(_kube_api_headers(token, username, password))
+    custom_context = _kube_custom_auth_context(token, username, password)
+    if custom_context is not None:
+        # SelfSubjectReview identifies the request, not the input token. Even
+        # matching fixed headers cannot manufacture an anonymous baseline.
+        observed: str | None = None
+        if status in {200, 201, 202} and isinstance(payload, dict):
+            status_obj = payload.get("status")
+            user_info = status_obj.get("userInfo") if isinstance(status_obj, dict) else None
+            if (
+                payload.get("apiVersion") == "authentication.k8s.io/v1"
+                and payload.get("kind") == "SelfSubjectReview"
+                and isinstance(user_info, dict)
+                and isinstance(user_info.get("username"), str)
+            ):
+                observed = user_info["username"].strip() or None
+        if (
+            not error
+            and header_context.matches_intended_credentials
+            and _looks_like_kube_auth_status(status, payload)
+            and status == 401
+        ):
+            return False, None, _kube_status_message(status, payload) or "authentication rejected"
+        detail = error or _kube_status_message(status, payload) or f"verification unavailable status={status}"
+        return None, observed, f"{custom_context['reason']}; {detail}"
     if error:
         return None, None, error
+    if status == 401:
+        if _looks_like_kube_auth_status(status, payload):
+            return False, None, _kube_status_message(status, payload) or "authentication rejected"
+        detail = _kube_status_message(status, payload) or "no native Kubernetes Status"
+        return None, None, f"SelfSubjectReview verification unavailable status=401; {detail}"
     if status not in {200, 201, 202}:
         return None, None, _kube_status_message(status, payload) or f"verification unavailable status={status}"
     if not isinstance(payload, dict):
@@ -3460,11 +3576,14 @@ def _verify_self_subject_review(
         return None, None, "invalid SelfSubjectReview response"
     status_obj = payload.get("status")
     user_info = status_obj.get("userInfo") if isinstance(status_obj, dict) else None
-    username = str(user_info.get("username") or "").strip() if isinstance(user_info, dict) else ""
+    principal = user_info.get("username") if isinstance(user_info, dict) else None
     groups = user_info.get("groups") if isinstance(user_info, dict) else None
-    group_values = {str(value) for value in groups} if isinstance(groups, list) else set()
-    if not username:
-        return None, None, "SelfSubjectReview response has no username"
+    if not isinstance(principal, str) or not principal:
+        return None, None, "SelfSubjectReview response has no valid username"
+    if groups is not None and (not isinstance(groups, list) or any(not isinstance(value, str) for value in groups)):
+        return None, None, "SelfSubjectReview response has invalid groups"
+    username = principal
+    group_values = set(groups or [])
     if username in {"system:anonymous", "system:unauthenticated"} or "system:unauthenticated" in group_values:
         return False, username, "credential resolved to an anonymous identity"
     return True, username, None
@@ -3478,10 +3597,11 @@ def authenticate_kubeapi(ctx: Any, detect_record: Any, _options: dict[str, Any])
     credential = ctx.credential
     if credential.token is None and credential.username is None and credential.password is None:
         return record
+    record["token"] = credential.token
     if getattr(credential, "source", "") == "default" and record.get("credential_verification_status") != "available":
         record.update(
             {
-                "status": "auth_unverified",
+                "status": "custom_header_access" if record.get("http_auth_context") else "auth_unverified",
                 "auth_valid": None,
                 "auth_mode": "basic",
                 "credentials_source": "default",
@@ -3504,16 +3624,19 @@ def authenticate_kubeapi(ctx: Any, detect_record: Any, _options: dict[str, Any])
         retries=int(getattr(ctx.args, "retries", 0) or 0),
     )
     anonymous_usable = state.anonymous_access in {"open", "limited"} or state.anonymous_namespaces is not None
+    custom_context = _kube_custom_auth_context(credential.token, credential.username, credential.password)
     method = "namespace_list"
     identity: str | None = None
     auth_valid: bool | None
-    if status == 401:
-        auth_valid = False
-        auth_error = error or "authentication rejected"
+    if custom_context is not None:
+        method = "self_subject_review_custom_headers"
+        auth_valid, identity, auth_error = _verify_self_subject_review(
+            ctx, state, credential.token, username=credential.username, password=credential.password
+        )
     elif namespace_access is True and credential.token is not None and state.anonymous_namespace_status in {401, 403}:
         auth_valid = True
         auth_error = None
-    elif status in {200, 403} and (credential.token is not None or credential.username is not None):
+    elif status in {200, 401, 403} and (credential.token is not None or credential.username is not None):
         method = "self_subject_review"
         auth_valid, identity, auth_error = _verify_self_subject_review(
             ctx,
@@ -3541,7 +3664,7 @@ def authenticate_kubeapi(ctx: Any, detect_record: Any, _options: dict[str, Any])
             else "authentication verification unavailable"
         )
 
-    if auth_valid is True:
+    if auth_valid is True or custom_context is not None:
         state.access_namespaces = [] if namespace_access is True else None
         state.access_namespaces_error = error
         state.access_namespace_status = status
@@ -3561,6 +3684,24 @@ def authenticate_kubeapi(ctx: Any, detect_record: Any, _options: dict[str, Any])
         record_status = "invalid_credentials_anonymous" if anonymous_usable else "auth_failed"
     else:
         record_status = "auth_unverified_anonymous" if anonymous_usable else "auth_unverified"
+    if custom_context is not None:
+        # Resource reads remain available in their effective context without
+        # turning the submitted candidate into an accepted credential.
+        record_status = "custom_header_access"
+        record.update(
+            http_auth_context=custom_context,
+            inventory_source="custom_headers",
+            custom_header_auth_scopes={
+                "namespaces": {"access": namespace_access, "status": status, "error": error},
+                "pods": {
+                    "access": state.access_pod_probe[0],
+                    "status": state.access_pod_probe[1],
+                    "error": state.access_pod_probe[2],
+                }
+                if state.access_pod_probe is not None
+                else None,
+            },
+        )
     record.update(
         {
             "timestamp": utc_now_iso(),
@@ -3594,6 +3735,19 @@ def collect_kubeapi_data(ctx: Any, source_record: Any, options: dict[str, Any]) 
         return state.deep_record
     record = dict(source_record.to_dict() if hasattr(source_record, "to_dict") else source_record)
     token, username, password = state.token, state.username, state.password
+    custom_context = record.get("http_auth_context")
+    if record.get("auth_valid") is True or isinstance(custom_context, dict):
+        # A prior accepted candidate may be selected after a later failed
+        # attempt; mutable lifecycle state belongs to that last attempt.
+        credential = ctx.credential
+        token, username, password = credential.token, credential.username, credential.password
+        state.access_namespace_status = 200 if record.get("can_list_namespaces") is True else 0
+        state.access_namespaces_error = record.get("namespaces_error")
+        state.access_pod_probe = (
+            record.get("can_list_pods"),
+            403 if record.get("can_list_pods") is False else 200 if record.get("can_list_pods") is True else 0,
+            record.get("pods_access_error"),
+        )
     if str(record.get("status") or "") in {"invalid_credentials_anonymous", "auth_unverified_anonymous"}:
         token = username = password = None
         state.access_namespaces = state.anonymous_namespaces
@@ -3634,14 +3788,16 @@ def collect_kubeapi_data(ctx: Any, source_record: Any, options: dict[str, Any]) 
     namespaces_out: list[str] = []
     namespaces_error = state.access_namespaces_error
     namespaces_partial = False
-    namespace_access_confirmed = state.access_namespaces is not None
+    namespace_access_evidence: bool | None = None
     if options["show_namespaces"]:
         # Detection already performed this exact anonymous probe. Preserve a
         # known denial instead of issuing a duplicate request.
         reuse_denial = (
             token is None and username is None and password is None and state.anonymous_namespace_status == 403
         )
-        if not reuse_denial:
+        if reuse_denial:
+            namespace_access_evidence = False
+        else:
             namespace_result = _coerce_list_result(
                 _list_namespaces(
                     request_host,
@@ -3659,7 +3815,7 @@ def collect_kubeapi_data(ctx: Any, source_record: Any, options: dict[str, Any]) 
             )
             full_namespaces, _namespace_status, namespaces_error = namespace_result
             namespaces_out = list(full_namespaces or [])
-            namespace_access_confirmed = namespace_result.access_confirmed
+            namespace_access_evidence = namespace_result.access_evidence
             namespaces_partial = namespace_result.access_confirmed and not namespace_result.complete
     pods_out: list[dict[str, Any]] = []
     secrets_out: list[dict[str, Any]] = []
@@ -3675,7 +3831,7 @@ def collect_kubeapi_data(ctx: Any, source_record: Any, options: dict[str, Any]) 
         )
         if known_denial:
             assert state.access_pod_probe is not None
-            pods_result = KubeResourceResult(None, state.access_pod_probe[2], False, False)
+            pods_result = KubeResourceResult(None, state.access_pod_probe[2], access_denied=True)
         else:
             pods_result = _coerce_resource_result(
                 _list_pods(
@@ -3798,10 +3954,10 @@ def collect_kubeapi_data(ctx: Any, source_record: Any, options: dict[str, Any]) 
             "namespaces_error": namespaces_error,
             "pods_error": pods_error,
             "secrets_error": secrets_error,
-            "can_list_namespaces": namespace_access_confirmed
+            "can_list_namespaces": namespace_access_evidence
             if options["show_namespaces"]
             else record.get("can_list_namespaces"),
-            "can_list_pods": record.get("can_list_pods") if not options["show_pods"] else pods_result.access_confirmed,
+            "can_list_pods": record.get("can_list_pods") if not options["show_pods"] else pods_result.access_evidence,
             "can_list_secrets": None if not options["show_secrets"] else secrets_result.access_confirmed,
             "can_exec_pod": None if exec_result is None else bool(exec_result.get("ok")),
             "namespaces_partial": namespaces_partial,

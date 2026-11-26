@@ -22,7 +22,7 @@ def ctx():
     [
         (["admin", "app"], "open_no_auth", False),
         (RuntimeError("not authorized"), "auth_required", True),
-        (RuntimeError("connection reset"), "fail", False),
+        (RuntimeError("connection reset"), "fail", None),
     ],
 )
 def test_native_anonymous_evidence(monkeypatch, listing, status, required):
@@ -170,7 +170,10 @@ def test_explicit_database_keeps_native_collection_count_evidence(monkeypatch):
     assert calls == [("list", "app"), ("count", "app", "a"), ("count", "app", "b")]
     assert record.extra["partial"] is True
     assert record.extra["collections"] == []
-    assert record.extra["capability_coverage"]["can_read_documents"] == {
+    assert record.to_dict()["capabilities"]["can_read_documents"] is None
+    assert record.to_dict()["capabilities"]["can_count_documents"] is True
+    assert "can_read_documents" not in record.extra["capability_coverage"]
+    assert record.extra["capability_coverage"]["can_count_documents"] == {
         "state": "partial",
         "successes": 1,
         "failures": 1,

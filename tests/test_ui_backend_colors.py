@@ -103,6 +103,90 @@ def test_ui_detection_version_is_white_with_ui_suffix(module, capsys):
     assert "\x1b[1;92mauth required:True\x1b[0m" in text
 
 
+@pytest.mark.parametrize(
+    ("module", "product"),
+    [
+        ("portainer", "portainer"),
+        ("mongodb", "mongo_express"),
+        ("elastic", "kibana"),
+        ("elastic", "opensearch_dashboards"),
+        ("redis", "redis_insight"),
+        ("postgres", "pgadmin"),
+        ("postgres", "postgrest"),
+        ("kubeapi", "kubernetes_dashboard"),
+        ("minio", "minio_console"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("record_state", "display", "color"),
+    [
+        ({"auth_required": True}, "True", "1;92"),
+        ({"auth_required": False}, "False", "1;38;5;196"),
+        ({"auth_required": None}, "unknown", "1;38;5;208"),
+        ({}, "unknown", "1;38;5;208"),
+    ],
+)
+def test_ui_auth_summary_uses_its_own_evidence(module, product, record_state, display, color, capsys):
+    label = module.upper()
+    record = {
+        "host": "localhost",
+        "port": 1,
+        "auth_required": display != "True",
+        "ui_product": product,
+        "ui": {"version": "1.2.3", **record_state},
+    }
+    (line,) = web_panels.render_panel(record, label)
+    assert f"{web_panels.UI_PRODUCTS[product]} (auth required:{display})" in line
+    assert line.endswith("(version:1.2.3) (UI)") and "\x1b" not in line
+    assert web_panels.colorize_panel_line(_ColorConsole(), line, label)
+    assert f"\x1b[{color}mauth required:{display}\x1b[0m" in capsys.readouterr().out
+    assert web_panels.colorize_panel_line(_ColorConsole(no_color=True), line, label)
+    assert "\x1b" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("module", "product", "field", "parent"),
+    [
+        ("portainer", "portainer", "environments", None),
+        ("redis", "redis_insight", "show_keys", None),
+        ("mongodb", "mongo_express", "show_collections", "show_databases"),
+        ("postgres", "pgadmin", "show_tables", "show_databases"),
+        ("minio", "minio_console", "show_objects", "show_buckets"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("count", "partial", "shown", "color"),
+    [
+        (0, False, "0", "1;92"),
+        (1, True, "1+", "1;38;5;196"),
+        (0, True, "unknown partial", "1;38;5;208"),
+        (False, False, "unknown", "1;38;5;208"),
+        (-1, False, "unknown", "1;38;5;208"),
+        (None, False, "unknown", "1;38;5;208"),
+    ],
+)
+def test_ui_inventory_summary_retains_count_uncertainty(
+    module, product, field, parent, count, partial, shown, color, capsys
+):
+    inventory = {field: {"count": count, "items": ["example/object"] if count == 1 else [], "partial": partial}}
+    if partial:
+        inventory[field]["reason"] = "fixture interrupted"
+    if parent:
+        inventory[parent] = {"count": 1, "items": ["example"]}
+    record = {"host": "localhost", "port": 1, "ui_product": product, "ui": {"inventory": inventory}}
+    original = json.dumps(record)
+    lines = web_panels.render_panel(record, module.upper())
+    line = next(line for line in lines if field.replace("_", " ").title() + " Enumeration" in line)
+    assert line.endswith(f"(count:{shown})")
+    assert any("fixture interrupted" in item for item in lines) is partial
+    assert any(item.endswith("example/object") for item in lines) is (count == 1)
+    assert "\x1b" not in "\n".join(lines) and json.dumps(record) == original
+    assert web_panels.colorize_panel_line(_ColorConsole(), line, module.upper())
+    assert f"\x1b[{color}mcount:{shown}\x1b[0m" in capsys.readouterr().out
+    assert web_panels.colorize_panel_line(_ColorConsole(no_color=True), line, module.upper())
+    assert "\x1b" not in capsys.readouterr().out
+
+
 def test_ui_colorizer_declines_backend_credentials_without_emitting(capsys):
     assert not web_panels.colorize_panel_line(
         Console(), "ELASTIC\t127.0.0.1\t9200\t [+] logstash:logstash (Nodes:3)", "ELASTIC"

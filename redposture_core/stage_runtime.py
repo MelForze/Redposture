@@ -50,6 +50,7 @@ from .rendering import (
 from .runtime_diagnostics import RuntimeDiagnostics, observe_async_phase, observe_phase
 from .scheduler import BoundedScheduler, SharedNestedScheduler, WorkPause, run_paused_sync
 from .show_limits import dump_flag_enabled, dump_flag_limit, show_flag_enabled, show_flag_limit
+from .target_identity import ConfirmedTargetClaims, confirmed_target_key
 from .targeting import (
     DEFAULT_STREAM_TARGET_WINDOW_SIZE,
     ScanTargetSpec,
@@ -87,6 +88,19 @@ _TARGET_LIVE_EMIT: ContextVar[Callable[[Iterable[str]], None] | None] = ContextV
 )
 _TARGET_DISK_EMIT: ContextVar[Callable[..., None] | None] = ContextVar("audit_target_disk_emit", default=None)
 _TARGET_STREAM_EMIT: ContextVar[Callable[[str], int] | None] = ContextVar("audit_target_stream_emit", default=None)
+
+
+@dataclass(frozen=True)
+class _TargetOutputAck:
+    owner: object
+    host: str
+    port: int
+    target: ScanTargetSpec | None
+    lines: Callable[[Iterable[str]], bool]
+    disk: Callable[..., bool]
+
+
+_TARGET_OUTPUT_ACK: ContextVar[_TargetOutputAck | None] = ContextVar("audit_target_output_ack", default=None)
 _TARGET_DISCOVERY_STARTED_AT: ContextVar[float | None] = ContextVar("audit_target_discovery_started_at", default=None)
 _CREDENTIAL_PHASE_EMIT_ACTIVE: ContextVar[bool] = ContextVar("audit_credential_phase_emit_active", default=False)
 _CREDENTIAL_JOB_ID: ContextVar[int | None] = ContextVar("audit_credential_job_id", default=None)
@@ -428,6 +442,14 @@ class LineOutputSink:
 
     @observe_phase("write")
     def emit_many(self, lines: Iterable[str]) -> None:
+        self._write_many(lines)
+
+    @observe_phase("write")
+    def emit_many_ack(self, lines: Iterable[str]) -> bool:
+        """Acknowledge a complete write; closed/empty writes return False."""
+        return self._write_many(lines, acknowledged=True)
+
+    def _write_many(self, lines: Iterable[str], *, acknowledged: bool = False) -> bool:
         # Single choke point for every TXT line reaching the file or the console
         # (streamed sections tee through here too): scrub control characters from
         # the record payload so a target-supplied name cannot forge a report line,
@@ -435,10 +457,13 @@ class LineOutputSink:
         # run-level lines, which carry no target data (see sanitize_report_line).
         console_lines = [order_detection_fields(sanitize_report_line(line)) for line in lines if line]
         if not console_lines:
-            return
+            if acknowledged:
+                with self._lock:
+                    return False
+            return False
         with self._lock:
             if self._closed:
-                return
+                return False
             if self.output_path:
                 self._prepare_unlocked()
                 for line in console_lines:
@@ -452,6 +477,7 @@ class LineOutputSink:
             for line in console_lines:
                 self.emit_line(line)
             self.output_written = True
+            return True
 
     @observe_phase("write")
     def emit_json_chunks(self, chunks: Iterable[str]) -> None:
@@ -485,13 +511,39 @@ class LineOutputSink:
         value: DiskBackedText,
         place: Any,
     ) -> None:
+        self._write_discovery_value(module, host, port, finding_type=finding_type, value=value, place=place)
+
+    @observe_phase("write")
+    def emit_discovery_value_ack(
+        self,
+        module: str,
+        host: Any,
+        port: Any,
+        *,
+        finding_type: Any,
+        value: DiskBackedText,
+        place: Any,
+    ) -> bool:
+        """Acknowledge one whole streamed finding; I/O exceptions propagate."""
+        return self._write_discovery_value(module, host, port, finding_type=finding_type, value=value, place=place)
+
+    def _write_discovery_value(
+        self,
+        module: str,
+        host: Any,
+        port: Any,
+        *,
+        finding_type: Any,
+        value: DiskBackedText,
+        place: Any,
+    ) -> bool:
         """Tee one long TXT finding atomically without materializing its value."""
         chunks = iter_disk_discovery_finding_line_chunks(
             module, host, port, finding_type=finding_type, value=value, place=place
         )
         with self._lock:
             if self._closed:
-                return
+                return False
             if self.output_path:
                 self._prepare_unlocked()
             with suspend_active_progress_for_output(sys.stdout):
@@ -528,6 +580,7 @@ class LineOutputSink:
                 sys.stdout.write("\n")
                 sys.stdout.flush()
             self.output_written = True
+            return True
 
     @observe_phase("write")
     def emit_text_chunks(self, chunks: Iterable[str]) -> None:
@@ -554,6 +607,24 @@ class LineOutputSink:
                                 self.console._paint(f"\t{host_text}\t{port_text}\t{before}", "white", sys.stdout)
                             )
                             sys.stdout.write(self.console._paint("[!]", "true_red", sys.stdout))
+                            sys.stdout.write(self.console._paint(payload, "orange", sys.stdout))
+                            continuation_color = "orange"
+                            continue
+                        qdrant_info = (
+                            len(columns) == 4
+                            and columns[0].strip() == "QDRANT"
+                            and columns[3].lstrip().startswith("info=")
+                        )
+                        if len(columns) == 4 and (columns[3].lstrip().startswith("Response=") or qdrant_info):
+                            tag, host_text, port_text, detail = columns
+                            field_name = "info=" if qdrant_info else "Response="
+                            before, _, payload = detail.partition(field_name)
+                            sys.stdout.write(self.console._paint(tag, "blue", sys.stdout))
+                            sys.stdout.write(
+                                self.console._paint(
+                                    f"\t{host_text}\t{port_text}\t{before}{field_name}", "white", sys.stdout
+                                )
+                            )
                             sys.stdout.write(self.console._paint(payload, "orange", sys.stdout))
                             continuation_color = "orange"
                             continue
@@ -690,6 +761,14 @@ class AuditHookContext:
     # Publish a completed inventory through phase deduplication before content
     # scanning. A transferred _stream_lines_file is emitted boundedly and removed.
     emit_ready_inventory: Callable[[dict[str, Any]], None] | None = None
+    # Opt-in durable metadata checkpoint, distinct from live output. The
+    # coordinator can flush it even when cancellation abandons this worker.
+    publish_completed_frontier: Callable[[dict[str, Any]], bool] | None = None
+    open_completed_data_checkpoint: Callable[[dict[str, Any], Callable[[Callable[[], bool]], Any]], Any] | None = None
+    # Optional complete-write acknowledgement. Legacy live callbacks retain
+    # their None-returning contract; only discover frontier consumers opt in.
+    live_emit_ack: Callable[[Iterable[str]], bool] | None = None
+    live_discovery_value_ack: Callable[..., bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -768,6 +847,9 @@ class ModuleAuditSpec:
     # Opt-in completeness ledger, including candidates left unverified by a
     # safety stop or cancellation. Existing module payloads remain unchanged.
     record_skipped_credential_attempts: bool = False
+    preserve_completed_frontier: bool = False
+    materialize_completed_data_checkpoint: Callable[[Any, AuditRecord, str], AuditRecord] | None = None
+    close_completed_data_checkpoint: Callable[[Any], None] | None = None
     logical_target_key: Callable[[AuditRecord], object | None] | None = None
     phase_output_key: Callable[[AuditRecord, str], str] | None = None
     # If every supplied credential is rejected or unverified, continue data
@@ -816,6 +898,8 @@ class ModuleAuditSpec:
     # Appended for positional spec compatibility. Only socket-free admission
     # yields; auth/data themselves remain synchronous in the same worker cap.
     auth_wait: Callable[[AuditHookContext, AuditRecord], AbstractContextManager[Iterable[WorkPause]]] | None = None
+    # Default-off module-owned data on a UI, after exact actor session restoration.
+    ui_data: Callable[[AuditHookContext, AuditRecord], AuditRecord] | None = None
 
 
 @dataclass(frozen=True)
@@ -865,6 +949,28 @@ class AuditCommandPlan:
     append: bool = False
     target_window_size: int = DEFAULT_STREAM_TARGET_WINDOW_SIZE
     requested_target_count: int | None = None
+
+    def __post_init__(self) -> None:
+        # Embedded/manual plans must obey the same uniqueness contract as the
+        # canonical CLI parser. Normalizing once also keeps counts/progress exact.
+        if self.targets_by_port:
+            object.__setattr__(
+                self,
+                "targets_by_port",
+                {port: tuple(dict.fromkeys(hosts)) for port, hosts in self.targets_by_port.items()},
+            )
+        if self.target_specs_by_port:
+            unique_by_port = {}
+            for port, specs in self.target_specs_by_port.items():
+                seen_specs = set()
+                unique_specs = []
+                for spec in specs:
+                    key = (spec.host, spec.scheme, spec.path if spec.path != "/" else "", spec.query, spec.surface_hint)
+                    if key not in seen_specs:
+                        seen_specs.add(key)
+                        unique_specs.append(spec)
+                unique_by_port[port] = tuple(unique_specs)
+            object.__setattr__(self, "target_specs_by_port", unique_by_port)
 
     @property
     def target_count(self) -> int:
@@ -1805,6 +1911,8 @@ _PRE_DETECT_OPERATIONAL_MARKERS = (
     "socks",
     "tunnel failed",
     "certificate verify failed",
+    "certificate_verify_failed",
+    "tls verification failed",
     "peer requires client certificate",
     "certificate required",
     "certificate_required",
@@ -2248,6 +2356,28 @@ def _with_http_detection_diagnostics(record: AuditRecord, *, confirmed: bool) ->
     return replace(record, extra=extra)
 
 
+def _copy_completed_frontier_metadata(value: Any) -> Any:
+    """Take a private plain-data snapshot without invoking user object hooks."""
+    active: set[int] = set()
+
+    def copy_value(item: Any, depth: int) -> Any:
+        if item is None or type(item) in (str, bool, int, float):
+            return item
+        if depth > 64 or type(item) not in (dict, list, tuple) or id(item) in active:
+            raise ValueError("completed frontier must contain acyclic plain metadata only")
+        active.add(id(item))
+        try:
+            if type(item) is dict:
+                if any(type(key) is not str for key in item):
+                    raise ValueError("completed frontier metadata keys must be strings")
+                return {key: copy_value(part, depth + 1) for key, part in item.items()}
+            return [copy_value(part, depth + 1) for part in item]
+        finally:
+            active.remove(id(item))
+
+    return copy_value(value, 0)
+
+
 class AuditCommandRunner:
     """Command-level runner for staged audit modules.
 
@@ -2319,8 +2449,9 @@ class AuditCommandRunner:
         self._credential_ledger_lock = threading.RLock()
         self._active_credential_ledgers: dict[int, dict[str, Any]] = {}
         self._completed_credential_ledgers: dict[int, tuple[AuditRecord, Counter[str], int]] = {}
+        self._completed_data_checkpoints: dict[int, dict[str, Any]] = {}
         self._credential_phase_counts: dict[int, Counter[str]] = {}
-        self._claimed_logical_targets: set[object] = set()
+        self._claimed_logical_targets = ConfirmedTargetClaims()
         if emit_line is not None:
             self.emit_line = emit_line
         elif console is not None:
@@ -2328,6 +2459,8 @@ class AuditCommandRunner:
             if spec.module in web_panels.MODULE_PRODUCTS:
 
                 def _colorize_with_ui(output_console: Any, line: str) -> bool:
+                    if spec.module == "elastic" and line.split("\t", 3)[-1].lstrip().startswith("Response="):
+                        return colorize(output_console, line) if colorize is not None else False
                     return web_panels.colorize_panel_line(output_console, line, spec.label) or (
                         colorize(output_console, line) if colorize is not None else False
                     )
@@ -2464,6 +2597,7 @@ class AuditCommandRunner:
         return not status or status == "fail" or status.startswith(("not_", "unknown"))
 
     def run_plan(self, plan: AuditCommandPlan) -> AuditCommandResult:
+        self._close_completed_data_checkpoints()
         self._audit_cancelled.clear()
         self._active_credential_ledgers.clear()
         self._completed_credential_ledgers.clear()
@@ -2527,6 +2661,8 @@ class AuditCommandRunner:
             if not completed and self._nested_scheduler is not None:
                 self._nested_scheduler.cancel()
             self._close_all_lifecycle_states()
+            with self._credential_ledger_lock:
+                self._claimed_logical_targets.close()
             if self._nested_scheduler is not None:
                 if completed:
                     self._nested_scheduler.close()
@@ -2622,6 +2758,16 @@ class AuditCommandRunner:
             if not cancelled.is_set() or _CREDENTIAL_PHASE_EMIT_ACTIVE.get():
                 sink.emit_discovery_value(*args, **kwargs)
 
+        def _emit_target_live_ack(lines: Iterable[str]) -> bool:
+            if cancelled.is_set():
+                return False
+            return sink.emit_many_ack(lines)
+
+        def _emit_target_disk_ack(*args: Any, **kwargs: Any) -> bool:
+            if cancelled.is_set():
+                return False
+            return sink.emit_discovery_value_ack(*args, **kwargs)
+
         def _emit_target_stream(path: str) -> int:
             if not cancelled.is_set() or _CREDENTIAL_PHASE_EMIT_ACTIVE.get():
                 return sink.emit_stream_file(path)
@@ -2641,6 +2787,27 @@ class AuditCommandRunner:
             token = _TARGET_LIVE_EMIT.set(_emit_target_live if plan.output_format == "txt" else None)
             disk_token = _TARGET_DISK_EMIT.set(_emit_target_disk if plan.output_format == "txt" else None)
             stream_token = _TARGET_STREAM_EMIT.set(_emit_target_stream if plan.output_format == "txt" else None)
+            ack_token = None
+            if (
+                self.spec.preserve_completed_frontier
+                and bool(getattr(self.args, "discover", False))
+                and plan.output_format == "txt"
+            ):
+                ack_token = _TARGET_OUTPUT_ACK.set(
+                    _TargetOutputAck(
+                        owner=self,
+                        host=str(item[1]),
+                        port=int(item[2]),
+                        target=item[3],
+                        lines=_emit_target_live_ack,
+                        disk=_emit_target_disk_ack,
+                    )
+                )
+            elif _TARGET_OUTPUT_ACK.get() is not None:
+                # A nested JSON/default-off target must not inherit another
+                # command's acknowledged TXT sink. The default None path
+                # performs no additional ContextVar set/reset.
+                ack_token = _TARGET_OUTPUT_ACK.set(None)
             with fallback_start_lock:
                 fallback_started_at = fallback_detect_started_at.pop(item[0], None)
             discovery_token = _TARGET_DISCOVERY_STARTED_AT.set(
@@ -2674,7 +2841,7 @@ class AuditCommandRunner:
                         outcome = yield from self._run_target_pipeline_steps(
                             item[1], item[2], item[3], plan.credential_runs, debug_emit, prepared_detect=prepared
                         )
-                if self.spec.record_skipped_credential_attempts and not outcome.duplicate_target:
+                if self._uses_cancellation_ledger and not outcome.duplicate_target:
                     with self._credential_ledger_lock:
                         ledger = self._active_credential_ledgers.get(_credential_job_key())
                         if ledger is not None and not self._audit_cancelled.is_set():
@@ -2683,6 +2850,10 @@ class AuditCommandRunner:
                             # One atomic handoff: cancellation must see either
                             # the active ledger or the completed record, never both.
                             self._active_credential_ledgers.pop(worker_id, None)
+                            attachment = ledger.pop("data_checkpoint", None)
+                            if attachment is not None:
+                                attachment["closed"].set()
+                                self._completed_data_checkpoints[id(outcome.record)] = attachment
                             self._completed_credential_ledgers[id(outcome.record)] = (
                                 outcome.record,
                                 phase_counts,
@@ -2690,14 +2861,16 @@ class AuditCommandRunner:
                             )
                 return outcome
             except BaseException as exc:
-                if self.spec.record_skipped_credential_attempts or isinstance(exc, GeneratorExit):
+                if self._uses_cancellation_ledger or isinstance(exc, GeneratorExit):
                     self._audit_cancelled.set()
                 raise
             finally:
-                if self.spec.record_skipped_credential_attempts and not self._audit_cancelled.is_set():
+                if self._uses_cancellation_ledger and not self._audit_cancelled.is_set():
                     with self._credential_ledger_lock:
                         self._active_credential_ledgers.pop(_credential_job_key(), None)
                         self._credential_phase_counts.pop(_credential_job_key(), None)
+                if ack_token is not None:
+                    _TARGET_OUTPUT_ACK.reset(ack_token)
                 _TARGET_DISCOVERY_STARTED_AT.reset(discovery_token)
                 _TARGET_DISK_EMIT.reset(disk_token)
                 _TARGET_STREAM_EMIT.reset(stream_token)
@@ -2993,8 +3166,9 @@ class AuditCommandRunner:
 
         def _finalize_record(record: AuditRecord) -> None:
             nonlocal operational_failure_count, record_count, conclusive_negative_count
-            deferred_summaries = record.extra.pop("_discovery_summary_lines", ())
             ledger_record_id = id(record)
+            record = self._resolve_completed_data_record(record, plan.output_format, raw_debug_emit)
+            deferred_summaries = record.extra.pop("_discovery_summary_lines", ())
             record_detected = self._is_detected(record)
             record = _with_http_detection_diagnostics(record, confirmed=record_detected)
             record = self._with_cve_enumeration(record)
@@ -3042,7 +3216,7 @@ class AuditCommandRunner:
                 for record_callback in record_callbacks:
                     record_callback(dict(payload))
             _emit_record(record, deferred_summaries)
-            if self.spec.record_skipped_credential_attempts:
+            if self._uses_cancellation_ledger:
                 with self._credential_ledger_lock:
                     self._completed_credential_ledgers.pop(ledger_record_id, None)
 
@@ -3151,8 +3325,12 @@ class AuditCommandRunner:
                     _finalize_record(surface_record)
         except BaseException:
             cancelled.set()
-            if self.spec.record_skipped_credential_attempts:
+            if self._uses_cancellation_ledger:
                 cancelled_records = self._cancelled_credential_records()
+                cancelled_records = [
+                    (self._resolve_completed_data_record(record, plan.output_format, raw_debug_emit), counts, start)
+                    for record, counts, start in cancelled_records
+                ]
                 self._close_all_lifecycle_states()
                 for record, prior_counts, debug_start in cancelled_records:
                     if callable(raw_debug_emit):
@@ -3280,6 +3458,42 @@ class AuditCommandRunner:
         credential_runs: tuple[AuditCredentialRun, ...] = (),
         lifecycle_state: Any = None,
     ) -> AuditHookContext:
+        publisher = None
+        cancellation = self._audit_cancelled.is_set
+        if self.spec.preserve_completed_frontier and phase != "detect":
+            publisher, cancellation = self._completed_frontier_binding(str(host), int(port))
+        live_ack: Callable[[Iterable[str]], bool] | None = None
+        disk_ack: Callable[..., bool] | None = None
+        if (
+            phase == "data"
+            and self.spec.preserve_completed_frontier
+            and bool(getattr(self.args, "discover", False))
+            and getattr(self.args, "output_format", "txt") == "txt"
+            and not self.spec.defer_discovery_findings_until_final
+        ):
+            acknowledged = _TARGET_OUTPUT_ACK.get()
+            if (
+                isinstance(acknowledged, _TargetOutputAck)
+                and acknowledged.owner is self
+                and acknowledged.host == str(host)
+                and acknowledged.port == int(port)
+                and acknowledged.target is target
+            ):
+                lines_writer, disk_writer = acknowledged.lines, acknowledged.disk
+
+                def acknowledge_lines(lines: Iterable[str]) -> bool:
+                    if cancellation():
+                        return False
+                    return lines_writer(lines)
+
+                def acknowledge_disk(*args: Any, **kwargs: Any) -> bool:
+                    if cancellation():
+                        return False
+                    return disk_writer(*args, **kwargs)
+
+                live_ack = acknowledge_lines
+                disk_ack = acknowledge_disk
+
         return AuditHookContext(
             args=self.args,
             logger=self.logger,
@@ -3301,11 +3515,221 @@ class AuditCommandRunner:
                 else _TARGET_LIVE_EMIT.get() or getattr(self, "_live_emit", None)
             ),
             live_discovery_value=_TARGET_DISK_EMIT.get(),
+            live_emit_ack=live_ack,
+            live_discovery_value_ack=disk_ack,
             discovery_started_at=_TARGET_DISCOVERY_STARTED_AT.get(),
-            cancelled=self._audit_cancelled.is_set,
+            cancelled=cancellation,
             reuse_http=True,
             session_budget=self._http_handoff_budget,
+            publish_completed_frontier=publisher,
+            open_completed_data_checkpoint=(
+                self._completed_data_opener(str(host), int(port))
+                if phase != "detect" and self.spec.preserve_completed_frontier
+                else None
+            ),
         )
+
+    @property
+    def _uses_cancellation_ledger(self) -> bool:
+        return self.spec.record_skipped_credential_attempts or self.spec.preserve_completed_frontier
+
+    def _completed_frontier_publisher(self, host: str, port: int) -> Callable[[dict[str, Any]], bool] | None:
+        return self._completed_frontier_binding(host, port)[0]
+
+    def _completed_frontier_binding(
+        self, host: str, port: int
+    ) -> tuple[Callable[[dict[str, Any]], bool] | None, Callable[[], bool]]:
+        key = _credential_job_key()
+        with self._credential_ledger_lock:
+            ledger = self._active_credential_ledgers.get(key)
+            if ledger is None:
+                return None, lambda: True
+            generation = ledger.get("generation")
+            detect = ledger.get("detect")
+            service = detect.service if isinstance(detect, AuditRecord) else self.spec.module
+
+        def is_cancelled() -> bool:
+            if self._audit_cancelled.is_set():
+                return True
+            with self._credential_ledger_lock:
+                current = self._active_credential_ledgers.get(key)
+                return current is None or current.get("generation") is not generation
+
+        def publish(payload: dict[str, Any]) -> bool:
+            if is_cancelled():
+                return False
+            # Validation/copy/model conversion all happen outside the ledger
+            # lock. No user callbacks, serialization or I/O run under it.
+            copied = _copy_completed_frontier_metadata(payload)
+            if not isinstance(copied, dict) or copied.get("host") != host or copied.get("port") != port:
+                raise ValueError("completed frontier belongs to a different target")
+            if copied.get("module", self.spec.module) != self.spec.module:
+                raise ValueError("completed frontier belongs to a different product")
+            record = AuditRecord.from_mapping(copied, module=self.spec.module, service=service)
+            if record.module != self.spec.module or record.service != service or not self._is_detected(record):
+                raise ValueError("completed frontier must preserve the confirmed product")
+            with self._credential_ledger_lock:
+                current = self._active_credential_ledgers.get(key)
+                if self._audit_cancelled.is_set() or current is None or current.get("generation") is not generation:
+                    return False
+                current["frontier"] = record
+            return True
+
+        return publish, is_cancelled
+
+    @staticmethod
+    def _completed_data_actor(record: AuditRecord) -> tuple[Any, ...]:
+        return (
+            record.extra.get("auth_db"),
+            record.status,
+            record.extra.get("effective_username"),
+            record.extra.get("provided_username"),
+            record.extra.get("provided_password"),
+            record.extra.get("provided_credentials_ok"),
+        )
+
+    def _completed_data_opener(self, host: str, port: int) -> Any:
+        if self.spec.materialize_completed_data_checkpoint is None:
+            return None
+        key = _credential_job_key()
+        with self._credential_ledger_lock:
+            ledger = self._active_credential_ledgers.get(key)
+            if ledger is None:
+                return None
+            generation = ledger.get("generation")
+
+        def open_checkpoint(payload: dict[str, Any], factory: Callable[[Callable[[], bool]], Any]) -> Any:
+            actor_payload = {
+                key: payload.get(key)
+                for key in (
+                    "host",
+                    "port",
+                    "module",
+                    "service",
+                    "status",
+                    "auth_db",
+                    "effective_username",
+                    "provided_username",
+                    "provided_password",
+                    "provided_credentials_ok",
+                )
+            }
+            actor_payload["module"] = payload.get("module") or self.spec.module
+            copied = _copy_completed_frontier_metadata(actor_payload)
+            actor_record = AuditRecord.from_mapping(copied, module=self.spec.module)
+            if (actor_record.module, actor_record.host, actor_record.port) != (self.spec.module, host, port):
+                raise ValueError("completed data checkpoint belongs to a different target")
+            actor = self._completed_data_actor(actor_record)
+            with self._credential_ledger_lock:
+                current = self._active_credential_ledgers.get(key)
+                frontier = current.get("frontier") if current is not None else None
+                if (
+                    self._audit_cancelled.is_set()
+                    or current is None
+                    or current.get("generation") is not generation
+                    or not isinstance(frontier, AuditRecord)
+                    or self._completed_data_actor(frontier) != actor
+                    or current.get("data_checkpoint") is not None
+                ):
+                    return None
+            closed = threading.Event()
+            run_cancelled = self._audit_cancelled
+
+            def stopped() -> bool:
+                # This closure can be called under a local SQLite lock. It
+                # captures Events only; never takes the runtime ledger lock.
+                return run_cancelled.is_set() or closed.is_set()
+
+            resource = factory(stopped)
+            attachment = {"resource": resource, "closed": closed, "actor": actor, "generation": generation}
+            accepted = False
+            with self._credential_ledger_lock:
+                current = self._active_credential_ledgers.get(key)
+                frontier = current.get("frontier") if current is not None else None
+                if (
+                    not self._audit_cancelled.is_set()
+                    and current is not None
+                    and current.get("generation") is generation
+                    and isinstance(frontier, AuditRecord)
+                    and self._completed_data_actor(frontier) == actor
+                    and current.get("data_checkpoint") is None
+                ):
+                    current["data_checkpoint"] = attachment
+                    accepted = True
+            if not accepted:
+                self._close_completed_data_attachment(attachment)
+                return None
+            return resource
+
+        return open_checkpoint
+
+    def _close_completed_data_attachment(self, attachment: dict[str, Any]) -> None:
+        attachment["closed"].set()
+        close = self.spec.close_completed_data_checkpoint
+        resource = attachment.pop("resource", None)
+        if close is not None and resource is not None:
+            try:
+                close(resource)
+            except Exception:
+                # Best effort local cleanup must not replace the audit result.
+                pass
+
+    def _close_completed_data_checkpoints(self) -> None:
+        with self._credential_ledger_lock:
+            attachments = list(self._completed_data_checkpoints.values())
+            self._completed_data_checkpoints.clear()
+            for ledger in self._active_credential_ledgers.values():
+                attachment = ledger.pop("data_checkpoint", None)
+                if attachment is not None:
+                    attachments.append(attachment)
+            for attachment in attachments:
+                attachment["closed"].set()
+        for attachment in attachments:
+            self._close_completed_data_attachment(attachment)
+
+    def _resolve_completed_data_record(
+        self, record: AuditRecord, output_format: str, debug_emit: Callable[[str], None] | None = None
+    ) -> AuditRecord:
+        with self._credential_ledger_lock:
+            attachment = self._completed_data_checkpoints.pop(id(record), None)
+            if attachment is not None:
+                attachment["closed"].set()
+        if attachment is None:
+            return record
+
+        def emit_error(detail: str) -> None:
+            if debug_emit is not None:
+                try:
+                    debug_emit(
+                        f"completed_data_checkpoint host={record.host} port={record.port} error="
+                        + json.dumps(detail, ensure_ascii=False)
+                    )
+                except Exception:
+                    pass
+
+        try:
+            if record.extra.get("cancelled") is not True:
+                return record
+            if self._completed_data_actor(record) != attachment["actor"]:
+                raise ValueError("completed data checkpoint actor mismatch")
+            project = self.spec.materialize_completed_data_checkpoint
+            if project is None:
+                return record
+            resolved = project(attachment["resource"], record, output_format)
+            if (
+                not isinstance(resolved, AuditRecord)
+                or (resolved.module, resolved.host, resolved.port) != (record.module, record.host, record.port)
+                or self._completed_data_actor(resolved) != attachment["actor"]
+            ):
+                raise ValueError("invalid completed data checkpoint projection")
+            if resolved.extra.get("data_checkpoint_error") is not None:
+                emit_error(str(resolved.extra["data_checkpoint_error"]))
+            return resolved
+        except Exception as exc:
+            emit_error(str(exc))
+            return replace(record, extra={**record.extra, "partial": True, "data_checkpoint_error": str(exc)})
+        finally:
+            self._close_completed_data_attachment(attachment)
 
     def _register_lifecycle_state(self, state: Any) -> None:
         if state is None:
@@ -3331,6 +3755,12 @@ class AuditCommandRunner:
             return
 
     def _close_all_lifecycle_states(self) -> None:
+        self._close_completed_data_checkpoints()
+        if self.spec.preserve_completed_frontier:
+            with self._credential_ledger_lock:
+                self._active_credential_ledgers.clear()
+                self._completed_credential_ledgers.clear()
+                self._credential_phase_counts.clear()
         with self._lifecycle_states_lock:
             states = list(self._lifecycle_states.values())
             self._lifecycle_states.clear()
@@ -3350,6 +3780,9 @@ class AuditCommandRunner:
         from .web_panels import close_panel_http
 
         close_panel_http(state)
+        with web_panels._PANEL_POOL_LOCK:
+            if hasattr(state, "_ui_actor_sessions"):
+                state._ui_actor_sessions = None
 
     def _capture_transport_stats(self, state: Any) -> None:
         if not self._collect_transport_stats:
@@ -3734,21 +4167,40 @@ class AuditCommandRunner:
 
         emit_rce_record: Callable[[AuditRecord], None] = _ignore_rce_record
         phase_line_counts: Counter[str] = Counter()
-        if self.spec.record_skipped_credential_attempts:
+        frontier_cancelled = False
+        if self._uses_cancellation_ledger:
             with self._credential_ledger_lock:
-                self._credential_phase_counts[_credential_job_key()] = phase_line_counts
-                self._active_credential_ledgers[_credential_job_key()] = {
-                    "detect": AuditRecord(
-                        host=host, port=port, module=self.spec.module, service=self.spec.module, status="unknown"
-                    ),
-                    # Detection has not proved this product yet. Publishing
-                    # candidate identities here invents an auth history if
-                    # cancellation interrupts detection.
-                    "candidates": (),
-                    "attempts": [],
-                    "current": None,
-                    "debug_count": 0,
-                }
+                frontier_cancelled = self.spec.preserve_completed_frontier and self._audit_cancelled.is_set()
+                if not frontier_cancelled:
+                    self._credential_phase_counts[_credential_job_key()] = phase_line_counts
+                    self._active_credential_ledgers[_credential_job_key()] = {
+                        "detect": AuditRecord(
+                            host=host, port=port, module=self.spec.module, service=self.spec.module, status="unknown"
+                        ),
+                        # Detection has not proved this product yet. Publishing
+                        # candidate identities here invents an auth history if
+                        # cancellation interrupts detection.
+                        "candidates": (),
+                        "attempts": [],
+                        "current": None,
+                        "debug_count": 0,
+                        "generation": object(),
+                        "frontier": None,
+                    }
+        if frontier_cancelled:
+            stopped = (
+                prepared_detect.record
+                if prepared_detect is not None
+                else AuditRecord(
+                    host=host,
+                    port=port,
+                    module=self.spec.module,
+                    service=self.spec.module,
+                    status="cancelled",
+                    extra={"cancelled": True},
+                )
+            )
+            return _AuditPipelineOutcome(stopped, self._is_detected(stopped), False, False)
         phase_emitted_lines = 0
         live_emit = _TARGET_LIVE_EMIT.get() or getattr(self, "_live_emit", None)
         disk_emit = _TARGET_DISK_EMIT.get()
@@ -4005,7 +4457,7 @@ class AuditCommandRunner:
             )
         detect_record = detect_outcome.record
         detected = self._is_detected(detect_record)
-        if self.spec.record_skipped_credential_attempts:
+        if self._uses_cancellation_ledger:
             with self._credential_ledger_lock:
                 ledger = self._active_credential_ledgers.get(_credential_job_key())
                 if ledger is not None:
@@ -4014,18 +4466,34 @@ class AuditCommandRunner:
                     ledger["detect"] = detect_record
                     if detected:
                         ledger["candidates"] = merge_audit_credential_runs(credential_runs)
-        if detected and self.spec.logical_target_key is not None:
-            logical_key = self.spec.logical_target_key(detect_record)
+        if detected:
+            logical_key = (
+                self.spec.logical_target_key(detect_record)
+                if self.spec.logical_target_key is not None
+                else confirmed_target_key(detect_record, target, detect_outcome.lifecycle_state)
+            )
+            if self.spec.logical_target_key is not None and logical_key is not None:
+                logical_key = (
+                    self.spec.module,
+                    detect_record.service,
+                    detect_record.extra.get("surface"),
+                    logical_key,
+                    target.query if target else "",
+                    target.surface_hint if target else None,
+                )
             if logical_key is not None:
                 with self._credential_ledger_lock:
-                    duplicate = logical_key in self._claimed_logical_targets
-                    self._claimed_logical_targets.add(logical_key)
-                    if duplicate and self.spec.record_skipped_credential_attempts:
+                    duplicate = not self._claimed_logical_targets.claim(logical_key)
+                    if duplicate and self._uses_cancellation_ledger:
                         worker_id = _credential_job_key()
                         self._active_credential_ledgers.pop(worker_id, None)
                         self._credential_phase_counts.pop(worker_id, None)
                 if duplicate:
                     self._close_lifecycle_state(detect_outcome.lifecycle_state)
+                    if debug_emit is not None:
+                        debug_emit(
+                            f"duplicate confirmed target skipped module={self.spec.module} host={host} port={port}"
+                        )
                     return _AuditPipelineOutcome(detect_record, False, False, False, duplicate_target=True)
         deep_candidate = detected and self._deep_gate(detect_record)[0]
         has_credential_candidate = any(
@@ -4128,13 +4596,18 @@ class AuditCommandRunner:
         additional_records: tuple[AuditRecord, ...] = ()
         other_target = self._additional_surface_target(detect_record, target, port)
         if other_target is not None and not (prepared_detect and prepared_detect.additional_surface_scheduled):
-            other = yield from self._run_target_pipeline_steps(
-                host,
-                port,
-                other_target,
-                credential_runs,
-                debug_emit,
-            )
+            if self.spec.preserve_completed_frontier:
+                other = yield from self._run_isolated_additional_surface_steps(
+                    host, port, other_target, credential_runs, debug_emit
+                )
+            else:
+                other = yield from self._run_target_pipeline_steps(
+                    host,
+                    port,
+                    other_target,
+                    credential_runs,
+                    debug_emit,
+                )
             if other.detected:
                 additional_records = (other.record,)
         return _AuditPipelineOutcome(
@@ -4144,6 +4617,49 @@ class AuditCommandRunner:
             deep_processed=deep_processed,
             additional_records=additional_records,
         )
+
+    def _run_isolated_additional_surface_steps(
+        self,
+        host: str,
+        port: int,
+        target: ScanTargetSpec,
+        credential_runs: tuple[AuditCredentialRun, ...],
+        debug_emit: Callable[[str], None] | None,
+    ) -> Generator[WorkPause, None, _AuditPipelineOutcome]:
+        # Recursive UI detection is a separate logical job. Its init must not
+        # replace the completed backend's ledger/generation/data resource.
+        key = -next(_CREDENTIAL_JOB_IDS)
+        token = _CREDENTIAL_JOB_ID.set(key)
+        discarded: dict[str, Any] | None = None
+        try:
+            outcome = yield from self._run_target_pipeline_steps(host, port, target, credential_runs, debug_emit)
+            with self._credential_ledger_lock:
+                ledger = self._active_credential_ledgers.get(key)
+                if ledger is not None and not self._audit_cancelled.is_set():
+                    self._active_credential_ledgers.pop(key, None)
+                    counts = self._credential_phase_counts.pop(key, Counter()).copy()
+                    attachment = ledger.pop("data_checkpoint", None)
+                    if attachment is not None:
+                        attachment["closed"].set()
+                    if outcome.detected:
+                        # The parent returns this exact additional-record
+                        # object; its normal/cancelled finalizer owns cleanup.
+                        self._completed_credential_ledgers[id(outcome.record)] = (
+                            outcome.record,
+                            counts,
+                            ledger["debug_count"],
+                        )
+                        if attachment is not None:
+                            self._completed_data_checkpoints[id(outcome.record)] = attachment
+                    else:
+                        discarded = attachment
+            return outcome
+        finally:
+            _CREDENTIAL_JOB_ID.reset(token)
+            # If the child raised, keep both active ledgers for the outer
+            # cancellation coordinator. No client/store I/O under ledger lock.
+            if discarded is not None:
+                self._close_completed_data_attachment(discarded)
 
     def _additional_surface_target(
         self, record: AuditRecord, target: ScanTargetSpec | None, port: int
@@ -4370,6 +4886,16 @@ class AuditCommandRunner:
                     "attempts": auth_records,
                     "current": None,
                     "debug_count": 0,
+                    **(
+                        {
+                            "generation": self._active_credential_ledgers.get(_credential_job_key(), {}).get(
+                                "generation", object()
+                            ),
+                            "frontier": self._active_credential_ledgers.get(_credential_job_key(), {}).get("frontier"),
+                        }
+                        if self.spec.preserve_completed_frontier
+                        else {}
+                    ),
                 }
         verifier_unavailable = bool(
             (self.spec.skip_credentials_without_verifier or detect_record.extra.get("surface") == "ui")
@@ -4661,6 +5187,21 @@ class AuditCommandRunner:
         prior_data_record = record
         try:
             record = self._data(data_ctx, prior_data_record)
+            if self.spec.rce_probe is not None:
+                # Some data adapters rebuild a record from lifecycle state.
+                # Keep the already completed command proof and its cleanup
+                # diagnostics when that later phase omits them.
+                probe_evidence = {
+                    field: value
+                    for field, value in prior_data_record.extra.items()
+                    if (field == "rce" or field.startswith("rce_probe_")) and field not in record.extra
+                }
+                if prior_data_record.extra.get("rce_probe_performed") is True and "rce" in prior_data_record.extra:
+                    # An active command result supersedes a stale passive
+                    # estimate rebuilt from the adapter's lifecycle state.
+                    probe_evidence["rce"] = prior_data_record.extra["rce"]
+                if probe_evidence:
+                    record = replace(record, extra={**record.extra, **probe_evidence})
         except TypeError:
             raise
         except Exception as exc:  # noqa: BLE001 - isolate a single target
@@ -5166,13 +5707,28 @@ class AuditCommandRunner:
             panel["provided_password"] = ctx.credential.password
             ui = panel.get("ui")
             if isinstance(ui, dict):
-                cookie = ui.pop("session_cookie", None)
-                token = ui.pop("session_token", None)
-                authorization = ui.pop("session_authorization", None)
-                if ctx.lifecycle_state is not None:
-                    ctx.lifecycle_state.ui_session_cookie = cookie
-                    ctx.lifecycle_state.ui_session_token = token
-                    ctx.lifecycle_state.ui_session_authorization = authorization
+                session = {
+                    name: value
+                    for name in ("session_cookie", "session_token", "session_authorization", "session_api_key")
+                    if isinstance(value := ui.pop(name, None), str) and value
+                }
+                if ctx.lifecycle_state is not None and panel.get("credential_state") == "valid" and session:
+                    key = (
+                        str(ctx.host),
+                        int(ctx.port),
+                        panel.get("ui_product"),
+                        ui.get("endpoint"),
+                        ctx.credential.username,
+                        ctx.credential.password,
+                        ctx.credential.token,
+                    )
+                    with web_panels._PANEL_POOL_LOCK:
+                        if not getattr(ctx.lifecycle_state, "_panel_http_closed", False):
+                            sessions = getattr(ctx.lifecycle_state, "_ui_actor_sessions", None)
+                            if sessions is None:
+                                sessions = {}
+                                ctx.lifecycle_state._ui_actor_sessions = sessions
+                            sessions[key] = session
             return AuditRecord.from_mapping(panel, module=self.spec.module, service=self.spec.module)
         if self.spec.auth is not None:
             return _record_to_model(self.spec.auth(ctx, detect_record))
@@ -5195,23 +5751,41 @@ class AuditCommandRunner:
         if self.spec.module == "portainer" and self.spec.data is not None:
             return _record_to_model(self.spec.data(ctx, record))
         if record.extra.get("surface") == "ui":
-            if record.status not in {"open_no_auth", "valid_credentials"}:
+            if self.spec.ui_data is None and record.status not in {"open_no_auth", "valid_credentials"}:
                 return record
             panel = record.to_dict()
             ui = panel.get("ui")
-            if isinstance(ui, dict) and ctx.lifecycle_state is not None:
-                if cookie := getattr(ctx.lifecycle_state, "ui_session_cookie", None):
-                    ui["session_cookie"] = cookie
-                if token := getattr(ctx.lifecycle_state, "ui_session_token", None):
-                    ui["session_token"] = token
-                if authorization := getattr(ctx.lifecycle_state, "ui_session_authorization", None):
-                    ui["session_authorization"] = authorization
-            panel = web_panels.enumerate_panel(ctx, panel)
+            if isinstance(ui, dict):
+                for name in ("session_cookie", "session_token", "session_authorization", "session_api_key"):
+                    ui.pop(name, None)
+                if ctx.lifecycle_state is not None:
+                    key = (
+                        str(ctx.host),
+                        int(ctx.port),
+                        panel.get("ui_product"),
+                        ui.get("endpoint"),
+                        ctx.credential.username,
+                        ctx.credential.password,
+                        ctx.credential.token,
+                    )
+                    with web_panels._PANEL_POOL_LOCK:
+                        sessions = getattr(ctx.lifecycle_state, "_ui_actor_sessions", None)
+                        if isinstance(sessions, dict) and not getattr(ctx.lifecycle_state, "_panel_http_closed", False):
+                            ui.update(sessions.get(key, {}))
+            if self.spec.ui_data is not None:
+                panel = _record_to_model(
+                    self.spec.ui_data(
+                        ctx, AuditRecord.from_mapping(panel, module=self.spec.module, service=self.spec.module)
+                    )
+                ).to_dict()
+            else:
+                panel = web_panels.enumerate_panel(ctx, panel)
             panel_ui = panel.get("ui")
             if isinstance(panel_ui, dict):
                 panel_ui.pop("session_cookie", None)
                 panel_ui.pop("session_token", None)
                 panel_ui.pop("session_authorization", None)
+                panel_ui.pop("session_api_key", None)
             return AuditRecord.from_mapping(panel, module=self.spec.module, service=self.spec.module)
         if self.spec.data is not None:
             return _record_to_model(self.spec.data(ctx, record))
@@ -5410,6 +5984,37 @@ class AuditCommandRunner:
             self._completed_credential_ledgers.clear()
             for worker_id, ledger in self._active_credential_ledgers.items():
                 detect = ledger["detect"]
+                frontier = ledger.get("frontier")
+                if self.spec.preserve_completed_frontier and isinstance(frontier, AuditRecord):
+                    record = replace(
+                        frontier,
+                        extra={
+                            **frontier.extra,
+                            "cancelled": True,
+                            "partial": True,
+                            "cancelled_stage": "auth/data",
+                            "credential_stop_reason": "cancelled",
+                            "error": "cancelled during auth/data",
+                        },
+                    )
+                    attachment = ledger.pop("data_checkpoint", None)
+                    if attachment is not None:
+                        attachment["closed"].set()
+                        self._completed_data_checkpoints[id(record)] = attachment
+                    records.append((record, self._credential_phase_counts.get(worker_id, Counter()).copy(), 0))
+                    continue
+                if self.spec.preserve_completed_frontier and not self.spec.record_skipped_credential_attempts:
+                    record = replace(
+                        detect,
+                        extra={
+                            **detect.extra,
+                            "cancelled": True,
+                            "partial": True,
+                            "error": "cancelled before completed credential evidence",
+                        },
+                    )
+                    records.append((record, self._credential_phase_counts.get(worker_id, Counter()).copy(), 0))
+                    continue
                 if not self._is_detected(detect):
                     # Keep a structured cancellation diagnostic, without
                     # claiming any credential phase for an unproven target.

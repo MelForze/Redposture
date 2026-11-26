@@ -60,7 +60,8 @@ def _format_inventory_records(record: dict[str, Any], output_format: str) -> lis
         count = len(mounts) if isinstance(mounts, list) else record.get("mounts_count")
         count = count if type(count) is int and count >= 0 else "unknown"
         access = record.get("mounts_access") or "unknown"
-        lines.append(f"{prefix} [*] Secret Engines (access:{access}) (mounts:{count})")
+        coverage = " (status:partial)" if record.get("mounts_snapshot_partial") else ""
+        lines.append(f"{prefix} [*] Secret Engines (access:{access}) (mounts:{count}){coverage}")
         if isinstance(mounts, list):
             lines.extend(
                 f"{prefix} [+] Mount Path={item['path']} (type:{item.get('type') or 'unknown'})" for item in mounts
@@ -102,6 +103,7 @@ def _render_colored_vault_line(console: Console, line: str) -> bool:
             RegexColorRule(r"\(type:[^)]+\)", "orange"),
             RegexColorRule(r"\(version:[^)]+\)", "orange"),
             RegexColorRule(r"Vault token verification unavailable", "orange"),
+            RegexColorRule(r"\(status:partial\)", "orange"),
         ),
         extra_spans=lambda marker, payload: [
             *discovery_color_spans(marker, payload),

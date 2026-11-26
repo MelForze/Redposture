@@ -9,7 +9,13 @@ from pathlib import Path
 
 import pytest
 
-from redposture_core.clients.docker_engine import DockerEngineClient, DockerEngineError, DockerHTTPResponse
+from redposture_core.clients.docker_engine import (
+    DockerEngineClient,
+    DockerEngineConnectionError,
+    DockerEngineError,
+    DockerEngineHTTPError,
+    DockerHTTPResponse,
+)
 from redposture_core.modules.docker import actions
 from scripts.performance_readonly import docker_reply
 
@@ -55,10 +61,45 @@ def test_bad_image_inventory_keeps_previously_read_containers_and_reports_partia
     )
     assert result["is_docker"] is True and result["auth_required"] is False
     assert len(result["containers"]) == 3 and len(result["networks"]) == 2
-    assert result["images"] == [] and result["capabilities"]["can_list_images"] is False
+    assert result["images"] == [] and result["capabilities"]["can_list_images"] is None
     assert result["partial"] is True and result["data_complete"] is False
     assert "invalid" in result["partial_errors"]["images"] and "images_error" in result
     assert calls.count(("GET", "/images/json")) == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "expected", "reason"),
+    [
+        (200, b"[]", True, None),
+        (401, b"", False, "HTTP 401"),
+        (403, b"", False, "HTTP 403"),
+        (404, b"", None, "HTTP 404"),
+        (429, b"", None, "HTTP 429"),
+        (503, b"", None, "HTTP 503"),
+        (None, b"", None, "connection timeout"),
+    ],
+)
+def test_image_inventory_reports_only_evidenced_access(monkeypatch, status, body, expected, reason):
+    def request(self, method, path, **kwargs):
+        if path == "/images/json":
+            if status is None:
+                raise DockerEngineConnectionError("timed out")
+            if status != 200:
+                raise DockerEngineHTTPError(status, "fixture status", body)
+            return DockerHTTPResponse(status, "fixture status", {}, body)
+        reply = docker_reply(method, path, access="open")
+        head, payload = reply.split(b"\r\n\r\n", 1)
+        return DockerHTTPResponse(int(head.split(b" ", 2)[1]), "OK", {}, payload)
+
+    monkeypatch.setattr(DockerEngineClient, "request", request)
+    record = actions._audit_docker_host("qa.invalid", 2375, 1, 0, show_images=True, show_networks=True)
+    assert record["is_docker"] is True
+    assert record["images"] == []
+    assert record["capabilities"] == {"can_list_images": expected, "can_list_networks": True}
+    assert len(record["networks"]) == 2
+    assert record["data_complete"] is (reason is None)
+    if reason is not None:
+        assert reason in json.loads(actions._format_record(record, "json"))["partial_errors"]["images"]
 
 
 @pytest.mark.parametrize(
@@ -129,7 +170,7 @@ def test_public_cli_keeps_completed_inventory_and_clean_partial_output(tmp_path,
         record = json.loads(saved)
         assert record["partial"] is True and record["data_complete"] is False
         assert len(record["containers"]) == 3 and len(record["networks"]) == 2 and record["images"] == []
-        assert record["capabilities"]["can_list_images"] is False
+        assert record["capabilities"]["can_list_images"] is None
     else:
         assert "billing/api:2026.11" in saved and "billing-frontend" in saved
         assert "partial images failed err=invalid /images/json response:" in saved

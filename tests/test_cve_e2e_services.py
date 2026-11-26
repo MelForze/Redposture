@@ -243,7 +243,7 @@ def test_redis_live_detection_prints_version_without_enum_cve() -> None:
             emit_line=lines.append,
         ).run_plan(stage.build_redis_plan(args))
 
-    assert any("[*] Redis Database (auth required:False) (version:7.4.11)" in line for line in lines)
+    assert any("[*] Redis Database (auth required:False) (keys:0) (version:7.4.11)" in line for line in lines)
     assert all("\x1b[" not in line for line in lines)
 
 

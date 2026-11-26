@@ -112,19 +112,30 @@ def _admin_text(value: Any) -> str:
     return str(value) if isinstance(value, bool) else "unknown"
 
 
+def _selected_credential_attempt(record: dict[str, Any]) -> dict[str, Any] | None:
+    candidates = [
+        attempt
+        for attempt in record.get("attempted_credentials", [])
+        if attempt.get("username") == record.get("credential_username") and attempt.get("credential_state") == "valid"
+    ]
+    if "credential_password" in record:
+        return next((a for a in candidates if a.get("password") == record["credential_password"]), None)
+    # Older records did not retain the selected password. An unambiguous user
+    # remains renderable, but a username alone cannot select one of two pairs.
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def _format_record(record: dict[str, Any], output_format: str) -> str:
     if output_format != "txt" or record.get("provided_credentials_ok") is not True:
         return ""
     admin = _admin_text(record.get("admin"))
     user = record.get("credential_username", "?")
-    selected = next(
-        (
-            attempt
-            for attempt in record.get("attempted_credentials", [])
-            if attempt.get("username") == user and attempt.get("credential_state") == "valid"
-        ),
-        None,
-    )
+    selected = _selected_credential_attempt(record)
+    if selected is None and any(
+        a.get("username") == user and a.get("credential_state") == "valid"
+        for a in record.get("attempted_credentials", [])
+    ):
+        return ""
     return f"{_prefix(record)} [+] {_credential_label(user, selected)} (admin:{admin})"
 
 
@@ -132,14 +143,21 @@ def _format_credential_attempts_records(record: dict[str, Any], output_format: s
     if output_format != "txt":
         return []
     lines = []
-    selected_skipped = False
+    selected = _selected_credential_attempt(record) if record.get("provided_credentials_ok") is True else None
     for attempt in record.get("attempted_credentials", []):
         user = attempt.get("username")
         state = attempt.get("credential_state", "unverified")
         if state not in {"valid", "rejected"}:
+            reason = (
+                "custom HTTP headers"
+                if isinstance(attempt.get("http_auth_context"), dict)
+                else "management API denied"
+                if state == "denied"
+                else "verifier unavailable"
+            )
+            lines.append(f"{_prefix(record)} [*] {_credential_label(user, attempt)} (unverified: {reason})")
             continue
-        if state == "valid" and user == record.get("credential_username") and not selected_skipped:
-            selected_skipped = True
+        if attempt is selected:
             continue
         marker = "+" if state == "valid" else "-"
         suffix = ""
@@ -150,7 +168,9 @@ def _format_credential_attempts_records(record: dict[str, Any], output_format: s
 
 
 def _section(prefix: str, title: str, count: int, status: str, truncated: bool, *, debug: bool) -> str:
-    line = f"{prefix} [*] {title} Enumeration (Count:{count})"
+    incomplete = status != "ok" or truncated
+    display = f"{count}+" if incomplete and count else "unknown" if incomplete else str(count)
+    line = f"{prefix} [*] {title} Enumeration (Count:{display})"
     if status != "ok" or debug:
         line += f" (status:{_safe(status)})"
     if truncated or debug:
@@ -192,7 +212,7 @@ def _object_detail(kind: str, row: dict[str, Any], *, debug: bool) -> str:
     for key, title in fields:
         used.add(key)
         if key in row:
-            value = '""' if row[key] == "" else _safe(row[key])
+            value = '""' if row[key] == "" else "unknown" if row[key] is None else _safe(row[key])
             parts.append(f"({title}:{value})")
     if debug:
         parts.extend(f"({key}:{_safe(value)})" for key, value in row.items() if key not in used)
@@ -204,6 +224,20 @@ def _format_detail_records(record: dict[str, Any], output_format: str, *, debug:
         return []
     prefix = _prefix(record)
     lines = []
+    if debug:
+        attempts = record.get("attempted_credentials")
+        if not isinstance(attempts, list):
+            attempts = [record]
+        for attempt in attempts:
+            if not isinstance(attempt, dict) or attempt.get("credential_state") in {"valid", "rejected"}:
+                continue
+            reason = attempt.get("credential_error")
+            if reason:
+                user = attempt.get("username", attempt.get("credential_username", "?"))
+                state = attempt.get("credential_state") or "unverified"
+                lines.append(
+                    f'{prefix} [*] Credential verification Name="{_safe(user)}" (state:{_safe(state)}) reason={json.dumps(str(reason), ensure_ascii=False)}'
+                )
     if record.get("anonymous_username"):
         lines.append(
             f"{prefix} [*] Anonymous identity: {_safe(record['anonymous_username'])} "
@@ -224,6 +258,10 @@ def _format_detail_records(record: dict[str, Any], output_format: str, *, debug:
         if not rows and status == "ok" and not truncated and not debug:
             continue
         lines.append(_section(prefix, name.replace("_", " ").title(), len(rows), status, truncated, debug=debug))
+        if debug and record.get(name + "_error_detail"):
+            lines.append(
+                f"{prefix} [*] {_safe(name)} verification reason={json.dumps(record[name + '_error_detail'], ensure_ascii=False)}"
+            )
         for row in rows:
             details = " ".join(
                 f"({key}:{_safe(row[key])})" for key in ("exchange", "configure", "write", "read") if key in row
@@ -232,6 +270,10 @@ def _format_detail_records(record: dict[str, Any], output_format: str, *, debug:
     for name, result in record.get("enumeration", {}).items():
         rows = result["items"]
         lines.append(_section(prefix, name.title(), len(rows), result["status"], result["truncated"], debug=debug))
+        if debug and result.get("error_detail"):
+            lines.append(
+                f"{prefix} [*] {_safe(name)} verification reason={json.dumps(result['error_detail'], ensure_ascii=False)}"
+            )
         for row in rows:
             lines.append(f"{prefix} {_object_detail(name, row, debug=debug)}")
     return lines
@@ -244,15 +286,20 @@ def _render_colored_rabbitmq_line(console: Console, line: str) -> bool:
         tag="RABBITMQ",
         include_auth_required=False,
         booleans=(
-            BooleanColorRule("auth required", true_color="bright_green", false_color="true_red"),
-            BooleanColorRule("admin", true_color="true_red", false_color="bright_green"),
-            BooleanColorRule("truncated", true_color="yellow", false_color="white"),
+            BooleanColorRule(
+                "auth required", true_color="bright_green", false_color="true_red", unknown_color="orange"
+            ),
+            BooleanColorRule("admin", true_color="true_red", false_color="bright_green", unknown_color="orange"),
+            BooleanColorRule("truncated", true_color="orange", false_color="white", unknown_color="orange"),
         ),
         counts=(CountColorRule("Count", "true_red", unknown_color="orange", zero_color="bright_green"),),
         regexes=(
+            (r"\(unverified:[^)]*\)", "orange"),
+            (r"\(state:(?:unverified|denied)\)", "orange"),
+            (r"reason=.*", "orange"),
             (r"\(status:denied\)", "bright_green"),
             (r"\(status:ok\)", "bright_green"),
-            (r"\(status:(?!ok\)|denied\))[^)]+\)", "yellow"),
+            (r"\(status:(?!ok\)|denied\))[^)]+\)", "orange"),
         ),
     ):
         return True
@@ -282,7 +329,7 @@ def _detail_spans(line: str) -> list[tuple[int, int, str]]:
         if match.group(1) in {"running", "memory alarm", "disk alarm"}:
             value = match.group(2)
             good = "True" if match.group(1) == "running" else "False"
-            color = "yellow" if value not in {"True", "False"} else "bright_green" if value == good else "true_red"
+            color = "orange" if value not in {"True", "False"} else "bright_green" if value == good else "true_red"
             spans.append((start, end, color))
             continue
         if match.group(1) not in {"configure", "write", "read"}:

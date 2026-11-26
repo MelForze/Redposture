@@ -11,6 +11,7 @@ import time
 import urllib.error
 import urllib.parse
 import uuid
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
@@ -33,7 +34,7 @@ from ...console import Console
 from ...credential_evidence import attempt_capabilities
 from ...detection_io import DetectCall, DetectDelay, HttpRead, run_sync
 from ...html_fingerprint import set_cookie_names
-from ...http_headers import merge_custom_http_headers
+from ...http_headers import http_auth_header_context, merge_custom_http_headers
 from ...rendering import CountColorRule, format_count_value, render_colored_marker_line, render_tagged_detail_line
 from ...stage_runtime import (
     StageTelemetryBuilder,
@@ -68,6 +69,7 @@ class GrafanaLifecycleState:
     effective_username: str | None = None
     effective_password: str | None = None
     deep_record: dict[str, Any] | None = None
+    deep_record_context: tuple[Any, ...] | None = field(default=None, repr=False)
     http: HttpSessionPool | None = None
     scheme: str | None = None
     host: str | None = None
@@ -80,6 +82,8 @@ class GrafanaLifecycleState:
     invalid_password_responses: dict[tuple[str, str], tuple[int, str, dict[str, str]]] = field(default_factory=dict)
     selected_session: dict[str, str] | None = None
     prefetched_data: dict[str, Any] | None = None
+    header_read_context: tuple[Any, ...] | None = field(default=None, repr=False)
+    header_read_data: Any = field(default=None, repr=False)
     debug_emit: Callable[[str], None] | None = None
     control_scope: tuple[Any, ...] | None = field(default=None, repr=False)
     control_closed: bool = False
@@ -93,8 +97,17 @@ class GrafanaLifecycleState:
             self.invalid_responses.clear()
             self.invalid_login_response = None
             self.invalid_password_responses.clear()
+        self.auth_attempts.clear()
+        self.auth_header = None
+        self.credentials_source = None
+        self.effective_username = None
+        self.effective_password = None
+        self.deep_record = None
+        self.deep_record_context = None
         self.selected_session = None
         self.prefetched_data = None
+        self.header_read_context = None
+        self.header_read_data = None
         self.debug_emit = None
         if self.http is not None:
             self.http.close()
@@ -105,9 +118,48 @@ _THREAD_LOCAL_HTTP = threading.local()
 _DETECT_RESPONSE_CAP = 256 * 1024
 
 
+def _grafana_header_context() -> dict[str, Any] | None:
+    context = http_auth_header_context()
+    proxy_headers = {name.lower() for name in merge_custom_http_headers(None) if name.lower() == "x-webauth-user"}
+    names = sorted(set(context.custom_header_names) | proxy_headers)
+    if not names:
+        return None
+    return {
+        "source": "custom_headers",
+        "custom_header_names": names,
+        "reason": "custom HTTP authentication headers do not independently verify the supplied credential",
+    }
+
+
+def _grafana_selected_request_header(ctx: Any) -> str | None:
+    credential = ctx.credential
+    token = str(getattr(credential, "token", None) or "").strip()
+    if token:
+        return "Bearer " + token
+    if getattr(credential, "password", None) is not None:
+        username = str(getattr(credential, "username", None) or "admin").strip() or "admin"
+        return _auth_header(username, str(credential.password))
+    return None
+
+
+def _grafana_read_context(ctx: Any, authorization: str | None) -> tuple[Any, ...]:
+    state = ctx.lifecycle_state
+    return (
+        str(ctx.host),
+        int(ctx.port),
+        state.host,
+        state.port,
+        state.scheme,
+        state.http,
+        current_http_target_binding().base_path,
+        authorization,
+        tuple(sorted((name.lower(), value) for name, value in merge_custom_http_headers(None).items())),
+    )
+
+
 def _grafana_request_headers(headers: dict[str, str], url: str) -> dict[str, str]:
     """Replay only the selected identity's session, never during verification."""
-    if getattr(_THREAD_LOCAL_HTTP, "verifying_credentials", False):
+    if _grafana_header_context() is not None or getattr(_THREAD_LOCAL_HTTP, "verifying_credentials", False):
         return headers
     state = getattr(_THREAD_LOCAL_HTTP, "state", None)
     session = (
@@ -385,6 +437,11 @@ def _http_request_steps(
         and _grafana_http_sso(response) is not None
     ):
         raise urllib.error.URLError(response.error)
+    if response.truncated:
+        raise urllib.error.URLError(
+            f"response truncated: status={response.status}; url={_THREAD_LOCAL_HTTP.last_response_url}; "
+            f"response_size_cap={cap}"
+        )
     # A small, complete anonymous identity response is already an auth control.
     # Memoize it without another request; large responses still follow the full
     # reader and are not retained here. Never memoize an authenticated request,
@@ -401,6 +458,7 @@ def _http_request_steps(
         and response.request_url == url
         and response.final_url == url
         and not response.redirect_history
+        and _grafana_header_context() is None
         and not any(key.lower() in {"authorization", "cookie"} for key in merge_custom_http_headers(outgoing_headers))
         and _grafana_auth_limit_reason(int(response.status), response_text) is None
         and (
@@ -590,7 +648,12 @@ def _verify_credentials(
     previous = getattr(_THREAD_LOCAL_HTTP, "verifying_credentials", False)
     _THREAD_LOCAL_HTTP.verifying_credentials = True
     try:
-        return _verify_grafana_pair(host, port, timeout, username, password)
+        verdict, reason = _verify_grafana_pair(host, port, timeout, username, password)
+        context = _grafana_header_context()
+        if context is not None:
+            _THREAD_LOCAL_HTTP.credential_result.pop("session", None)
+            return None, str(context["reason"]) + ("; " + reason if reason else "")
+        return verdict, reason
     finally:
         _THREAD_LOCAL_HTTP.verifying_credentials = previous
 
@@ -737,7 +800,9 @@ def _verify_grafana_fallbacks(
     return None, "; ".join(reasons)
 
 
-def _grafana_token_access(host: str, port: int, timeout: float, path: str) -> tuple[bool | None, str | None]:
+def _grafana_token_access(
+    host: str, port: int, timeout: float, path: str, *, identity_body: str | None = None
+) -> tuple[bool | None, str | None]:
     state = _grafana_control_state(host, port, timeout)
     anonymous = state.anonymous_responses if isinstance(state, GrafanaLifecycleState) else {}
     invalid = state.invalid_responses if isinstance(state, GrafanaLifecycleState) else {}
@@ -751,8 +816,20 @@ def _grafana_token_access(host: str, port: int, timeout: float, path: str) -> tu
         limited = _grafana_auth_limited(status, body)
         if limited:
             return None, limited
-        if status not in {401, 403}:
-            return None, f"{path} access is not token-specific ({label} baseline); token unverified"
+        if status in {401, 403}:
+            continue
+        if (
+            status == 200
+            and path == "/api/user"
+            and identity_body is not None
+            and _looks_like_grafana_user(identity_body)
+            and _looks_like_grafana_user(body)
+        ):
+            candidate = _load_json_dict(identity_body) or {}
+            control = _load_json_dict(body) or {}
+            if (candidate.get("id"), candidate.get("login")) != (control.get("id"), control.get("login")):
+                continue
+        return None, f"{path} access is not token-specific ({label} baseline status={status}); token unverified; {body}"
     return True, None
 
 
@@ -1059,6 +1136,45 @@ def _verify_grafana_pair(
 
 
 def _verify_apitoken(host: str, port: int, timeout: float, apitoken: str) -> tuple[bool | None, str | None]:
+    verdict, reason = _verify_grafana_apitoken(host, port, timeout, apitoken)
+    context = _grafana_header_context()
+    if context is not None:
+        ownership = http_auth_header_context({"Authorization": f"Bearer {apitoken}"})
+        if (
+            verdict is False
+            and context["custom_header_names"] == ["authorization"]
+            and ownership.matches_intended_credentials
+        ):
+            return False, reason
+        return None, str(context["reason"]) + ("; " + reason if reason else "")
+    return verdict, reason
+
+
+def _grafana_native_token_rejection(status: int, body: str, headers: dict[str, str]) -> bool:
+    """A proxy's generic 401 is not evidence that Grafana checked a token."""
+    if status != 401:
+        return False
+    payload = _load_json_dict(body)
+    if payload is None:
+        return False
+    if "messageId" in payload or "statusCode" in payload:
+        return (
+            payload.get("messageId") in {"api-key.invalid", "api-key.expired"}
+            and type(payload.get("statusCode")) is int
+            and payload["statusCode"] == 401
+            and isinstance(payload.get("message"), str)
+            and bool(payload["message"].strip())
+        )
+    # Older native errors lack messageId/statusCode. Recognize only the exact
+    # token-specific JSON shape, never a bare Unauthorized or an HTML gateway.
+    return (
+        set(payload) == {"message"}
+        and payload.get("message") == "Invalid API key"
+        and "application/json" in str(_header_lookup(headers, "Content-Type") or "").lower()
+    )
+
+
+def _verify_grafana_apitoken(host: str, port: int, timeout: float, apitoken: str) -> tuple[bool | None, str | None]:
     """Validate user tokens and capability-scoped service-account tokens.
 
     Grafana service-account tokens are not guaranteed to expose ``/api/user``.
@@ -1067,63 +1183,76 @@ def _verify_apitoken(host: str, port: int, timeout: float, apitoken: str) -> tup
     bare 403 remains unverified.
     """
     headers = {"Authorization": f"Bearer {apitoken}"}
+    failures: list[str] = []
+
+    def read(path: str) -> tuple[int, str, dict[str, str]]:
+        try:
+            return _http_request(host, port, path, timeout, headers=headers)
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+            reason = f"{path} verification unavailable: {exc}"
+            failures.append(reason)
+            return 0, reason, {}
 
     def fallback(context: str) -> tuple[bool | None, str | None]:
         ok, reason = _verify_grafana_fallbacks(host, port, timeout, headers, token=True)
-        return ok, None if ok else context + "; " + str(reason or "")
+        return ok, None if ok else "; ".join([context, *failures, str(reason or "")])
 
-    status, body, _headers = _http_request(
-        host,
-        port,
-        "/api/user",
-        timeout,
-        headers=headers,
-    )
+    status, body, _headers = read("/api/user")
+    identity_status, identity_body, identity_headers = status, body, _headers
     limited = _grafana_auth_limited(status, body)
     if limited:
         return None, limited
     if status == 200 and _looks_like_grafana_user(body):
-        return _new_grafana_access(host, port, timeout, "/api/user", identity_body=body)
-    if status == 200:
-        capability_status, capability_body, _capability_headers = _http_request(
-            host,
-            port,
-            "/api/datasources",
-            timeout,
-            headers=headers,
-        )
-        limited = _grafana_auth_limited(capability_status, capability_body)
-        if limited:
-            return None, limited
-        if capability_status == 200 and _load_json_list(capability_body) is not None:
-            return _new_grafana_access(host, port, timeout, "/api/datasources")
-        if capability_status == 403:
-            return fallback("datasource access denied without token evidence")
-        return fallback("/api/user returned an invalid identity payload")
-    if status == 403:
-        ok, reason = _verify_grafana_fallbacks(host, port, timeout, headers, token=True)
-        return ok, None if ok else "identity access denied without token evidence; " + str(reason or "")
-    if status == 401:
-        capability_status, capability_body, _capability_headers = _http_request(
-            host,
-            port,
-            "/api/datasources",
-            timeout,
-            headers=headers,
-        )
-        limited = _grafana_auth_limited(capability_status, capability_body)
-        if limited:
-            return None, limited
-        if capability_status == 200 and _load_json_list(capability_body) is not None:
-            return _new_grafana_access(host, port, timeout, "/api/datasources")
-        if capability_status == 200:
-            return fallback("/api/datasources returned an invalid capability payload")
-        if capability_status == 403:
-            return fallback("datasource access denied without token evidence")
-        if capability_status == 401:
-            return False, "invalid api token"
-        return fallback(f"datasource verification unavailable status={capability_status}")
-    return _verify_grafana_fallbacks(host, port, timeout, headers, token=True)
+        try:
+            ok, reason = _grafana_token_access(host, port, timeout, "/api/user", identity_body=body)
+            if ok:
+                return True, None
+            failures.append(str(reason or "identity proof unavailable"))
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+            failures.append(f"/api/user credential control unavailable: {exc}")
+    elif status == 200:
+        failures.append("/api/user returned an invalid identity payload")
+    elif status == 403:
+        failures.append("identity access denied without token evidence")
+    # A private identity endpoint can be missing, denied or incomplete while a
+    # separately protected service-account capability remains verifiable.
+    capability_status, capability_body, capability_headers = read("/api/datasources")
+    limited = _grafana_auth_limited(capability_status, capability_body)
+    if limited:
+        return None, limited
+    if capability_status == 200 and _grafana_datasource_rows(capability_body) is not None:
+        try:
+            ok, reason = _grafana_token_access(host, port, timeout, "/api/datasources")
+            if ok:
+                return True, None
+            failures.append(str(reason or "datasource credential proof unavailable"))
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+            failures.append(f"/api/datasources credential control unavailable: {exc}")
+    if (
+        identity_status == capability_status == 401
+        and _grafana_native_token_rejection(identity_status, identity_body, identity_headers)
+        and _grafana_native_token_rejection(capability_status, capability_body, capability_headers)
+    ):
+        return False, "invalid api token"
+    return fallback(
+        "native Grafana token rejection not established; "
+        f"/api/user status={identity_status}: {identity_body}; "
+        f"/api/datasources status={capability_status}: {capability_body}"
+    )
+
+
+def _grafana_datasource_rows(body: str) -> list[dict[str, Any]] | None:
+    payload = _load_json_list(body)
+    if payload is None or any(
+        not isinstance(item, dict)
+        or not isinstance(item.get("name"), str)
+        or not item["name"].strip()
+        or not isinstance(item.get("type"), str)
+        or not item["type"].strip()
+        for item in payload
+    ):
+        return None
+    return payload
 
 
 def _fetch_datasources(
@@ -1140,9 +1269,15 @@ def _fetch_datasources_steps(host: str, port: int, timeout: float, *, auth_heade
         _http_request, (host, port, "/api/datasources", timeout), {"headers": headers}
     )
     if status == 200:
-        payload = _load_json_list(body)
+        payload = _grafana_datasource_rows(body)
         if payload is None:
-            return None, "/api/datasources returned invalid JSON", status
+            return (
+                None,
+                "/api/datasources returned invalid JSON"
+                if _load_json_list(body) is None
+                else "/api/datasources returned invalid datasource schema",
+                status,
+            )
         result: list[dict[str, str]] = []
         for item in payload:
             if not isinstance(item, dict):
@@ -1156,9 +1291,11 @@ def _fetch_datasources_steps(host: str, port: int, timeout: float, *, auth_heade
                 }
             )
         return result, None, status
-    if status in {401, 403}:
+    if status == 401:
         return None, "authentication required", status
-    return None, f"/api/datasources returned status {status}", status
+    if status == 403:
+        return None, "datasource access denied" + (f": {body}" if body else ""), status
+    return None, f"/api/datasources returned status {status}" + (f": {body}" if body else ""), status
 
 
 def _infer_grafana_auth_required(
@@ -1172,6 +1309,15 @@ def _infer_grafana_auth_required(
 
 
 def _infer_grafana_auth_required_steps(
+    host: str, port: int, timeout: float, *, health_status: int, health_api_ok: bool
+) -> Any:
+    observed = yield from _infer_grafana_actual_auth_steps(
+        host, port, timeout, health_status=health_status, health_api_ok=health_api_ok
+    )
+    return None if _grafana_header_context() is not None else observed
+
+
+def _infer_grafana_actual_auth_steps(
     host: str, port: int, timeout: float, *, health_status: int, health_api_ok: bool
 ) -> Any:
     _ = (health_status, health_api_ok)
@@ -1346,25 +1492,42 @@ def _safe_full_line(text: str) -> str:
     return " ".join(str(text or "").split())
 
 
-def _extract_create_payload(body: str) -> tuple[int | None, str | None]:
+def _extract_create_payload(body: str, *, expected_name: str | None = None) -> tuple[int | None, str | None]:
     payload = _load_json_dict(body)
     if payload is None:
         return None, None
-    ds_id: int | None = None
-    ds_uid: str | None = None
-    if isinstance(payload.get("id"), int):
-        ds_id = int(payload["id"])
-    uid_raw = payload.get("uid")
-    if isinstance(uid_raw, str) and uid_raw.strip():
-        ds_uid = uid_raw.strip()
+    rows = [payload]
     datasource_raw = payload.get("datasource")
     if isinstance(datasource_raw, dict):
-        if ds_id is None and isinstance(datasource_raw.get("id"), int):
-            ds_id = int(datasource_raw["id"])
-        ds_uid_raw = datasource_raw.get("uid")
-        if ds_uid is None and isinstance(ds_uid_raw, str) and ds_uid_raw.strip():
-            ds_uid = ds_uid_raw.strip()
-    return ds_id, ds_uid
+        rows.append(datasource_raw)
+    ids: set[int] = set()
+    uids: set[str] = set()
+    owned_ids: set[int] = set()
+    owned_uids: set[str] = set()
+    for row in rows:
+        if expected_name is not None and "name" in row and row["name"] != expected_name:
+            return None, None
+        if "id" in row:
+            # bool is an int subclass, but True cannot authorize DELETE /1.
+            if type(row["id"]) is not int or row["id"] <= 0:
+                return None, None
+            ids.add(row["id"])
+            if row.get("name") == expected_name:
+                owned_ids.add(row["id"])
+        if "uid" in row:
+            if not isinstance(row["uid"], str) or not row["uid"].strip():
+                return None, None
+            uids.add(row["uid"].strip())
+            if row.get("name") == expected_name:
+                owned_uids.add(row["uid"].strip())
+    if len(ids) > 1 or len(uids) > 1:
+        return None, None
+    if expected_name is not None and (not owned_ids and not owned_uids or ids != owned_ids or uids != owned_uids):
+        # Correlate the identifier with the unique name sent in this POST.
+        # An unrelated cached/rewritten response must not select a resource
+        # for either the proxy request or cleanup. No extra API grant needed.
+        return None, None
+    return next(iter(ids), None), next(iter(uids), None)
 
 
 def _split_check_target_url(target_url: str) -> tuple[str, str] | None:
@@ -1473,7 +1636,7 @@ def _run_temp_prometheus_check(
         result["create_error"] = _friendly_error_from_exception(exc)
         return result
 
-    datasource_id, datasource_uid = _extract_create_payload(create_body)
+    datasource_id, datasource_uid = _extract_create_payload(create_body, expected_name=temp_name)
     result["datasource_id"] = datasource_id
     result["datasource_uid"] = datasource_uid
 
@@ -1482,7 +1645,10 @@ def _run_temp_prometheus_check(
         result["create_error"] = f"create failed: {detail}"
         return result
     if datasource_id is None and not datasource_uid:
-        result["create_error"] = "create succeeded but datasource id/uid is missing in response"
+        result["create_error"] = (
+            "create response did not confirm the temporary datasource name and valid id/uid; "
+            "returned resource was not used for proxy or cleanup"
+        )
         return result
 
     result["create_ok"] = True
@@ -1648,6 +1814,10 @@ def _audit_grafana_host(
             auth_method = "sso" if sso is not None else None
             if sso is not None:
                 auth_required = True
+            header_context = _grafana_header_context()
+            if header_context is not None:
+                auth_required = None
+                auth_method = "custom_headers"
 
             errors: list[str] = []
             candidates = _build_credential_candidates(username, password, defcreds)
@@ -1755,6 +1925,7 @@ def _audit_grafana_host(
                     {
                         "username": None,
                         "password": None,
+                        "token": apitoken,
                         "source": "apitoken",
                         "ok": token_ok,
                         "error": str(token_error or ""),
@@ -1791,6 +1962,16 @@ def _audit_grafana_host(
                     auth_required = True
                     _try_candidates()
 
+            unverified_token_read = bool(apitoken) and provided_credentials_ok is None and auth_header is None
+            if (header_context is not None or unverified_token_read) and auth_header is None:
+                actual_header = (
+                    f"Bearer {apitoken}"
+                    if apitoken
+                    else _auth_header(username, password)
+                    if username is not None and password is not None
+                    else None
+                )
+                datasources, datasource_error, _ = _fetch_datasources(host, port, timeout, auth_header=actual_header)
             if auth_header is not None:
                 datasources, datasource_error, _ = _fetch_datasources(
                     host,
@@ -1853,6 +2034,7 @@ def _audit_grafana_host(
                 "status": status,
                 "auth_required": auth_required,
                 "auth_method": auth_method,
+                **({"http_auth_context": header_context} if header_context is not None else {}),
                 "sso_provider": sso.provider if sso is not None else None,
                 "sso_protocol": sso.protocol if sso is not None else None,
                 "sso_evidence": list(sso.evidence) if sso is not None else [],
@@ -1874,6 +2056,13 @@ def _audit_grafana_host(
                 "effective_username": effective_username,
                 "effective_password": effective_password,
                 "datasource_count": datasource_count,
+                **(
+                    {"datasource_source": "custom_headers"}
+                    if header_context is not None
+                    else {"datasource_source": "supplied_token_unverified"}
+                    if unverified_token_read
+                    else {}
+                ),
                 "datasources": datasources,
                 "auth_attempts": auth_attempts,
                 "auth_http_status": auth_metadata.get("auth_http_status"),
@@ -2052,7 +2241,14 @@ def _format_auth_attempt_detail_records(record: dict[str, Any], output_format: s
             lines.append(_with_optional_datasources(attempt_capabilities(record, attempt, selected=selected), line))
             continue
         if ok is None:
-            lines.append(f"{prefix} [*] {credential_text} (unverified: api's unavailable)")
+            reason = (
+                "custom HTTP authentication headers"
+                if record.get("http_auth_context", {}).get("source") == "custom_headers"
+                else "token not verified"
+                if token_attempt and record.get("datasource_source") == "supplied_token_unverified"
+                else "api's unavailable"
+            )
+            lines.append(f"{prefix} [*] {credential_text} (unverified: {reason})")
         else:
             lines.append(f"{prefix} [-] {credential_text}")
     return lines
@@ -2381,6 +2577,10 @@ def _detect_grafana_steps(ctx: Any, options: dict[str, Any]) -> Any:
             auth_method = "sso" if sso is not None else None
             if sso is not None:
                 auth_required = True
+            header_context = _grafana_header_context()
+            if header_context is not None:
+                auth_required = None
+                auth_method = "custom_headers"
             if bool(getattr(ctx.args, "debug", False)) and callable(getattr(ctx, "debug_emit", None)):
                 ctx.debug_emit(
                     "grafana_auth_inference "
@@ -2414,6 +2614,7 @@ def _detect_grafana_steps(ctx: Any, options: dict[str, Any]) -> Any:
                 else "unknown_auth",
                 "auth_required": auth_required,
                 "auth_method": auth_method,
+                **({"http_auth_context": header_context} if header_context is not None else {}),
                 "sso_provider": sso.provider if sso is not None else None,
                 "sso_protocol": sso.protocol if sso is not None else None,
                 "sso_evidence": list(sso.evidence) if sso is not None else [],
@@ -2474,6 +2675,8 @@ def authenticate_grafana(ctx: Any, detect_record: Any, options: dict[str, Any]) 
     _activate_grafana_transport(state)
     _THREAD_LOCAL_HTTP.credential_result = {}
     record = dict(detect_record.to_dict() if hasattr(detect_record, "to_dict") else detect_record)
+    record.pop("datasource_source", None)
+    record.pop("request_capabilities", None)
     credential = ctx.credential
     token = str(credential.token or "").strip() or None
     username = credential.username
@@ -2497,7 +2700,14 @@ def authenticate_grafana(ctx: Any, detect_record: Any, options: dict[str, Any]) 
                 raise
             ok = None
             error = _friendly_error_from_exception(exc)
-        attempt: dict[str, Any] = {"username": None, "password": None, "source": source, "ok": ok, "error": error or ""}
+        attempt: dict[str, Any] = {
+            "username": None,
+            "password": None,
+            "token": token,
+            "source": source,
+            "ok": ok,
+            "error": error or "",
+        }
         auth_header = f"Bearer {token}"
     else:
         effective_user = (username or "admin").strip() or "admin"
@@ -2524,6 +2734,20 @@ def authenticate_grafana(ctx: Any, detect_record: Any, options: dict[str, Any]) 
         }
         auth_header = _auth_header(effective_user, effective_password)
         username, password = effective_user, effective_password
+    if ok is False and state.auth_header == auth_header:
+        # Rejection of the selected actor invalidates its reusable transport
+        # and data proof. A different failed candidate must leave it intact.
+        state.auth_header = None
+        state.credentials_source = None
+        state.effective_username = None
+        state.effective_password = None
+        state.selected_session = None
+        state.deep_record = None
+        state.deep_record_context = None
+        state.prefetched_data = None
+        if state.header_read_context == _grafana_read_context(ctx, auth_header):
+            state.header_read_context = None
+            state.header_read_data = None
     state.auth_attempts.append(attempt)
     if bool(getattr(ctx.args, "debug", False)) and callable(getattr(ctx, "debug_emit", None)):
         ctx.debug_emit(
@@ -2541,7 +2765,13 @@ def authenticate_grafana(ctx: Any, detect_record: Any, options: dict[str, Any]) 
             )
         )
     datasource_probe = None
-    if ok:
+    header_context = _grafana_header_context()
+    actual_unverified_read = header_context is not None or (token is not None and ok is None)
+    if header_context is not None:
+        record["http_auth_context"] = header_context
+    elif actual_unverified_read:
+        record["datasource_source"] = "supplied_token_unverified"
+    if ok or actual_unverified_read:
         selected_session = state.selected_session
         state.selected_session = getattr(_THREAD_LOCAL_HTTP, "credential_result", {}).get("session")
         try:
@@ -2549,15 +2779,23 @@ def authenticate_grafana(ctx: Any, detect_record: Any, options: dict[str, Any]) 
                 str(ctx.host), int(ctx.port), float(getattr(ctx.args, "timeout", 5.0)), auth_header=auth_header
             )
             items, datasource_error, datasource_status = datasource_probe
-            attempt["credential_capabilities"] = {
+            attempt["request_capabilities" if actual_unverified_read else "credential_capabilities"] = {
                 "datasource_count": len(items) if isinstance(items, list) else None,
                 "datasource_error": datasource_error,
                 "datasource_http_status": datasource_status,
             }
         except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
-            attempt["credential_capabilities"] = {"datasource_count": None, "datasource_error": str(exc)}
+            attempt["request_capabilities" if actual_unverified_read else "credential_capabilities"] = {
+                "datasource_count": None,
+                "datasource_error": str(exc),
+            }
         finally:
             state.selected_session = selected_session
+    if actual_unverified_read:
+        state.deep_record = None
+        state.deep_record_context = None
+        state.header_read_context = _grafana_read_context(ctx, auth_header)
+        state.header_read_data = datasource_probe
     verification = getattr(_THREAD_LOCAL_HTTP, "credential_result", {})
     if ok and (state.auth_header is None or bool(getattr(ctx.args, "_spray_capabilities", False))):
         state.selected_session = verification.get("session")
@@ -2582,6 +2820,7 @@ def authenticate_grafana(ctx: Any, detect_record: Any, options: dict[str, Any]) 
         state.effective_password = password
         if bool(getattr(ctx.args, "_spray_capabilities", False)):
             state.deep_record = None
+            state.deep_record_context = None
             state.prefetched_data = None
         if (
             bool(getattr(ctx.args, "defcreds", False))
@@ -2642,6 +2881,7 @@ def authenticate_grafana(ctx: Any, detect_record: Any, options: dict[str, Any]) 
             "auth_http_status": verification.get("auth_http_status"),
             "auth_error_detail": verification.get("auth_error_detail") or (error if ok is None else None),
             "credential_capabilities": attempt.get("credential_capabilities", {}),
+            **({"request_capabilities": attempt.get("request_capabilities", {})} if actual_unverified_read else {}),
         }
     )
     return record
@@ -2652,41 +2892,66 @@ def collect_grafana_data(ctx: Any, source_record: Any, options: dict[str, Any]) 
     if not isinstance(state, GrafanaLifecycleState):
         raise TypeError("grafana lifecycle state is unavailable")
     _activate_grafana_transport(state)
-    if state.deep_record is not None:
+    header_context = _grafana_header_context()
+    source = source_record.to_dict() if hasattr(source_record, "to_dict") else source_record
+    actual_unverified_read = (
+        header_context is not None or source.get("datasource_source") == "supplied_token_unverified"
+    )
+    read_auth_header = _grafana_selected_request_header(ctx) if actual_unverified_read else state.auth_header
+    read_context = _grafana_read_context(ctx, read_auth_header)
+    data_context = (
+        read_context,
+        tuple(sorted((state.selected_session or {}).items())) if not actual_unverified_read else (),
+        bool(options["show_datasources"]),
+        tuple(options["check_urls"]),
+        bool(getattr(ctx.args, "discover", False)),
+    )
+    if state.deep_record is not None and state.deep_record_context == data_context:
         return state.deep_record
+    stale_data_context = state.deep_record_context is not None and state.deep_record_context != data_context
     record = dict(source_record.to_dict() if hasattr(source_record, "to_dict") else source_record)
     runtime_attempts = record.get("attempted_credentials")
 
-    def _attempt_key(attempt: dict[str, Any]) -> tuple[str | None, str | None, str]:
+    def _attempt_key(attempt: dict[str, Any]) -> tuple[str | None, str | None, str, str | None]:
         raw_username = attempt.get("username")
         raw_password = attempt.get("password")
         source = str(attempt.get("source") or "provided")
         if raw_username is None and raw_password is None:
-            return None, None, source
+            return None, None, source, str(attempt["token"]) if attempt.get("token") is not None else None
         return (
             str(raw_username or "admin"),
             "" if raw_password is None else str(raw_password),
             source,
+            None,
         )
 
     merged_attempts = list(state.auth_attempts)
     if isinstance(runtime_attempts, list):
-        actual_by_key = {_attempt_key(attempt): attempt for attempt in state.auth_attempts}
+        actual_by_key: dict[tuple[str | None, str | None, str, str | None], deque[dict[str, Any]]] = {}
+        for attempt in state.auth_attempts:
+            actual_by_key.setdefault(_attempt_key(attempt), deque()).append(attempt)
         merged_attempts = []
         for runtime_attempt in runtime_attempts:
             if not isinstance(runtime_attempt, dict):
                 continue
             key = _attempt_key(runtime_attempt)
-            actual_attempt = actual_by_key.get(key)
-            if actual_attempt is not None:
-                merged_attempts.append(dict(actual_attempt))
+            actual_attempts = actual_by_key.get(key)
+            if actual_attempts:
+                merged_attempts.append(dict(actual_attempts.popleft()))
                 continue
             merged_attempts.append(
                 {
                     "username": key[0],
                     "password": key[1],
                     "source": key[2],
-                    "ok": str(runtime_attempt.get("status") or "") in {"valid_credentials", "weak_default_creds"},
+                    **({"token": key[3]} if key[3] is not None else {}),
+                    "ok": True
+                    if str(runtime_attempt.get("status") or "") in {"valid_credentials", "weak_default_creds"}
+                    else runtime_attempt.get("ok")
+                    if type(runtime_attempt.get("ok")) is bool
+                    else runtime_attempt.get("provided_credentials_ok")
+                    if type(runtime_attempt.get("provided_credentials_ok")) is bool
+                    else None,
                     "error": str(runtime_attempt.get("error") or ""),
                 }
             )
@@ -2698,6 +2963,12 @@ def collect_grafana_data(ctx: Any, source_record: Any, options: dict[str, Any]) 
         str(attempt.get("source") or "") == "default" for attempt in merged_attempts
     )
     timeout = float(getattr(ctx.args, "timeout", 5.0))
+    header_context = _grafana_header_context()
+    read_auth_header = _grafana_selected_request_header(ctx) if actual_unverified_read else state.auth_header
+    if header_context is not None:
+        record["http_auth_context"] = header_context
+        record["datasource_source"] = "custom_headers"
+        record["auth_required"] = None
     if bool(getattr(ctx.args, "_spray_capabilities", False)) and state.auth_header and not record.get("server_version"):
         try:
             health_status, health_body, _headers = _http_request(
@@ -2712,7 +2983,9 @@ def collect_grafana_data(ctx: Any, source_record: Any, options: dict[str, Any]) 
                 record["server_version"] = version
         except (urllib.error.URLError, OSError, TimeoutError, ValueError):
             pass  # Exact version is optional; do not erase a verified login.
-    prefetched = state.prefetched_data
+    prefetched = None if actual_unverified_read or stale_data_context else state.prefetched_data
+    if actual_unverified_read and state.header_read_context == read_context and state.header_read_data is not None:
+        prefetched = {"datasources": state.header_read_data, "check_results": None}
     if prefetched is None and bool(getattr(ctx.args, "discover", False)) and not options["show_datasources"]:
         # Discovery reads the complete configuration through its bounded JSON
         # reader; do not first materialize a capped inventory response here.
@@ -2722,11 +2995,11 @@ def collect_grafana_data(ctx: Any, source_record: Any, options: dict[str, Any]) 
             str(ctx.host),
             int(ctx.port),
             timeout,
-            auth_header=state.auth_header,
+            auth_header=read_auth_header,
         )
     else:
         datasources, datasource_error, datasource_status = prefetched["datasources"]
-    if datasource_status in {401, 403} and state.auth_header is None:
+    if datasource_status in {401, 403} and state.auth_header is None and not actual_unverified_read:
         record["auth_required"] = True
         record["status"] = "auth_required"
     record["datasources"] = datasources
@@ -2734,9 +3007,9 @@ def collect_grafana_data(ctx: Any, source_record: Any, options: dict[str, Any]) 
     record["show_datasources"] = bool(options["show_datasources"])
     record["check_results"] = (
         prefetched["check_results"]
-        if prefetched is not None
+        if prefetched is not None and prefetched["check_results"] is not None
         else [
-            _run_temp_prometheus_check(str(ctx.host), int(ctx.port), timeout, state.auth_header, target_url)
+            _run_temp_prometheus_check(str(ctx.host), int(ctx.port), timeout, read_auth_header, target_url)
             for target_url in options["check_urls"]
         ]
     )
@@ -2751,6 +3024,7 @@ def collect_grafana_data(ctx: Any, source_record: Any, options: dict[str, Any]) 
 
         record["content_discovery"] = discover(ctx, record)
     state.deep_record = record
+    state.deep_record_context = data_context
     return record
 
 

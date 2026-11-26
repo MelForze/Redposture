@@ -9,6 +9,7 @@ import pytest
 
 from redposture_core import stage_mongodb as mongodb
 from redposture_core.cli_args import parse_args
+from redposture_core.console import Console
 from redposture_core.modules.mongodb import actions as mongodb_actions
 from redposture_core.modules.mongodb import policy as mongodb_policy
 from redposture_core.storage_discovery import DiscoveryCollector
@@ -18,6 +19,23 @@ from tests.stage_runtime_helpers import run_module_targets_for_test
 class _Cursor(list):
     def limit(self, value: int):
         return _Cursor(self[:value])
+
+
+@pytest.mark.parametrize(
+    "value,count,color",
+    [(0, "0", 92), (3, "3", 196), (None, "unknown", 208), (False, "unknown", 208), (-1, "unknown", 208)],
+)
+def test_collection_document_count_does_not_coerce_invalid_values(value, count, color, capsys):
+    lines = mongodb_actions._format_collections_detail_records(
+        {"collections": [{"database": "example", "collection": "reports", "documents": value}]}, "txt"
+    )
+    assert lines[-1].endswith(f"example.reports (documents:{count})")
+    assert "\x1b" not in lines[-1]
+    assert mongodb_actions._render_colored_mongodb_line(Console(no_color=False), lines[-1])
+    output = capsys.readouterr().out
+    assert f"{color}mdocuments:{count}" in output
+    assert mongodb_actions._render_colored_mongodb_line(Console(no_color=True), lines[-1])
+    assert "\x1b" not in capsys.readouterr().out
 
 
 def test_mongodb_discovery_scans_each_cursor_document_before_next_read() -> None:
@@ -48,6 +66,10 @@ def test_mongodb_discovery_scans_each_cursor_document_before_next_read() -> None
 
         def list_collection_names(self):
             return ["docs"]
+
+        def command(self, command):
+            assert command == {"getCmdLineOpts": 1}
+            return {"ok": 1, "argv": [], "parsed": {}}
 
     class Raw:
         def __getitem__(self, _database: str):
@@ -829,8 +851,15 @@ def test_try_credentials_and_collect_data_error_branches(monkeypatch: pytest.Mon
     assert data["documents"] == []
     assert data["query_documents"] == []
     assert data["capabilities"]["can_list_indexes"] is False
-    assert data["capabilities"]["can_read_documents"] is False
-    assert data["capabilities"]["can_run_command"] is False
+    assert data["capabilities"]["can_read_documents"] is None
+    assert data["capabilities"]["can_run_command"] is None
+    for field in ("can_read_documents", "can_run_command"):
+        assert data["capability_coverage"][field] == {
+            "state": "unknown",
+            "successes": 0,
+            "failures": 1,
+            "unverified": 1,
+        }
     assert data["nosql_command_error"] == "command failed"
 
 
@@ -867,6 +896,8 @@ def test_collect_mongodb_data_aggregates_partial_capabilities_without_last_write
         projection=None,
     )
     assert data["capabilities"]["can_list_collections"] is True
+    assert data["capabilities"]["can_count_documents"] is True
+    assert data["capabilities"]["can_read_documents"] is None
     assert data["capability_coverage"]["can_list_collections"] == {
         "state": "partial",
         "successes": 1,
@@ -947,10 +978,12 @@ def test_try_credentials_checks_every_candidate_and_keeps_first_success(
 
     assert selected == attempts[1]
     assert [(item["username"], item["ok"]) for item in attempts] == [
-        ("bad", False),
+        ("bad", None),
         ("root", True),
-        ("dev", False),
+        ("dev", None),
     ]
+    assert [item["credential_state"] for item in attempts] == ["unverified", "valid", "unverified"]
+    assert [item["error"] for item in attempts] == ["authorization denied", None, "authorization denied"]
 
 
 def test_credentials_use_identity_not_database_listing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1203,7 +1236,13 @@ def test_run_mongodb_stage_defcreds_all_fail_renders_all_attempts(monkeypatch: p
     class _RejectRaw(_FakeRaw):
         def _check_auth(self) -> None:
             if self.auth_required:
-                raise RuntimeError("not authorized code 13")
+                from pymongo.errors import OperationFailure
+
+                raise (
+                    OperationFailure("Authentication failed", 18)
+                    if self.username
+                    else OperationFailure("not authorized", 13)
+                )
 
     def fake_open(host, port, *, username=None, password=None, auth_db="admin", timeout=1.0, mongo_client_cls=None):
         return _RejectRaw(auth_required=True, username=username, password=password)

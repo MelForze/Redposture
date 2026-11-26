@@ -28,32 +28,32 @@ from redposture_core.module_registry import COMMAND_SPECS
 
 @pytest.mark.parametrize(
     "command",
-    ["airflow", "elastic", "kafka", "clickhouse", "docker", "docker-registry", "kubeapi", "minio", "portainer"],
+    [
+        "airflow",
+        "elastic",
+        "kafka",
+        "clickhouse",
+        "docker",
+        "docker-registry",
+        "kubeapi",
+        "minio",
+        "portainer",
+        "postgres",
+    ],
 )
-def test_http_modules_accept_repeated_custom_headers(command: str) -> None:
-    parsed = parse_args(
-        [command, "-t", "127.0.0.1:9200", "-H", "Authorization: Bearer one:two", "--header", "X-Tenant: qa"]
-    )
-    assert parsed.http_headers == [("Authorization", "Bearer one:two"), ("X-Tenant", "qa")]
-
-
-@pytest.mark.parametrize("value", ["missing-colon", ": value", "Bad Name: value", "X-Test: a\r\nb"])
-def test_http_header_rejects_malformed_values(value: str) -> None:
-    with pytest.raises(SystemExit) as exc:
-        parse_args(["elastic", "-t", "127.0.0.1:9200", "-H", value])
-    assert exc.value.code == 2
-
-
-def test_native_only_module_does_not_offer_http_header() -> None:
-    with pytest.raises(SystemExit) as exc:
-        parse_args(["postgres", "-t", "127.0.0.1:5432", "-H", "X-Tenant: qa"])
-    assert exc.value.code == 2
+@pytest.mark.parametrize("flag", ["-H", "--header"])
+def test_module_rejects_retired_custom_headers(command: str, flag: str) -> None:
+    with pytest.raises(SystemExit) as error:
+        parse_args([command, "-t", "127.0.0.1:9200", flag, "Authorization: Bearer unused"])
+    assert error.value.code == 2
 
 
 @pytest.mark.parametrize("action", ["collect", "trigger"])
-def test_exporters_accept_custom_http_headers(action: str) -> None:
-    parsed = parse_args(["exporters", action, "-t", "127.0.0.1:9100", "-H", "X-Tenant: qa"])
-    assert parsed.http_headers == [("X-Tenant", "qa")]
+@pytest.mark.parametrize("flag", ["-H", "--header"])
+def test_exporters_reject_retired_custom_headers(action: str, flag: str) -> None:
+    with pytest.raises(SystemExit) as error:
+        parse_args(["exporters", action, "-t", "127.0.0.1:9100", flag, "X-Tenant: qa"])
+    assert error.value.code == 2
 
 
 def test_parse_args_without_args_shows_help_and_exits_cleanly() -> None:

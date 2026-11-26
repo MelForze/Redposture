@@ -182,7 +182,9 @@ def test_rce_probe_selects_first_environment_and_running_container(monkeypatch) 
     assert any(url.endswith("/containers/json?all=false") for method, url, _ in pool.calls if method == "GET")
 
 
-@pytest.mark.parametrize("status,verdict", [(401, False), (403, False), (404, None), (500, None)])
+@pytest.mark.parametrize(
+    "status,verdict", [(200, None), (401, False), (403, False), (404, None), (429, None), (500, None), (503, None)]
+)
 def test_rce_probe_preserves_exec_auth_denial_without_starting_command(monkeypatch, status, verdict):
     from redposture_core.modules.rce_probe import probe_execution
 
@@ -198,7 +200,10 @@ def test_rce_probe_preserves_exec_auth_denial_without_starting_command(monkeypat
     result = probe_execution(ctx, record, state, execution.collect)
 
     assert result.extra["rce"] is verdict
-    assert result.extra["rce_probe_performed"] is (verdict is not None)
+    # The API attempt happened even when it did not establish a verdict.
+    # performed is not a claim that a remote command started or completed.
+    assert result.extra["rce_probe_performed"] is True
+    assert f"HTTP {status}" in result.extra["rce_probe_error"]
     assert sum(method == "POST" for method, _, _ in pool.calls) == 1
     assert not any(url.endswith(("/start", "/stop", "/kill")) for _, url, _ in pool.calls)
 

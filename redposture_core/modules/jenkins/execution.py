@@ -130,7 +130,11 @@ def collect(ctx: Any, record: dict[str, Any], state: Any) -> dict[str, Any]:
                     response_size_cap=limit * 2 + 65536,
                 )
                 if response.error or response.status != 200 or response.truncated:
-                    raise ValueError(response.error or f"Jenkins Script Console HTTP {response.status}")
+                    output["outcome_unknown"] = bool(response.error or response.truncated)
+                    detail = response.error or f"Jenkins Script Console HTTP {response.status}"
+                    if response.truncated:
+                        detail += "; response truncated before execution result was verified"
+                    raise ValueError(detail)
                 proof = _decode_proof(response.text, nonce)
                 for channel in ("stdout", "stderr"):
                     output[channel] = base64.b64decode(proof[channel + "_b64"], validate=True).decode(

@@ -18,7 +18,7 @@ from ...stage_runtime import (
     run_basic_host_audit,
     sort_default_audit_credential_runs,
 )
-from . import actions, policy, render
+from . import actions, completed_discovery, policy, render
 
 _DEFAULT_PORT = 9000
 _DEFAULT_PORTS: tuple[int, ...] = (9000, 9001, 80, 443, 10080, 10443, 19000, 19001, 20080, 20443, 29000, 29001)
@@ -86,12 +86,23 @@ def build_minio_spec(args: Any) -> ModuleAuditSpec:
         is_detected=lambda record: record.extra.get("is_minio") is True,
         credential_gate=_minio_credential_gate,
         skip_credentials_without_verifier=True,
-        structured_output_redact_fields=("credential_secret",),
+        structured_output_redact_fields=("credential_secret", completed_discovery.PRIVATE_CONTEXT),
+        preserve_completed_frontier=bool(getattr(args, "discover", False)),
+        materialize_completed_data_checkpoint=(
+            completed_discovery.materialize_checkpoint if bool(getattr(args, "discover", False)) else None
+        ),
+        close_completed_data_checkpoint=(
+            completed_discovery.close_checkpoint if bool(getattr(args, "discover", False)) else None
+        ),
         continue_after_credential_error=bool(getattr(args, "defcreds", False)),
         # `--defcreds` is exhaustive (house convention): try every default pair and
         # render each attempt, instead of stopping at the first accepted one.
         continue_after_credential_success=bool(getattr(args, "defcreds", False)),
-        credential_attempt_detail_fields=("credential_state", "credential_capabilities"),
+        credential_attempt_detail_fields=(
+            "credential_state",
+            "credential_capabilities",
+            "credential_verification_reason",
+        ),
         defer_phase_output_until_final=True,
         emit_capabilities_before_data=bool(getattr(args, "discover", False)),
     )

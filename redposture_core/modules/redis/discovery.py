@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from ...discovery_frontier import DiscoveryFrontier
+from ...discovery_paths import concat_discovery_text
 from ...discovery_sources import SourceManifest
 from ...discovery_spool import SpoolingRecords, SpoolingStrings
 from ...discovery_values import DiskBackedText
@@ -160,6 +161,41 @@ def _text(value: bytes | RedisBulk | None) -> str | DiskBackedText:
         return "base64:" + base64.b64encode(value or b"").decode("ascii")
 
 
+def _configuration_text(value: bytes | RedisBulk, collector: DiscoveryCollector) -> tuple[str | DiskBackedText, bool]:
+    """Use the existing text/base64 representation with a shared disk deadline."""
+    if not collector.allowed():
+        raise TimeoutError("discover_time")
+    if isinstance(value, bytes):
+        try:
+            return value.decode("utf-8"), False
+        except UnicodeDecodeError:
+            return "base64:" + base64.b64encode(value).decode("ascii"), True
+    text = DiskBackedText()
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    binary = False
+    try:
+        try:
+            for chunk in value.chunks():
+                if not collector.allowed():
+                    raise TimeoutError("discover_time")
+                text.append_text(decoder.decode(chunk))
+            text.append_text(decoder.decode(b"", final=True))
+        except UnicodeDecodeError:
+            text.close()
+            text = DiskBackedText()
+            text.append_text("base64:")
+            binary = True
+            for chunk in value.chunks(65_535):
+                if not collector.allowed():
+                    raise TimeoutError("discover_time") from None
+                text.append_text(base64.b64encode(chunk).decode("ascii"))
+        text.finish()
+        return text, binary
+    except BaseException:
+        text.close()
+        raise
+
+
 def _append(value: DiskBackedText | None, part: str | DiskBackedText) -> None:
     if value is None:
         return
@@ -220,7 +256,7 @@ class _DiscoverySession:
         self.ctx = ctx
         self.collector = DiscoveryCollector("redis", ctx, prior)
         self.collector.source_manifest = SourceManifest()
-        for category in ("key_catalog", "key_values"):
+        for category in ("key_catalog", "key_values", "server_configuration"):
             self.collector.source_manifest.declare("redis." + category)
         self.last_denied = False
         self.last_unsupported = False
@@ -238,6 +274,110 @@ class _DiscoverySession:
         self.query = str(getattr(ctx.args, "key", None) or getattr(ctx.args, "query_key", None) or "")
         self.error: str | None = None
         self.count = 0
+
+    def read_configuration(self) -> None:
+        """Read returned effective parameters, never widen an explicit key."""
+        if self.query or not self.collector.allowed():
+            return
+        sensitive_names = {"requirepass", "masterauth", "tls-key-file-pass", "tls-client-key-file-pass"}
+        # These control the TLS session cache, rather than containing a session credential.
+        cache_controls = {"tls-session-caching", "tls-session-cache-size"}
+        with self.collector.source_attempt(
+            "redis.server_configuration", scope="effective_supported_CONFIG_GET_star_parameters"
+        ) as evidence:
+            kind, response = self.command(b"CONFIG", b"GET", b"*")
+            if kind == "error" and isinstance(response, bytes):
+                words = response.split(None, 1)
+                word = words[0].upper() if words else b""
+                evidence.status = 403 if word in {b"NOPERM", b"NOAUTH"} else None
+                lowered = response.lower()
+                evidence.unsupported = lowered.startswith(
+                    (
+                        b"err unknown command 'config'",
+                        b'err unknown command "config"',
+                        b"err unknown subcommand 'get'",
+                        b'err unknown subcommand "get"',
+                    )
+                )
+                reason = (
+                    "access_denied"
+                    if evidence.status
+                    else "unsupported_command"
+                    if evidence.unsupported
+                    else "read_error"
+                )
+                self.collector.partial(
+                    "server_configuration", reason + ":" + response.decode("utf-8", errors="replace")
+                )
+                return
+            if kind != "array" or not isinstance(response, RESPArray):
+                if isinstance(response, RedisBulk):
+                    response.close()
+                raise ValueError("invalid Redis CONFIG GET collection")
+            with DiscoveryFrontier() as names:
+                iterator = iter(response)
+                for name_kind, raw_name in iterator:
+                    raw_value: Any = None
+                    try:
+                        if name_kind != "bulk" or not isinstance(raw_name, (bytes, RedisBulk)):
+                            raise ValueError("invalid Redis CONFIG GET parameter name")
+                        value_kind, raw_value = next(iterator, ("missing", None))
+                        if (
+                            value_kind not in {"bulk", "null"}
+                            or value_kind == "bulk"
+                            and not isinstance(raw_value, (bytes, RedisBulk))
+                        ):
+                            raise ValueError("incomplete or invalid Redis CONFIG GET value")
+                        name, binary_name = _configuration_text(raw_name, self.collector)
+                        parts = name.iter_text_chunks() if isinstance(name, DiskBackedText) else (name,)
+                        size = name.byte_length if isinstance(name, DiskBackedText) else len(name)
+                        if binary_name or not size:
+                            raise ValueError("invalid Redis CONFIG GET parameter identity")
+                        for chunk in parts:
+                            if not self.collector.allowed():
+                                raise TimeoutError("discover_time")
+                            if any(ord(char) < 32 or ord(char) == 127 for char in chunk):
+                                raise ValueError("invalid Redis CONFIG GET parameter identity")
+                        digest = (
+                            name.digest
+                            if isinstance(name, DiskBackedText)
+                            else hashlib.sha256(name.encode()).hexdigest()
+                        )
+                        if not names.claim(digest):
+                            self.collector.partial("server_configuration", "duplicate_parameter")
+                            continue
+                        if value_kind == "null":
+                            self.collector.partial("server_configuration", "parameter_value_unavailable_null")
+                            continue
+                        value, _binary_value = _configuration_text(raw_value, self.collector)
+                        hint = (
+                            "password"
+                            if isinstance(name, str) and name.casefold() in sensitive_names
+                            else "configuration_value"
+                            if isinstance(name, str) and name.casefold() in cache_controls
+                            else name
+                            if isinstance(name, str)
+                            else None
+                        )
+                        evidence.count += 1
+                        accepted = self.collector.add(
+                            concat_discovery_text("server_configuration.", name),
+                            value,
+                            charge=False,
+                            field_name=hint,
+                            location={
+                                "source_kind": "server_configuration",
+                                "object": "CONFIG GET *",
+                                "parameter": name,
+                            },
+                        )
+                        if not accepted and not self.collector.allowed():
+                            raise TimeoutError("discover_time")
+                    finally:
+                        for raw in (raw_name, raw_value):
+                            if isinstance(raw, RedisBulk):
+                                raw.close()
+            evidence.accept(0)
 
     def deny(self, source: str, error: bytes) -> None:
         reason = "access_denied" if any(marker in error.upper() for marker in (b"NOPERM", b"NOAUTH")) else "read_error"
@@ -535,6 +675,20 @@ def discover_redis(ctx: Any, prior: dict[str, Any], sock: Any) -> dict[str, Any]
         session.error = str(exc) or type(exc).__name__
         session.collector.partial("redis", session.error)
         sock.close()  # A partially consumed frame cannot be reused.
+    else:
+        try:
+            session.read_configuration()
+        except NestedSchedulerCancelled:
+            session.collector.partial("server_configuration", "cancelled")
+            sock.close()
+        except KeyboardInterrupt:
+            sock.close()
+            raise
+        except (OSError, ValueError, ConnectionError) as exc:
+            # Configuration failures do not turn a completed KV dump into a
+            # dump error or erase its data/identity. No RPC follows this phase.
+            session.collector.partial("server_configuration", str(exc) or type(exc).__name__)
+            sock.close()
     session.records.finish()
     session.names.finish()
     session.collector.bytes_read = session.reader.bytes_read

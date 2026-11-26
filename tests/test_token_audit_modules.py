@@ -37,7 +37,7 @@ class Pool:
         path = parsed.path + ("?" + parsed.query if parsed.query else "")
         self.calls.append((method, path, dict(kwargs.get("headers") or {})))
         self.request_options.append((path, kwargs))
-        reply = self.replies.get(path, (404, {}))
+        reply = self.replies.get(path, (200, []) if parsed.path == "/v1/vars" else (404, {}))
         if isinstance(reply, HttpResponse):
             return reply
         status, data = reply
@@ -373,6 +373,10 @@ def test_nomad_discover_streams_one_job_spec_beyond_response_cap() -> None:
     )
 
     def stream(_method: str, _url: str, *, on_chunk: Any, on_response: Any, **_kwargs: Any) -> HttpResponse:
+        if urlsplit(_url).path == "/v1/vars":
+            on_response(200, {"Content-Type": "application/json"})
+            on_chunk(b"[]")
+            return HttpResponse(200, b"", {"Content-Type": "application/json"})
         on_response(200, {"Content-Type": "application/json"})
         for offset in range(0, len(payload), 257):
             on_chunk(payload[offset : offset + 257])
@@ -602,6 +606,26 @@ def test_vault_identity_must_match_candidate() -> None:
     ctx.credential = SimpleNamespace(token="candidate", source="provided")
     result = actions("vault").auth_record(ctx, {"api_endpoint": "http://127.0.0.1", "status": "auth_required"})
     assert result["provided_credentials_ok"] is None
+
+
+def test_vault_verified_limited_token_does_not_inherit_inventory_rights() -> None:
+    ctx = context(
+        {
+            "/v1/auth/token/lookup-self": (200, {"data": {"id": "candidate", "policies": ["default"]}}),
+            "/v1/sys/mounts": (403, {"errors": ["permission denied"]}),
+            "/v1/sys/auth": (403, {"errors": ["permission denied"]}),
+        },
+        show_mounts=True,
+        show_auth=True,
+    )
+    ctx.credential = SimpleNamespace(token="candidate", source="provided")
+    prior = {"api_endpoint": "http://127.0.0.1:8200", "status": "auth_required", "auth_required": True}
+    authenticated = actions("vault").auth_record(ctx, prior)
+    result = actions("vault").data_record(ctx, authenticated)
+    assert result["token_valid"] is True and result["provided_credentials_ok"] is True
+    assert result["mounts_access"] == result["auth_methods_access"] == "denied"
+    assert "mounts_count" not in result and "auth_methods_count" not in result
+    assert all(headers.get("X-Vault-Token") == "candidate" for _, path, headers in ctx.lifecycle_state.http.calls)
 
 
 def test_vault_discovery_rejects_parent_paths_and_obeys_byte_budget() -> None:
@@ -1237,6 +1261,10 @@ def test_nomad_streams_oversized_summary_and_preserves_next_header() -> None:
     payload = json.dumps([{"ID": "big", "Namespace": "default", "Meta": {"note": "x" * 20000}}]).encode()
 
     def stream(_method, url, *, on_response, on_chunk, **kwargs):
+        if urlsplit(url).path == "/v1/vars":
+            on_response(200, {"Content-Type": "application/json"})
+            on_chunk(b"[]")
+            return HttpResponse(200, b"", {"Content-Type": "application/json"})
         assert "per_page=1" in url
         headers = {"Content-Type": "application/json", "X-Nomad-NextToken": "last"}
         on_response(200, headers)

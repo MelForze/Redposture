@@ -189,10 +189,14 @@ def _protected_mode_metadata() -> dict[str, Any]:
 
 def _is_noauth_error(message: str) -> bool:
     upper = message.upper()
-    # ACLs may deny PING with NOPERM even though AUTH itself is available.
-    # Treat that as an authentication/capability gate so supplied credentials
-    # are still attempted instead of stopping after detection.
-    return "NOAUTH" in upper or "NOPERM" in upper or "AUTHENTICATION REQUIRED" in upper
+    return "NOAUTH" in upper or "AUTHENTICATION REQUIRED" in upper
+
+
+def _is_noperm_error(message: str) -> bool:
+    # NOPERM means the current (possibly passwordless default) user is
+    # authenticated but this command is denied. It is not password evidence.
+    upper = message.upper()
+    return upper == "NOPERM" or upper.startswith("NOPERM ")
 
 
 def _redis_info_fingerprint(response_type: str, response_value: Any) -> bool:
@@ -332,6 +336,8 @@ def _confirm_redis_error_response_detect_steps(sock: socket.socket, message: str
         return (True, None)
     if _is_noauth_error(message):
         return (True, True)
+    if _is_noperm_error(message):
+        return (True, False)
     upper = message.upper()
     if "REDIS" in upper and any(marker in upper for marker in ("LOADING", "MISCONF", "BUSY")):
         return (True, None)
@@ -340,6 +346,8 @@ def _confirm_redis_error_response_detect_steps(sock: socket.socket, message: str
         return (True, False)
     if info_type == "error" and _is_noauth_error(str(info_value)):
         return (True, True)
+    if info_type == "error" and _is_noperm_error(str(info_value)):
+        return (True, False)
     return (False, None)
 
 
@@ -397,35 +405,37 @@ def _open_redis_socket_detect_steps(
         raise
 
 
-def _auth_with_password(sock: socket.socket, password: str) -> tuple[bool, str | None]:
-    auth_type, auth_value = _send_cmd(sock, "AUTH", password)
+def _redis_auth_verdict(auth_type: str, auth_value: Any) -> tuple[bool | None, str | None]:
+    """An AUTH command failure need not reject the supplied secret."""
     if auth_type == "simple" and str(auth_value).upper() == "OK":
         return True, None
     if auth_type == "error":
-        return False, str(auth_value)
-    return False, f"unexpected AUTH response: {auth_type} {auth_value}"
+        error = str(auth_value)
+        if error == "WRONGPASS" or error.startswith("WRONGPASS ") or error == "ERR invalid password":
+            return False, error
+        return None, error
+    return None, f"unexpected AUTH response: {auth_type} {auth_value}"
+
+
+def _auth_with_password(sock: socket.socket, password: str) -> tuple[bool | None, str | None]:
+    return _redis_auth_verdict(*_send_cmd(sock, "AUTH", password))
 
 
 def _auth_with_password_once(
     sock: socket.socket,
     password: str,
     legacy_passwords_attempted: set[str] | None,
-) -> tuple[bool, str | None]:
+) -> tuple[bool | None, str | None]:
     if legacy_passwords_attempted is not None and password in legacy_passwords_attempted:
-        return False, "legacy AUTH already attempted for this password"
+        return None, "legacy AUTH already attempted for this password"
     result = _auth_with_password(sock, password)
     if legacy_passwords_attempted is not None:
         legacy_passwords_attempted.add(password)
     return result
 
 
-def _auth_with_user_password(sock: socket.socket, username: str, password: str) -> tuple[bool, str | None]:
-    auth_type, auth_value = _send_cmd(sock, "AUTH", username, password)
-    if auth_type == "simple" and str(auth_value).upper() == "OK":
-        return True, None
-    if auth_type == "error":
-        return False, str(auth_value)
-    return False, f"unexpected AUTH response: {auth_type} {auth_value}"
+def _auth_with_user_password(sock: socket.socket, username: str, password: str) -> tuple[bool | None, str | None]:
+    return _redis_auth_verdict(*_send_cmd(sock, "AUTH", username, password))
 
 
 def _check_default_credentials(
@@ -434,7 +444,7 @@ def _check_default_credentials(
     password: str = "redis",
     *,
     legacy_passwords_attempted: set[str] | None = None,
-) -> tuple[bool, str | None]:
+) -> tuple[bool | None, str | None]:
     ok, err = _auth_with_user_password(sock, username, password)
     if ok:
         return True, None
@@ -442,7 +452,7 @@ def _check_default_credentials(
     error = (err or "").lower()
     if "wrong number of arguments" in error or "syntax" in error:
         return _auth_with_password_once(sock, password, legacy_passwords_attempted)
-    return False, err
+    return ok, err
 
 
 def _check_provided_credentials(
@@ -461,17 +471,25 @@ def _check_provided_credentials(
         error_text = str(err or "").lower()
         if "wrong number of arguments" in error_text or "syntax" in error_text:
             return _auth_with_password_once(sock, password, legacy_passwords_attempted)
-        return False, err
+        return ok, err
     return _auth_with_password_once(sock, password, legacy_passwords_attempted)
 
 
 def _count_redis_keys(sock: socket.socket) -> tuple[int | None, str | None]:
     db_type, db_value = _send_cmd(sock, "DBSIZE")
-    if db_type == "integer":
-        return int(db_value), None
+    if db_type == "integer" and type(db_value) is int and db_value >= 0:
+        return db_value, None
     if db_type == "error":
         return None, str(db_value)
     return None, f"unexpected DBSIZE response: {db_type} {db_value}"
+
+
+class _RedisScanInterrupted(ConnectionError):
+    """Transport failure with keys from completed SCAN pages only."""
+
+    def __init__(self, keys: list[str] | None, cause: Exception) -> None:
+        super().__init__(str(cause) or type(cause).__name__)
+        self.keys = keys
 
 
 def _scan_redis_keys(
@@ -491,7 +509,11 @@ def _scan_redis_keys(
         if rounds > max_rounds:
             return keys, "SCAN aborted: too many iterations"
 
-        resp_type, resp_value = _send_cmd(sock, "SCAN", cursor, "COUNT", str(count))
+        try:
+            resp_type, resp_value = _send_cmd(sock, "SCAN", cursor, "COUNT", str(count))
+        except (OSError, ValueError) as exc:
+            # Keep the existing retry path, but let callers retain complete pages.
+            raise _RedisScanInterrupted(keys if rounds > 1 else None, exc) from exc
         if resp_type != "array" or not isinstance(resp_value, list) or len(resp_value) != 2:
             return keys if keys else None, f"unexpected SCAN response: {resp_type} {resp_value}"
 
@@ -742,13 +764,15 @@ class RedisAuditLifecycleState:
     auth_required: bool | None = None
     status: str = "fail"
     error: str | None = None
-    default_credentials: bool = False
+    default_credentials: bool | None = False
     default_credentials_attempted: bool = False
     defcreds_enabled: bool = False
     provided_credentials: bool = False
     provided_username: str | None = None
     provided_password: str | None = None
     provided_credentials_ok: bool | None = None
+    credential_verification_status: str | None = None
+    credential_verification_reason: str | None = None
     show_keys: bool = False
     show_keys_limit: int | None = None
     dump_keys: bool = False
@@ -757,6 +781,7 @@ class RedisAuditLifecycleState:
     key_count: int | None = None
     key_count_error: str | None = None
     keys: list[str] | None = None
+    keys_error: str | None = None
     key_values: list[str] | None = None
     key_value_entries: list[dict[str, str | None]] | None = None
     dump_error: str | None = None
@@ -887,6 +912,7 @@ def _redis_lifecycle_record(state: RedisAuditLifecycleState, *, include_data: bo
         if include_data or state.auth_required is False or state.status in {"valid_credentials", "weak_default_creds"}
         else None,
         "keys": state.keys if include_data else None,
+        **({"keys_error": state.keys_error} if include_data and state.keys_error is not None else {}),
         "key_values": state.key_values if include_data else None,
         "key_value_entries": state.key_value_entries if include_data else None,
         "dump_error": state.dump_error if include_data else None,
@@ -903,6 +929,11 @@ def _redis_lifecycle_record(state: RedisAuditLifecycleState, *, include_data: bo
     }
     if state.protected_mode:
         payload.update(_protected_mode_metadata())
+    if state.credential_verification_status is not None:
+        payload["credential_verification_status"] = state.credential_verification_status
+        payload["credential_verification_reason"] = state.credential_verification_reason
+        if state.debug and state.debug_emit is not None:
+            state.debug_emit(f"Redis authentication unverified: {state.credential_verification_reason}")
     if state.server_implementation is not None:
         payload["server_implementation"] = dict(state.server_implementation)
     if state.implementation_probe_error is not None:
@@ -972,7 +1003,13 @@ def _redis_detect_hook_detect_steps(ctx: Any):
                     state.is_redis = True
                     state.protected_mode = _is_protected_mode_error(str(ping_value))
                     state.auth_required = auth_required
-                    state.status = "auth_required" if auth_required is True else "unknown_auth"
+                    state.status = (
+                        "auth_required"
+                        if auth_required is True
+                        else "open_no_auth"
+                        if auth_required is False
+                        else "unknown_auth"
+                    )
                     state.error = None
                     if state.protected_mode:
                         _close_redis_lifecycle_socket(state)
@@ -1002,7 +1039,7 @@ def redis_auth_hook(ctx: Any, _detect_record: AuditRecord) -> AuditRecord:
     state = ctx.lifecycle_state
     if not isinstance(state, RedisAuditLifecycleState):
         raise TypeError("redis lifecycle state is missing")
-    if not state.is_redis or state.status == "fail":
+    if not state.is_redis:
         return _redis_lifecycle_record(state, include_data=False)
     if state.protected_mode:
         return _redis_lifecycle_record(state, include_data=False)
@@ -1010,12 +1047,19 @@ def redis_auth_hook(ctx: Any, _detect_record: AuditRecord) -> AuditRecord:
     exhaustive_credentials = bool(getattr(ctx.args, "defcreds", False))
     state.server_implementation = None
     state.implementation_probe_error = None
+    state.credential_verification_status = None
+    state.credential_verification_reason = None
     if credential.username is None and credential.password is None:
         state.status = "open_no_auth" if state.auth_required is False else "auth_required"
         return _redis_lifecycle_record(state, include_data=False)
 
     state.key_count = None
     state.key_count_error = None
+    state.default_credentials = False
+    state.provided_credentials_ok = None
+    state.provided_credentials = credential.source != "default"
+    state.provided_username = credential.username
+    state.provided_password = credential.password
 
     attempts = max(1, state.retries + 1)
     last_error: str | None = None
@@ -1038,7 +1082,14 @@ def redis_auth_hook(ctx: Any, _detect_record: AuditRecord) -> AuditRecord:
                         credential.password or "",
                         legacy_passwords_attempted=state.legacy_auth_passwords_attempted,
                     )
-                state.default_credentials = bool(default_ok)
+                state.default_credentials = default_ok
+                if default_ok is None:
+                    state.status = "verification_unavailable"
+                    state.error = default_error or "AUTH verifier unavailable"
+                    state.credential_verification_status = "unverified"
+                    state.credential_verification_reason = state.error
+                    _close_redis_lifecycle_socket(state)
+                    return _redis_lifecycle_record(state, include_data=False)
                 if default_ok:
                     state.status = "weak_default_creds"
                     state.error = None
@@ -1076,7 +1127,14 @@ def redis_auth_hook(ctx: Any, _detect_record: AuditRecord) -> AuditRecord:
                 credential.password,
                 legacy_passwords_attempted=state.legacy_auth_passwords_attempted,
             )
-            state.provided_credentials_ok = bool(provided_ok)
+            state.provided_credentials_ok = provided_ok
+            if provided_ok is None:
+                state.status = "verification_unavailable"
+                state.error = provided_error or "AUTH verifier unavailable"
+                state.credential_verification_status = "unverified"
+                state.credential_verification_reason = state.error
+                _close_redis_lifecycle_socket(state)
+                return _redis_lifecycle_record(state, include_data=False)
             if provided_ok:
                 state.status = "valid_credentials"
                 state.error = None
@@ -1111,6 +1169,10 @@ def redis_auth_hook(ctx: Any, _detect_record: AuditRecord) -> AuditRecord:
                 time.sleep(_retry_delay(attempt))
     state.status = "fail"
     state.error = last_error or "authentication request failed"
+    state.credential_verification_status = "unverified"
+    state.credential_verification_reason = state.error
+    if credential.source == "default":
+        state.default_credentials = None
     return _redis_lifecycle_record(state, include_data=False)
 
 
@@ -1125,6 +1187,7 @@ def _redis_reset_lifecycle_data(state: RedisAuditLifecycleState, args: Any) -> t
     state.key_count = None
     state.key_count_error = None
     state.keys = None
+    state.keys_error = None
     state.key_values = None
     state.key_value_entries = None
     state.dump_error = None
@@ -1154,7 +1217,9 @@ def _redis_reauthenticate_lifecycle_state(state: RedisAuditLifecycleState) -> No
             state.active_username,
             state.active_password,
         )
-    if not ok:
+    if ok is None:
+        raise ConnectionError(error or "AUTH verification unavailable during data retry")
+    if ok is False:
         raise _RedisAuthenticationRejected(error or "authentication rejected during data retry")
 
 
@@ -1165,6 +1230,7 @@ def _redis_collect_lifecycle_data_once(
     dump_delay: int,
 ) -> None:
     state.key_count, count_error = _count_redis_keys(state.sock)
+    state.key_count_error = count_error
     if count_error:
         state.error = count_error
     if state.dump_keys:
@@ -1180,16 +1246,12 @@ def _redis_collect_lifecycle_data_once(
         state.key_value_entries = dumped_entries
         state.key_values = [_redis_kv_entry_text(item) for item in dumped_entries]
         state.keys = [str(entry.get("key") or "") for entry in dumped_entries]
-        if state.key_count is None:
-            state.key_count = len(dumped_entries)
         if dump_error in {"byte_budget", "time_budget"}:
             return
     elif state.show_keys:
         state.keys, keys_error = _scan_redis_keys(state.sock, limit=state.show_keys_limit)
         if keys_error:
             state.error = keys_error if state.error is None else f"{state.error}; {keys_error}"
-        if state.key_count is None and isinstance(state.keys, list):
-            state.key_count = len(state.keys)
 
     if state.query_key:
         value_text, value_error = _dump_redis_key_value(state.sock, state.query_key)
@@ -1198,6 +1260,44 @@ def _redis_collect_lifecycle_data_once(
         else:
             state.query_key_entry = _redis_kv_entry(state.query_key, value_text)
             state.query_key_value = _redis_kv_entry_text(state.query_key_entry)
+
+
+_REDIS_READ_EVIDENCE_FIELDS = (
+    "key_count",
+    "key_count_error",
+    "keys",
+    "keys_error",
+    "key_values",
+    "key_value_entries",
+    "dump_error",
+    "query_key_entry",
+    "query_key_value",
+)
+
+
+def _merge_redis_completed_reads(previous: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]:
+    """Merge failed attempts for one actor; successful retries never use this."""
+    evidence = {name: previous[name] for name in _REDIS_READ_EVIDENCE_FIELDS if previous.get(name) is not None}
+    evidence.update({name: current[name] for name in _REDIS_READ_EVIDENCE_FIELDS if current.get(name) is not None})
+    if current.get("key_count") is None and previous.get("key_count") is not None:
+        evidence["key_count_error"] = previous.get("key_count_error")
+    old_entries, new_entries = previous.get("key_value_entries"), current.get("key_value_entries")
+    if isinstance(old_entries, list) and isinstance(new_entries, list):
+        entries = {str(item.get("key") or ""): item for item in old_entries}
+        for item in new_entries:
+            key = str(item.get("key") or "")
+            # A failed reread does not turn an earlier complete value into null.
+            if key not in entries or not item.get("error") or entries[key].get("error"):
+                entries[key] = item
+        evidence["key_value_entries"] = list(entries.values())
+        evidence["key_values"] = [_redis_kv_entry_text(item) for item in entries.values()]
+    if isinstance(previous.get("keys"), list) and isinstance(current.get("keys"), list):
+        evidence["keys"] = list(dict.fromkeys([*previous["keys"], *current["keys"]]))
+    for name in ("dump_error", "keys_error"):
+        reasons = dict.fromkeys(str(row[name]) for row in (previous, current) if row.get(name))
+        if reasons:
+            evidence[name] = "; ".join(reasons)
+    return evidence
 
 
 def redis_data_hook(ctx: Any, _auth_record: AuditRecord) -> AuditRecord:
@@ -1213,6 +1313,8 @@ def redis_data_hook(ctx: Any, _auth_record: AuditRecord) -> AuditRecord:
     if bool(getattr(args, "defcreds", False)):
         state.server_implementation = _auth_record.extra.get("server_implementation")
         state.implementation_probe_error = _auth_record.extra.get("implementation_probe_error")
+        state.credential_verification_status = _auth_record.extra.get("credential_verification_status")
+        state.credential_verification_reason = _auth_record.extra.get("credential_verification_reason")
         state.status = str(_auth_record.status)
         state.error = _auth_record.extra.get("error")
         state.active_username = ctx.credential.username
@@ -1222,10 +1324,9 @@ def redis_data_hook(ctx: Any, _auth_record: AuditRecord) -> AuditRecord:
         state.provided_credentials = ctx.credential.source != "default"
         state.provided_username = ctx.credential.username
         state.provided_password = ctx.credential.password
-        state.provided_credentials_ok = state.status in {
-            "valid_credentials",
-            "weak_default_creds",
-        }
+        state.provided_credentials_ok = (
+            state.status in {"valid_credentials", "weak_default_creds"} if ctx.credential.source != "default" else None
+        )
         _close_redis_lifecycle_socket(state)
         if state.selected_sock is not None:
             state.sock = state.selected_sock
@@ -1236,6 +1337,12 @@ def redis_data_hook(ctx: Any, _auth_record: AuditRecord) -> AuditRecord:
 
     attempts = max(1, state.retries + 1)
     last_error: str | None = None
+    completed_scan_keys: dict[str, None] = {}
+    completed_scan_count: int | None = None
+    scan_page_completed = False
+    scan_interrupted = False
+    completed_reads: dict[str, Any] = {}
+    read_errors: dict[str, None] = {}
     for attempt in range(attempts):
         state.data_attempts_used = attempt + 1
         try:
@@ -1247,6 +1354,7 @@ def redis_data_hook(ctx: Any, _auth_record: AuditRecord) -> AuditRecord:
                 from .discovery import discover_redis
 
                 state.key_count, state.error = _count_redis_keys(state.sock)
+                state.key_count_error = state.error
                 state.discovery_data = discover_redis(ctx, _auth_record.to_dict(), state.sock)
                 state.dump_error = state.discovery_data.get("dump_error")
                 state.error = state.dump_error or state.error
@@ -1258,18 +1366,46 @@ def redis_data_hook(ctx: Any, _auth_record: AuditRecord) -> AuditRecord:
             )
             return _redis_lifecycle_record(state, include_data=True)
         except _RedisAuthenticationRejected as exc:
-            state.status = "auth_required"
             state.error = str(exc)
+            _close_redis_lifecycle_socket(state)
             break
         except (OSError, ValueError, ConnectionError) as exc:
+            if isinstance(exc, _RedisScanInterrupted):
+                scan_interrupted = True
+                if exc.keys is not None:
+                    completed_scan_keys.update(dict.fromkeys(exc.keys))
+                    scan_page_completed = True
+                if state.key_count is not None:
+                    completed_scan_count = state.key_count
             last_error = str(exc)
+            state.error = (
+                f"{state.error}; {last_error}"
+                if state.error and last_error not in state.error
+                else state.error or last_error
+            )
+            completed_reads = _merge_redis_completed_reads(
+                completed_reads, {name: getattr(state, name) for name in _REDIS_READ_EVIDENCE_FIELDS}
+            )
+            read_errors[state.error] = None
             _close_redis_lifecycle_socket(state)
             if attempt < attempts - 1:
                 time.sleep(_retry_delay(attempt))
                 _redis_reset_lifecycle_data(state, args)
-    if state.status in _REDIS_DEEP_STATUSES:
-        state.status = "fail"
+    # Retries stay target/actor-local. A completed retry returns above and replaces
+    # partial pages; only a failed run falls back to its completed observations.
+    if scan_page_completed:
+        state.keys = list(completed_scan_keys)
+    if state.key_count is None and completed_scan_count is not None:
+        state.key_count = completed_scan_count
+    for name, value in _merge_redis_completed_reads(
+        completed_reads, {name: getattr(state, name) for name in _REDIS_READ_EVIDENCE_FIELDS}
+    ).items():
+        setattr(state, name, value)
+    if scan_interrupted:
+        state.keys_error = last_error or "SCAN request failed"
     state.error = state.error or last_error or "data request failed"
+    read_errors[state.error] = None
+    state.error = "; ".join(read_errors)
     return _redis_lifecycle_record(state, include_data=True)
 
 
@@ -1298,6 +1434,10 @@ def _audit_redis_host(
 ) -> dict[str, Any]:
     attempts = max(1, retries + 1)
     last_error: str | None = None
+    interrupted_read_record: dict[str, Any] | None = None
+    observed_redis = False
+    observed_auth_required: bool | None = None
+    auth_attempted = False
     normalized_candidates: list[tuple[str | None, str | None, bool]] = []
     seen_candidates: set[tuple[str | None, str | None]] = set()
 
@@ -1358,7 +1498,7 @@ def _audit_redis_host(
                     is_redis_response, inferred_auth = _confirm_redis_error_response(sock, str(ping_value))
                     if is_redis_response:
                         auth_required = inferred_auth is True
-                        if inferred_auth is not True:
+                        if inferred_auth is None:
                             return {
                                 **(_protected_mode_metadata() if _is_protected_mode_error(str(ping_value)) else {}),
                                 "timestamp": utc_now_iso(),
@@ -1446,17 +1586,20 @@ def _audit_redis_host(
                         "error": f"unexpected PING response: {ping_type} {ping_value}",
                     }
 
-                default_credentials = False
+                observed_redis = True
+                observed_auth_required = auth_required
+                default_credentials: bool | None = False
                 default_credentials_attempted = False
                 provided_credentials_ok: bool | None = None
                 effective_username: str | None = None
                 effective_password: str | None = None
                 auth_error: str | None = None
                 legacy_passwords_attempted: set[str] = set()
+                candidate_ok: bool | None = None
 
-                if auth_required:
+                if auth_required or normalized_candidates:
                     for candidate_username, candidate_password, candidate_is_default in normalized_candidates:
-                        candidate_ok: bool | None
+                        auth_attempted = True
                         if candidate_is_default:
                             default_credentials_attempted = True
                             if candidate_username == "redis" and candidate_password == "redis":
@@ -1471,6 +1614,7 @@ def _audit_redis_host(
                                     candidate_password or "",
                                     legacy_passwords_attempted=legacy_passwords_attempted,
                                 )
+                            default_credentials = candidate_ok
                             if candidate_ok:
                                 default_credentials = True
                                 effective_username = candidate_username
@@ -1486,7 +1630,7 @@ def _audit_redis_host(
                                 candidate_password,
                                 legacy_passwords_attempted=legacy_passwords_attempted,
                             )
-                            provided_credentials_ok = bool(candidate_ok)
+                            provided_credentials_ok = candidate_ok
                             provided_username = candidate_username
                             provided_password = candidate_password
                             if candidate_ok:
@@ -1497,13 +1641,21 @@ def _audit_redis_host(
                             if provided_error:
                                 auth_error = provided_error or auth_error
 
+                scan_interruption: _RedisScanInterrupted | None = None
+                query_interruption: Exception | None = None
                 key_count: int | None = None
+                count_error: str | None = None
                 keys: list[str] | None = None
                 key_values: list[str] | None = None
                 key_value_entries: list[dict[str, str | None]] | None = None
                 query_key_value: str | None = None
                 query_key_entry: dict[str, str | None] | None = None
-                can_read_keys = (not auth_required) or default_credentials or bool(provided_credentials_ok)
+                dump_error: str | None = None
+                # An ambiguous AUTH may have changed this connection's actor.
+                # Earlier anonymous PING does not authorize data on that socket.
+                can_read_keys = ((not auth_required) or default_credentials or bool(provided_credentials_ok)) and not (
+                    auth_attempted and candidate_ok is None
+                )
                 if can_read_keys:
                     key_count, count_error = _count_redis_keys(sock)
                     if count_error:
@@ -1521,26 +1673,33 @@ def _audit_redis_host(
                     key_value_entries = dumped_entries
                     key_values = [_redis_kv_entry_text(item) for item in dumped_entries]
                     keys = [str(entry.get("key") or "") for entry in dumped_entries]
-                    if key_count is None:
-                        key_count = len(dumped_entries)
                 elif show_keys and can_read_keys:
-                    keys, key_error = _scan_redis_keys(sock, limit=show_keys_limit)
+                    try:
+                        keys, key_error = _scan_redis_keys(sock, limit=show_keys_limit)
+                    except _RedisScanInterrupted as exc:
+                        scan_interruption = exc
+                        keys, key_error = exc.keys, str(exc)
                     if key_error:
                         auth_error = key_error if auth_error is None else f"{auth_error}; {key_error}"
-                    if key_count is None and isinstance(keys, list):
-                        key_count = len(keys)
 
-                if query_key and can_read_keys:
+                if query_key and can_read_keys and scan_interruption is None:
                     key_name = query_key.strip()
                     if key_name:
-                        value_text, value_error = _dump_redis_key_value(sock, key_name)
+                        try:
+                            value_text, value_error = _dump_redis_key_value(sock, key_name)
+                        except (OSError, ValueError) as exc:
+                            query_interruption = exc
+                            value_text, value_error = "", str(exc) or type(exc).__name__
                         if value_error:
                             auth_error = value_error if auth_error is None else f"{auth_error}; {value_error}"
                         else:
                             query_key_entry = _redis_kv_entry(key_name, value_text)
                             query_key_value = _redis_kv_entry_text(query_key_entry)
 
-                if not auth_required:
+                unverified_auth = auth_attempted and candidate_ok is None
+                if unverified_auth:
+                    status = "verification_unavailable"
+                elif not auth_required:
                     status = "open_no_auth"
                 elif default_credentials:
                     status = "weak_default_creds"
@@ -1549,7 +1708,7 @@ def _audit_redis_host(
                 else:
                     status = "auth_required"
 
-                return {
+                record: dict[str, Any] = {
                     "timestamp": utc_now_iso(),
                     "host": host,
                     "port": port,
@@ -1570,29 +1729,93 @@ def _audit_redis_host(
                     "dump_keys": dump_keys,
                     "query_key": query_key,
                     "key_count": key_count,
+                    "key_count_error": count_error,
                     "keys": keys,
                     "key_values": key_values,
                     "key_value_entries": key_value_entries,
+                    **({"dump_error": dump_error} if dump_error else {}),
                     "query_key_value": query_key_value,
                     "query_key_entry": query_key_entry,
                     "elapsed_ms": int((time.monotonic() - started) * 1000),
                     "error": auth_error,
+                    **(
+                        {
+                            "credential_verification_status": "unverified",
+                            "credential_verification_reason": auth_error or "AUTH verifier unavailable",
+                        }
+                        if unverified_auth
+                        else {}
+                    ),
                     "transport_mode": "tls" if use_tls else "plaintext",
                     "tls_client_cert_used": bool(use_tls and tls_cert and tls_key),
                 }
+                if scan_interruption is not None or query_interruption is not None:
+                    if interrupted_read_record is not None and all(
+                        interrupted_read_record.get(field) == record.get(field)
+                        for field in (
+                            "effective_username",
+                            "effective_password",
+                            "provided_credentials",
+                            "default_credentials",
+                        )
+                    ):
+                        record.update(_merge_redis_completed_reads(interrupted_read_record, record))
+                        record["error"] = "; ".join(
+                            dict.fromkeys(
+                                str(row["error"]) for row in (interrupted_read_record, record) if row.get("error")
+                            )
+                        )
+                    if scan_interruption is not None:
+                        record["keys_error"] = str(scan_interruption)
+                    interrupted_read_record = record
+                    if scan_interruption is not None:
+                        raise scan_interruption
+                    assert query_interruption is not None
+                    raise query_interruption
+                if (
+                    interrupted_read_record is not None
+                    and not can_read_keys
+                    and len(normalized_candidates) == 1
+                    and (
+                        interrupted_read_record.get("effective_username"),
+                        interrupted_read_record.get("effective_password"),
+                    )
+                    == normalized_candidates[0][:2]
+                    and bool(interrupted_read_record.get("default_credentials")) == normalized_candidates[0][2]
+                ):
+                    # Reauthentication failed after completed reads on this same
+                    # actor. Preserve that history; no data was run after AUTH.
+                    return {
+                        **interrupted_read_record,
+                        "error": "; ".join(
+                            dict.fromkeys(
+                                str(row["error"]) for row in (interrupted_read_record, record) if row.get("error")
+                            )
+                        ),
+                    }
+                return record
         except (OSError, ValueError, ConnectionError) as exc:
             last_error = str(exc)
             if attempt >= attempts - 1:
                 break
             time.sleep(_retry_delay(attempt))
 
+    if interrupted_read_record is not None:
+        read_error = str(interrupted_read_record.get("error") or last_error or "data request failed")
+        if last_error and last_error not in read_error:
+            read_error = f"{read_error}; {last_error}"
+        return {
+            **interrupted_read_record,
+            **({"keys_error": read_error} if interrupted_read_record.get("keys_error") else {}),
+            "error": read_error,
+        }
     return {
         "timestamp": utc_now_iso(),
         "host": host,
         "port": port,
-        "is_redis": False,
+        "is_redis": observed_redis,
         "status": "fail",
-        "auth_required": None,
+        "auth_required": observed_auth_required,
         "default_credentials": None,
         "provided_credentials": provided_credentials,
         "provided_username": provided_username,
@@ -1612,6 +1835,14 @@ def _audit_redis_host(
         "query_key_entry": None,
         "elapsed_ms": None,
         "error": last_error or "connection failed",
+        **(
+            {
+                "credential_verification_status": "unverified",
+                "credential_verification_reason": last_error or "AUTH verifier unavailable",
+            }
+            if auth_attempted
+            else {}
+        ),
     }
 
 
@@ -1645,6 +1876,7 @@ def _format_keys_detail_records(record: dict[str, Any], output_format: str) -> l
     key_meta = limit_metadata(key_names, key_limit)
     displayed_key_names = limit_sequence(key_names, key_limit)
 
+    keys_error = record.get("keys_error")
     key_entries = record.get("key_value_entries")
     key_values = record.get("key_values")
     dumped_key_values: list[str] = []
@@ -1660,7 +1892,7 @@ def _format_keys_detail_records(record: dict[str, Any], output_format: str) -> l
 
     if output_format == "json":
         lines: list[str] = []
-        if show_keys and key_names:
+        if show_keys and (key_names or keys_error):
             lines.append(
                 json.dumps(
                     {
@@ -1670,7 +1902,8 @@ def _format_keys_detail_records(record: dict[str, Any], output_format: str) -> l
                         "host": record.get("host"),
                         "port": record.get("port"),
                         "key_count": record.get("key_count"),
-                        "keys": displayed_key_names,
+                        "keys": displayed_key_names if isinstance(keys, list) else None,
+                        **({"keys_error": keys_error, "status": "partial"} if keys_error else {}),
                         "keys_shown": key_meta["shown"],
                         "keys_limit": key_meta["limit"],
                         "keys_truncated": key_meta["truncated"],
@@ -1720,12 +1953,15 @@ def _format_keys_detail_records(record: dict[str, Any], output_format: str) -> l
         if entry.get("key") is not None:
             dumped_by_key.setdefault(str(entry["key"]), []).append((index, _redis_kv_entry_text(entry)))
     emitted_entries: set[int] = set()
-    if show_keys and key_names:
+    if show_keys and (key_names or keys_error):
         total = record.get("key_count")
         if key_limit is not None and isinstance(total, int) and total > len(displayed_key_names):
             lines.append(f"{prefix} [*] Keys Enumeration (showing:{len(displayed_key_names)} of {total})")
         else:
-            lines.append(f"{prefix} [*] Keys Enumeration")
+            suffix = " (status:partial)" if keys_error else ""
+            lines.append(f"{prefix} [*] Keys Enumeration{suffix}")
+        if keys_error and "status:partial" not in lines[-1]:
+            lines[-1] += " (status:partial)"
         for item in displayed_key_names:
             lines.append(f"{prefix} {_format_redis_text(item)}")
             if dump_keys:
@@ -1763,6 +1999,13 @@ def _format_record(record: dict[str, Any], output_format: str) -> str:
 
     if record.get("protected_mode") is True:
         return f"{prefix} [*] Protected Mode (access:denied)"
+    if record.get("credential_verification_status") == "unverified":
+        if has_attempt_details:
+            return ""
+        username = str(record.get("provided_username") or "default")
+        password = record.get("provided_password")
+        password_text = "<empty>" if password == "" else str(password or "<no-password>")
+        return f"{prefix} [*] {username}:{password_text} (unverified: auth unavailable)"
     if status == "open_no_auth":
         return ""
 
@@ -1788,7 +2031,7 @@ def _format_record(record: dict[str, Any], output_format: str) -> str:
         password_text = "<empty>" if provided_password == "" else str(provided_password or "")
         return _with_optional_keys(record, f"{prefix} [+] {username}:{password_text}")
 
-    if status == "auth_required":
+    if status in {"auth_required", "invalid_credentials_anonymous"}:
         if has_attempt_details:
             return ""
         if record.get("provided_credentials"):
@@ -1827,6 +2070,15 @@ def _format_credential_attempts_records(record: dict[str, Any], output_format: s
         else:
             password_text = str(password)
         status = str(attempt.get("status") or "")
+        if attempt.get("credential_verification_status") == "unverified" or status in {
+            "fail",
+            "verification_unavailable",
+            "skipped",
+            "cancelled",
+            "unknown_auth",
+        }:
+            lines.append(f"{prefix} [*] {username}:{password_text} (unverified: auth unavailable)")
+            continue
         if status not in {"valid_credentials", "weak_default_creds"}:
             lines.append(f"{prefix} [-] {username}:{password_text}")
             continue
@@ -1879,6 +2131,9 @@ def _render_colored_redis_line(console: Console, line: str) -> bool:
         regexes=(
             RegexColorRule(r"\(version:[^)]+\)", "orange"),
             RegexColorRule(r"\(access:denied\)", "bright_green"),
+            RegexColorRule(r"(?<=\()status:partial(?=\))", "orange"),
+            RegexColorRule(r"(?<=\()unverified:[^)]+", "orange"),
+            RegexColorRule(r"(?<=\()DBSIZE:[^)]+", "orange"),
         ),
         counts=(CountColorRule("keys", "true_red", unknown_color="orange", zero_color="bright_green"),),
     ):
@@ -1942,6 +2197,8 @@ def _call_audit_redis_host_with_stage_debug(
     )
 
     result: dict[str, Any] = dict(record)
+    if debug and debug_emit is not None and result.get("credential_verification_status") == "unverified":
+        debug_emit(f"Redis authentication unverified: {result.get('credential_verification_reason')}")
     status = str(result.get("status") or "fail")
     is_redis = bool(result.get("is_redis"))
     attempts = max(1, retries + 1)
@@ -1968,7 +2225,7 @@ def _call_audit_redis_host_with_stage_debug(
 
     if run_deep_checks and status in _REDIS_DEEP_STATUSES:
         telemetry.stage("access_capabilities", "ok", None, 0)
-        data_result = "error" if (status == "fail" and result.get("error")) else "ok"
+        data_result = "error" if result.get("error") else "ok"
         telemetry.stage(
             "data", data_result, str(result.get("error") or "") if data_result == "error" else None, elapsed_ms
         )

@@ -99,6 +99,8 @@ def server(
                 )
             elif self.command != "GET":
                 self.send(405, {})
+            elif path == "/conf" and self.command == "GET":
+                self.send(200, {"properties": []})
             elif path == "/ws/v1/cluster/apps":
                 self.send(200, {"apps": {"app": [APP]}})
             elif path == "/ws/v1/cluster/apps/application_1234_0001":
@@ -172,7 +174,14 @@ def test_runner_prefix_tls_discovery_inventory_and_plain_outputs(
         assert "Nodes Enumeration" in saved_txt
         assert "\x1b" not in saved_txt
         assert "\x1b" not in capsys.readouterr().out
-        assert all(method == "GET" and path.startswith("/proxy/ws/v1/cluster/") for method, path in calls)
+        assert all(
+            method == "GET" and (path.startswith("/proxy/ws/v1/cluster/") or path == "/proxy/conf")
+            for method, path in calls
+        )
+        config_source = next(
+            row for row in record["content_discovery"]["sources"] if row["id"] == "yarn.exposed_rm_configuration"
+        )
+        assert config_source["read"] == 0 and config_source["complete"] is True
 
 
 @pytest.mark.parametrize("protected,expected", [(False, "allowed"), (True, "denied")])

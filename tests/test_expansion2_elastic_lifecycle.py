@@ -129,8 +129,20 @@ def test_verified_identity_survives_authenticated_version_resolution_failure(
 
     def request(host: str, port: int, path: str, timeout: float, **kwargs: Any) -> Any:
         paths.append(path)
-        assert "Basic " in kwargs["headers"]["Authorization"]
         if path == "/_security/_authenticate":
+            expected = actions._elastic_headers(username="auditor", password="valid-password", api_token=None)[
+                "Authorization"
+            ]
+            if (kwargs.get("headers") or {}).get("Authorization") != expected:
+                return http(
+                    {
+                        "error": {
+                            "type": "security_exception",
+                            "reason": "unable to authenticate with provided credentials",
+                        }
+                    },
+                    401,
+                )
             return http({"username": "auditor", "roles": ["monitoring_user"], "enabled": True})
         if path == "/":
             return http({"error": {"type": "security_exception", "reason": "root denied"}}, 403)
@@ -150,7 +162,7 @@ def test_verified_identity_survives_authenticated_version_resolution_failure(
     result = actions.authenticate_elastic(context(), detected(), {})
     assert result["auth_valid"] is True and result["identity_verified"] is True
     assert result["status"] == "valid_credentials" and result["error"] is None
-    assert len(paths) == 3
+    assert len(paths) == 5
     if node_fault == "success":
         assert result["server_version"] == "8.17.3"
         assert result["server_version_source"] == "authenticated"
@@ -178,6 +190,19 @@ def test_authenticated_root_metadata_failure_stops_version_probe_without_rejecti
     def request(host: str, port: int, path: str, timeout: float, **kwargs: Any) -> Any:
         paths.append(path)
         if path == "/_security/_authenticate":
+            expected = actions._elastic_headers(username="auditor", password="valid-password", api_token=None)[
+                "Authorization"
+            ]
+            if (kwargs.get("headers") or {}).get("Authorization") != expected:
+                return http(
+                    {
+                        "error": {
+                            "type": "security_exception",
+                            "reason": "unable to authenticate with provided credentials",
+                        }
+                    },
+                    401,
+                )
             return http({"username": "auditor"})
         assert path == "/"
         return (0, b"", {}, "root timeout") if root_fault == "transport" else http({}, 503)
@@ -188,7 +213,7 @@ def test_authenticated_root_metadata_failure_stops_version_probe_without_rejecti
     result = actions.authenticate_elastic(context(), detected(), {})
     assert result["credential_accepted"] is True and result["error"] is None
     assert result["server_version_error"] == ("root timeout" if root_fault == "transport" else "status=503")
-    assert paths == ["/_security/_authenticate", "/"]
+    assert paths == ["/_security/_authenticate"] * 3 + ["/"]
 
 
 @pytest.mark.parametrize("vendor", ["elasticsearch", "opensearch"])
@@ -324,7 +349,19 @@ def test_unavailable_identity_endpoints_keep_root_fallback_transport_or_rejectio
     def request(host: str, port: int, path: str, timeout: float, **kwargs: Any) -> Any:
         paths.append(path)
         if path == "/":
-            return (0, b"", {}, "root timed out") if root_status == 0 else http({"error": "root rejected"}, root_status)
+            return (
+                (0, b"", {}, "root timed out")
+                if root_status == 0
+                else http(
+                    {
+                        "error": {
+                            "type": "security_exception",
+                            "reason": "unable to authenticate with provided credentials",
+                        }
+                    },
+                    root_status,
+                )
+            )
         return http(
             {
                 "error": {

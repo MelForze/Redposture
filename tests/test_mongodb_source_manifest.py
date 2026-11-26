@@ -39,6 +39,11 @@ def attempt(*, denied=None, cancel=False, explicit=False):
             return cursor
 
     class DB:
+        def command(self, command):
+            assert command == {"getCmdLineOpts": 1}
+            calls.append("server_options")
+            return {"ok": 1, "argv": ["mongod"], "parsed": {}}
+
         def list_collection_names(self):
             calls.append("catalog")
             if denied == "catalog":

@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from redposture_core.modules.gitlab import actions
+from redposture_core.console import Console
+from redposture_core.modules.gitlab import actions, render
 
 
 def count(monkeypatch: pytest.MonkeyPatch, replies: list[Any]) -> tuple[Any, list[dict[str, Any]]]:
@@ -134,6 +136,51 @@ def test_summary_collector_uses_separate_public_and_verified_token_counts(monkey
 
 
 @pytest.mark.parametrize(
+    ("catalogue", "display", "color"),
+    [
+        ((0, None), "0", "\x1b[1;92m"),
+        ((None, "HTTP 503"), "unknown", "\x1b[1;38;5;208m"),
+        ((2, "partial: HTTP 503"), "2+", "\x1b[1;38;5;196m"),
+    ],
+)
+@pytest.mark.parametrize(("scope", "other"), [("public", "token"), ("token", "public")])
+def test_count_only_never_treats_failed_catalogue_as_empty_or_complete(
+    monkeypatch, capsys, catalogue, display, color, scope, other
+):
+    ctx = SimpleNamespace(
+        lifecycle_state=actions.GitLabLifecycleState(token_valid=True),
+        host="qa",
+        port=443,
+        args=SimpleNamespace(timeout=1),
+        credential=SimpleNamespace(token="verified"),
+    )
+
+    def count_scope(*args, token, **kwargs):
+        return catalogue if (token is None) == (scope == "public") else (12, None)
+
+    monkeypatch.setattr(actions, "_count_projects", count_scope)
+    record = actions.collect_gitlab_data(
+        ctx,
+        {"status": "detected", "https": True, "token_valid": True},
+        {"count_only": True, "project_filters": [], "clone": False, "clone_dir": "/unused"},
+    )
+    assert record[f"{scope}_projects_count"] == catalogue[0]
+    assert record[f"{scope}_projects_error"] == catalogue[1]
+    assert record[f"{other}_projects_count"] == 12 and record[f"{other}_projects_error"] is None
+    lines = render._format_detail_records(record, "txt")
+    line = next(line for line in lines if line.endswith(f"{scope.title()} Projects (projects:{display})"))
+    assert any(item.endswith(f"{other.title()} Projects (projects:12)") for item in lines)
+    assert any("HTTP 503" in item for item in lines) is (catalogue[1] is not None)
+    assert "\x1b" not in "\n".join(lines)
+    saved = render._format_record(record, "json")
+    assert "\x1b" not in saved and json.loads(saved)[f"{scope}_projects_count"] == catalogue[0]
+    assert render._render_colored_gitlab_line(Console(no_color=False), line)
+    assert color + f"projects:{display}" in capsys.readouterr().out
+    assert render._render_colored_gitlab_line(Console(no_color=True), line)
+    assert "\x1b" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
     "flags,summary",
     [
         ([], True),
@@ -220,4 +267,4 @@ def test_total_is_not_accepted_for_malformed_page_items(monkeypatch):
         (200, [{"id": 2}], {}, None),
     ]
     (value, error), calls = count(monkeypatch, replies)
-    assert value == 2 and error is None and len(calls) == 2
+    assert value == 2 and error.startswith("partial:") and "project" in error and len(calls) == 2

@@ -12,10 +12,11 @@ from .discovery_entities import EntityTextStream
 from .discovery_sql import SQL_IDENTIFIED_HEAD, SQL_PASSWORD_HEAD, SQL_START, SQLDialect, SQLLiteral
 from .discovery_values import DiskBackedText
 from .secret_detection import SecretMatch, _is_secret_sentinel, is_secret_field_name
+from .secret_literals import EMPTY_WRAPPED_ASSIGNMENT, WRAPPED_ASSIGNMENT_HEAD
 
 _ASSIGNMENT = re.compile(r"""(?i)(?<![\w.])(?:--)?([A-Za-z][A-Za-z0-9._-]{0,127})["']?\s*(?:=>|[:=])""")
 _ATOMIC = re.compile(r"(?<![\w-])(?:eyJ|glsa_|sk-|dop_v1_|shpat_|dckr_pat_|pypi-AgEI)")
-_END = re.compile(r"""[\s,;"'&<>]""")
+_END = re.compile(r"""[\s,;&<>]""")
 _QUOTED = re.compile(r"""\\.|["']""", re.S)
 _AUTH = re.compile(r"(?i)\b(bearer|basic)\s+")
 _URI = re.compile(r"(?<![A-Za-z0-9+.-])(?:jdbc:)?[A-Za-z][A-Za-z0-9+.-]*://")
@@ -91,10 +92,12 @@ class DiscoveryTextStream:
         portion: int = 65_536,
         sql_dialect: SQLDialect = "unknown",
         _attributes: bool | str = False,
+        _xml: bool = True,
     ) -> None:
         self.emit = emit
         self.sql_dialect = sql_dialect
         self.attributes = _attributes
+        self.parse_xml = _xml
         self.xml_name = ""
         self.xml_quote = ""
         self.xml_tail = ""
@@ -194,7 +197,15 @@ class DiscoveryTextStream:
         value = self.sql.take()
         self.sql.close()
         self.sql = None
+        wrapped = self.mode == "wrapped_assignment"
+        key, self.key = self.key, None
         self.mode = ""
+        if wrapped:
+            if value:
+                self.emit({key: value})
+            elif isinstance(value, DiskBackedText):
+                value.close()
+            return True
         if value is not None:
             length = value.byte_length if isinstance(value, DiskBackedText) else len(value)
             if length >= 4 and not (
@@ -241,7 +252,7 @@ class DiscoveryTextStream:
                 value.close()
         return True
 
-    def _drain(self) -> None:
+    def _drain(self, *, final: bool = False) -> None:
         while self.pending:
             if self.sql is not None:
                 if not self._drain_sql():
@@ -467,7 +478,7 @@ class DiscoveryTextStream:
                 self.pending = self.pending[boundary.end() :]
                 self._complete()
                 continue
-            xml = None if self.attributes else _XML_HEAD.search(self.pending)
+            xml = None if self.attributes or not self.parse_xml else _XML_HEAD.search(self.pending)
             if xml is not None and xml.start() <= self.limit:
                 # A field assignment or PEM header cannot cross '<'. Only
                 # the prefix can precede this tag. Avoid searching all later
@@ -486,6 +497,45 @@ class DiscoveryTextStream:
                 ),
                 None,
             )
+            empty_wrapper = (
+                None
+                if self.attributes
+                else next(
+                    (m for m in EMPTY_WRAPPED_ASSIGNMENT.finditer(self.pending) if is_secret_field_name(m.group(2))),
+                    None,
+                )
+            )
+            if (
+                empty_wrapper is not None
+                and empty_wrapper.start() <= self.limit
+                and (assignment is None or empty_wrapper.start() < assignment.start())
+            ):
+                if empty_wrapper.end() == len(self.pending) and not final:
+                    return  # A chunk boundary is not a confirmed literal boundary.
+                if empty_wrapper.start():
+                    self.emit(self.pending[: empty_wrapper.start()])
+                self.pending = self.pending[empty_wrapper.end() :]
+                continue
+            wrapper = (
+                None
+                if self.attributes
+                else next(
+                    (m for m in WRAPPED_ASSIGNMENT_HEAD.finditer(self.pending) if is_secret_field_name(m.group(2))),
+                    None,
+                )
+            )
+            if (
+                wrapper is not None
+                and wrapper.start() <= self.limit
+                and (assignment is None or wrapper.start() < assignment.start())
+            ):
+                if wrapper.start():
+                    self.emit(self.pending[: wrapper.start()])
+                self.key = wrapper.group(2)
+                self.sql = SQLLiteral(wrapper.group(1), portion=self.limit, dialect=self.sql_dialect)
+                self.mode = "wrapped_assignment"
+                self.pending = self.pending[wrapper.end() :]
+                continue
             dsn = None if self.attributes else DSN_HEAD.search(self.pending)
             cookie = None if self.attributes else COOKIE_HEAD.search(self.pending)
             if (
@@ -663,10 +713,10 @@ class DiscoveryTextStream:
                 self.pending = ""
                 self.finished = True
                 return
-        self._drain()
+        self._drain(final=True)
         if self.sql is not None:
             if self._drain_sql(final=True):
-                self._drain()
+                self._drain(final=True)
             else:
                 self.partial("unterminated_sql_secret")
                 self.sql.close()
@@ -674,7 +724,7 @@ class DiscoveryTextStream:
                 self.pending = ""
         if self.toml is not None:
             self._drain_toml(final=True)
-            self._drain()
+            self._drain(final=True)
         self.finished = True
         if self.xml_attributes is not None:
             self.xml_attributes.close()

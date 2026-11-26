@@ -21,6 +21,8 @@ def test_catalog_and_selected_job_content_report_actual_access(denied):
             assert method == "GET"
             path = urlsplit(url).path
             calls.append(path)
+            if path == "/v1/vars":
+                return HttpResponse(200, b"[]", {})
             kind = "catalog" if path == "/v1/jobs" else "spec"
             data = (
                 [{"ID": "app", "Namespace": "default"}]
@@ -47,6 +49,14 @@ def test_catalog_and_selected_job_content_report_actual_access(denied):
         assert row["denied"] == 1 and row["read"] == 0 and not row["complete"]
         assert not result["findings"]
     else:
-        assert result["status"] == "complete" and all(r["complete"] for r in rows.values())
+        assert result["status"] == "complete" and all(
+            rows[source]["complete"] for source in ("nomad.job_catalog_pages", "nomad.job_specs")
+        )
         assert [f["value"] for f in result["findings"]] == ["inactive-spec!42"]
-    assert calls == (["/v1/jobs"] if denied == "catalog" else ["/v1/jobs", "/v1/job/app"])
+    assert rows["nomad.variable_catalog_pages"]["requested"] == 1
+    assert rows["nomad.variable_catalog_pages"]["read"] == 1
+    assert rows["nomad.variable_catalog_pages"]["complete"] is True
+    assert rows["nomad.variable_items"]["requested"] == 0
+    assert rows["nomad.variable_items"]["read"] == 0
+    assert rows["nomad.variable_items"]["complete"] is False
+    assert calls == (["/v1/jobs"] if denied == "catalog" else ["/v1/jobs", "/v1/job/app"]) + ["/v1/vars"]

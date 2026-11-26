@@ -147,7 +147,9 @@ def test_bearer_token_exchange_forwards_basic_only_and_caches_by_identity(monkey
             return HttpResponse(200, b'{"token":"scoped-token"}', {})
 
     monkeypatch.setattr(actions, "HttpApiClient", Client)
-    actions._BEARER_TOKEN_CACHE.clear()
+    previous = getattr(actions._THREAD_LOCAL_HTTP, "state", None)
+    state = actions.RegistryLifecycleState(host="registry.local", port=5000, scheme="http")
+    actions._activate_registry_transport(state)
     challenge = 'Bearer realm="http://registry.local/token",service="registry",scope="repository:app:pull"'
     try:
         assert actions._fetch_registry_bearer_token(challenge, 1, request_headers={"authorization": "Basic abc"}) == (
@@ -165,7 +167,8 @@ def test_bearer_token_exchange_forwards_basic_only_and_caches_by_identity(monkey
         assert len(requests) == 2
         assert "Authorization" not in requests[1][1]
     finally:
-        actions._BEARER_TOKEN_CACHE.clear()
+        state.close()
+        actions._THREAD_LOCAL_HTTP.state = previous
 
 
 @pytest.mark.parametrize(

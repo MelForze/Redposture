@@ -154,3 +154,13 @@ def test_node_and_user_matcher_requires_complete_objects_or_explicit_acl(limited
 def test_profile_pair_preserves_pve_realm_and_default_catalogue_account():
     assert fixtures.profile_pair("proxmox", "defcreds", "valid") == ("root@pam", "root")
     assert fixtures.profile_pair("proxmox", "credentials", "valid") == ("profile-reader@pve", "profile-password")
+
+
+@pytest.mark.parametrize("scope", ["/", "/access/realm/pve", "/access/groups"])
+@pytest.mark.parametrize("limited", [False, True])
+def test_permission_fixture_returns_the_requested_scope(scope, limited):
+    status, result, _ = request(
+        "/api2/json/access/permissions?" + urlencode({"path": scope}), ticket=True, limited=limited
+    )
+    assert status == 200 and set(result["data"]) == {scope}
+    assert result["data"][scope] == ({} if limited else {"Sys.Audit": 1, "VM.Audit": 1})

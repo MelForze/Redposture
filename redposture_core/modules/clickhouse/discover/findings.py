@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator, Mapping, MutableMapping
+import threading
+from collections.abc import Callable, Iterator, Mapping, MutableMapping
 from typing import Any
 
 from ....discovery_occurrences import OccurrenceLocations, OccurrenceRegistry
 from ....discovery_spool import SpoolingRecords, _DiskValueReferences
+from ....scheduler import NestedSchedulerCancelled
 
 
 class FindingStore(_DiskValueReferences, MutableMapping[str, dict[str, Any]]):
     """One registry for values, metadata and arbitrarily many unique locations."""
 
     def __init__(self, values: Mapping[str, Any] | None = None) -> None:
+        self._mutation_lock = threading.RLock()
+        self._checkpoint_frozen = False
+        self._checkpoint_admission: Callable[[], bool] | None = None
         self._registry = OccurrenceRegistry()
         assert self._registry._db is not None
         self._db = self._registry._db
@@ -23,6 +28,25 @@ class FindingStore(_DiskValueReferences, MutableMapping[str, dict[str, Any]]):
         self._disk_refs = {}
         self._spool_refs = {}
         self.update(values or {})
+
+    def bind_checkpoint_admission(self, admitted: Callable[[], bool]) -> None:
+        """Bind one local, nonblocking actor guard before any producer writes."""
+        with self._mutation_lock:
+            if self._checkpoint_admission is not None:
+                raise ValueError("ClickHouse checkpoint writer actor already bound")
+            self._checkpoint_admission = admitted
+
+    def _admit_checkpoint_writer(self) -> None:
+        if self._checkpoint_frozen:
+            raise NestedSchedulerCancelled("ClickHouse discovery checkpoint sealed")
+        if self._checkpoint_admission is not None:
+            try:
+                admitted = self._checkpoint_admission()
+            except ValueError:
+                admitted = False
+            if not admitted:
+                self._checkpoint_frozen = True
+                raise NestedSchedulerCancelled("ClickHouse discovery response actor changed or stopped")
 
     def __del__(self) -> None:
         registry = getattr(self, "_registry", None)
@@ -43,59 +67,69 @@ class FindingStore(_DiskValueReferences, MutableMapping[str, dict[str, Any]]):
         return self._project(row)
 
     def __setitem__(self, key: str, value: dict[str, Any]) -> None:
-        locations = value.get("locations") or []
-        same_owner = isinstance(locations, OccurrenceLocations) and locations.reference_owner is self._registry
-        with self._registry.transaction() as db:
-            ordinal = self._registry.set_payload(("finding", key), value)
-            if not same_owner:
-                db.execute("DELETE FROM occurrences WHERE finding=?", (ordinal,))
-                db.execute("UPDATE findings SET occurrence_count=0, locations_bytes=2 WHERE ordinal=?", (ordinal,))
-                for place in locations:
-                    self._registry.add(value, location=place, identity=("finding", key))
-                declared = max(int(value.get("occurrences") or 0), int(value.get("location_count") or 0))
-                missing = max(0, declared - len(locations), int(value.get("locations_complete") is False))
-                db.execute("UPDATE findings SET legacy_missing=? WHERE ordinal=?", (missing, ordinal))
-            db.execute(
-                "UPDATE findings SET sort_type=?,sort_fp=? WHERE ordinal=?",
-                (str(value.get("type") or ""), str(value.get("fingerprint") or ""), ordinal),
-            )
-
-    def record_location(self, key: str, finding: dict[str, Any], location: Mapping[str, Any]) -> None:
-        with self._registry.transaction():
-            # Preserve virtual __setitem__ for adapter fault-injection/contracts.
-            self[key] = finding
-            self._registry.add(finding, location=location, identity=("finding", key))
-
-    def import_finding(self, key: str, finding: dict[str, Any]) -> None:
-        """Merge legacy type-keyed checkpoint entries sharing the same value."""
-        current = self.get(key)
-        if current is None:
-            self[key] = finding
-            return
-        incoming = finding.get("locations") or []
-        with self._registry.transaction() as db:
-            self[key] = {**finding, "locations": current["locations"]}
-            for location in incoming:
-                self._registry.add(finding, location=location, identity=("finding", key))
-            missing = max(
-                0, int(finding.get("occurrences") or 0) - len(incoming), int(finding.get("locations_complete") is False)
-            )
-            if missing:
+        with self._mutation_lock:
+            self._admit_checkpoint_writer()
+            locations = value.get("locations") or []
+            same_owner = isinstance(locations, OccurrenceLocations) and locations.reference_owner is self._registry
+            with self._registry.transaction() as db:
+                ordinal = self._registry.set_payload(("finding", key), value)
+                if not same_owner:
+                    db.execute("DELETE FROM occurrences WHERE finding=?", (ordinal,))
+                    db.execute("UPDATE findings SET occurrence_count=0, locations_bytes=2 WHERE ordinal=?", (ordinal,))
+                    for place in locations:
+                        self._registry.add(value, location=place, identity=("finding", key))
+                    declared = max(int(value.get("occurrences") or 0), int(value.get("location_count") or 0))
+                    missing = max(0, declared - len(locations), int(value.get("locations_complete") is False))
+                    db.execute("UPDATE findings SET legacy_missing=? WHERE ordinal=?", (missing, ordinal))
                 db.execute(
-                    "UPDATE findings SET legacy_missing=MAX(legacy_missing,?) WHERE fingerprint=? AND detector='finding'",
-                    (missing, key),
+                    "UPDATE findings SET sort_type=?,sort_fp=? WHERE ordinal=?",
+                    (str(value.get("type") or ""), str(value.get("fingerprint") or ""), ordinal),
                 )
 
+    def record_location(self, key: str, finding: dict[str, Any], location: Mapping[str, Any]) -> None:
+        with self._mutation_lock:
+            self._admit_checkpoint_writer()
+            with self._registry.transaction():
+                # Preserve virtual __setitem__ for adapter fault-injection/contracts.
+                self[key] = finding
+                self._registry.add(finding, location=location, identity=("finding", key))
+
+    def import_finding(self, key: str, finding: dict[str, Any]) -> None:
+        with self._mutation_lock:
+            self._admit_checkpoint_writer()
+            """Merge legacy type-keyed checkpoint entries sharing the same value."""
+            current = self.get(key)
+            if current is None:
+                self[key] = finding
+                return
+            incoming = finding.get("locations") or []
+            with self._registry.transaction() as db:
+                self[key] = {**finding, "locations": current["locations"]}
+                for location in incoming:
+                    self._registry.add(finding, location=location, identity=("finding", key))
+                missing = max(
+                    0,
+                    int(finding.get("occurrences") or 0) - len(incoming),
+                    int(finding.get("locations_complete") is False),
+                )
+                if missing:
+                    db.execute(
+                        "UPDATE findings SET legacy_missing=MAX(legacy_missing,?) WHERE fingerprint=? AND detector='finding'",
+                        (missing, key),
+                    )
+
     def __delitem__(self, key: str) -> None:
-        with self._registry.transaction() as db:
-            row = db.execute(
-                "SELECT ordinal FROM findings WHERE detector='finding' AND fingerprint=?", (key,)
-            ).fetchone()
-            if row is None:
-                raise KeyError(key)
-            db.execute("DELETE FROM occurrences WHERE finding=?", row)
-            db.execute("DELETE FROM findings WHERE ordinal=?", row)
-            self._registry._count -= 1
+        with self._mutation_lock:
+            self._admit_checkpoint_writer()
+            with self._registry.transaction() as db:
+                row = db.execute(
+                    "SELECT ordinal FROM findings WHERE detector='finding' AND fingerprint=?", (key,)
+                ).fetchone()
+                if row is None:
+                    raise KeyError(key)
+                db.execute("DELETE FROM occurrences WHERE finding=?", row)
+                db.execute("DELETE FROM findings WHERE ordinal=?", row)
+                self._registry._count -= 1
 
     def __iter__(self) -> Iterator[str]:
         for (key,) in self._db.execute("SELECT fingerprint FROM findings ORDER BY ordinal"):
@@ -133,6 +167,18 @@ class FindingStore(_DiskValueReferences, MutableMapping[str, dict[str, Any]]):
             "SELECT ordinal,payload,occurrence_count,locations_bytes,legacy_missing FROM findings WHERE ordinal>? ORDER BY ordinal",
             (ordinal,),
         )
+
+    def seal_for_checkpoint(self) -> None:
+        """Only freeze admission; no serialization, registry finish or callbacks."""
+        with self._mutation_lock:
+            self._checkpoint_frozen = True
+
+    def freeze_for_checkpoint(self) -> SpoolingRecords:
+        """Seal writer admission; never finish/close a still-owned producer registry."""
+        self.seal_for_checkpoint()
+        # Values/locations are now immutable. Disk serialization must not hold
+        # the admission lock or a capsule/runtime ledger lock.
+        return self.sorted_values()
 
     def sorted_values(self) -> SpoolingRecords:
         return self._records(

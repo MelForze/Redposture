@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from redposture_core.modules.clickhouse.discover import engine
 from redposture_core.modules.clickhouse.discover.models import ColumnInventory, TableInventory
 from redposture_core.modules.clickhouse.discover.reader import ReadResult
+from tests.clickhouse_configuration_helpers import empty_configuration_response
 
 
 def test_clickhouse_range_planning_does_not_materialize_all_chunks() -> None:
@@ -52,7 +53,7 @@ def test_clickhouse_serial_scan_reads_before_planning_every_range(monkeypatch) -
         host="qa",
         port=9000,
         config=engine.DiscoverConfig(chunk_rows=1, max_seconds=30),
-        query_rows=lambda query: ([], None),
+        query_rows=empty_configuration_response,
     )
     assert report["status"] == "complete" and report["coverage"]["app.events.payload"]["completed_chunks"] == 100
     assert first_read_after[0] <= 2, first_read_after
@@ -84,7 +85,7 @@ def test_many_clickhouse_findings_stay_bounded_across_chunks(monkeypatch) -> Non
             host="qa",
             port=9000,
             config=engine.DiscoverConfig(chunk_rows=250, max_seconds=900, detectors=("password",)),
-            query_rows=lambda query: ([], None),
+            query_rows=empty_configuration_response,
             on_chunk_findings=publish,
         )
         _, peak = tracemalloc.get_traced_memory()

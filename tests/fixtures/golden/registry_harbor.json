@@ -44,6 +44,7 @@
       "registry_url": "127.0.0.1:18280",
       "self_registration": false
     },
+    "harbor_project_count": 3,
     "harbor_projects": [
       "core",
       "library",

@@ -18,7 +18,7 @@ from ...stage_runtime import (
     build_basic_audit_plan,
     run_basic_host_audit,
 )
-from . import actions, policy, render
+from . import actions, completed_discovery, policy, render
 
 
 def build_vault_plan(args: Any) -> AuditCommandPlan:
@@ -77,7 +77,18 @@ def build_vault_spec(args: Any) -> ModuleAuditSpec:
             if record.extra.get("provided_credentials_ok") is True
             else "token not verified",
         ),
-        structured_output_redact_fields=("attempted_credentials", "credential_results"),
+        preserve_completed_frontier=bool(getattr(args, "discover", False)),
+        materialize_completed_data_checkpoint=(
+            completed_discovery.materialize_checkpoint if bool(getattr(args, "discover", False)) else None
+        ),
+        close_completed_data_checkpoint=(
+            completed_discovery.close_checkpoint if bool(getattr(args, "discover", False)) else None
+        ),
+        structured_output_redact_fields=(
+            "attempted_credentials",
+            "credential_results",
+            completed_discovery.PRIVATE_CONTEXT,
+        ),
         defer_detect_output_until_auth=True,
         live_phase_output=True,
     )

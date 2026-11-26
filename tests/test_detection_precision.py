@@ -100,7 +100,13 @@ def test_consul_leader_requires_correlated_endpoint(monkeypatch: pytest.MonkeyPa
 
     def consul_response(*args: Any, **_kwargs: Any) -> tuple[int, bytes, dict[str, str], None, bool, bool]:
         path = str(args[3])
-        payload = b'"10.0.0.1:8300"' if path.endswith("leader") else b'["10.0.0.1:8300"]'
+        if path.endswith("leader"):
+            payload = b'"10.0.0.1:8300"'
+        elif path.endswith("peers"):
+            payload = b'["10.0.0.1:8300"]'
+        else:
+            assert path == "/v1/agent/members"
+            payload = b'[{"Name":"qa-member","Addr":"10.0.0.1","Port":8301,"Status":1,"Tags":{"role":"consul","dc":"dc1","build":"1.18.0"}}]'
         return 200, payload, {}, None, False, False
 
     monkeypatch.setattr(consul, "_request_with_tls_fallback", consul_response)

@@ -11,6 +11,7 @@ from ...audit_config import AuditConfig
 from ...audit_models import AuditRecord
 from ...clients.http_api import http_target_context, infer_http_base_path
 from ...console import Console
+from ...scheduler import NestedSchedulerCancelled
 from ...stage_runtime import (
     AuditCommandPlan,
     AuditCredentialRun,
@@ -196,6 +197,10 @@ def build_gitlab_spec(args: Any) -> ModuleAuditSpec:
                     "valid_credentials" if web_ok is True else "invalid_credentials" if web_ok is False else "detected"
                 )
                 result["provided_credentials_ok"] = web_ok
+                if actions._gitlab_custom_auth_context() is not None:
+                    result = actions._scope_gitlab_header_record(result, None)
+                    result["custom_header_user"] = state.web.web_observed_user
+                    result["credential_verification_reason"] = web_reason
             else:
                 with http_target_context(
                     ctx.target, route_state=state.web, api_prefixes=("/api/v4", "/users/sign_in", "/-")
@@ -259,10 +264,49 @@ def build_gitlab_spec(args: Any) -> ModuleAuditSpec:
                 if bool(getattr(ctx.args, "discover", False)):
                     web_ctx = _surface_ctx(ctx, state.web, anonymous=source == "registry_token")
                     discovery_record = dict(result)
-                    if web_ctx.credential.token is None and web_ctx.credential.username is None:
+                    if (
+                        web_ctx.credential.token is None
+                        and web_ctx.credential.username is None
+                        and actions._gitlab_custom_auth_context() is None
+                    ):
                         discovery_record["anonymous_access"] = True
                     collector = DiscoveryCollector("gitlab", ctx, discovery_record)
-                    discover_gitlab_sources(web_ctx, result, collector)
+                    try:
+                        discover_gitlab_sources(web_ctx, result, collector)
+                    except NestedSchedulerCancelled as exc:
+                        from .discover import finalize_schedule_inputs
+
+                        finalize_schedule_inputs(collector)
+                        collector.partial("gitlab", "cancelled")
+                        completed = collector.result()
+                        content_sources = {
+                            "gitlab.repository_files",
+                            "gitlab.commit_diffs",
+                            "gitlab.historical_files",
+                            "gitlab.project_variable_values",
+                            "gitlab.job_traces",
+                            "gitlab.job_artifacts",
+                            "gitlab.group_variable_values",
+                            "gitlab.instance_variable_values",
+                            "gitlab.wiki_contents",
+                            "gitlab.snippet_contents",
+                            "gitlab.package_files",
+                            "gitlab.schedule_definitions",
+                            "gitlab.schedule_variables",
+                            "gitlab.schedule_inputs",
+                        }
+                        if not completed["findings"] and not any(
+                            row["id"] in content_sources and row["read"] > 0 for row in completed.get("sources", [])
+                        ):
+                            raise
+                        result["content_discovery"] = completed
+                        result["cancelled"] = True
+                        result["partial"] = True
+                        result["error"] = str(exc) or "GitLab discovery cancelled"
+                        result["gitlab_surface"] = prior.get("gitlab_surface")
+                        # The completed web source belongs to this actor. A
+                        # cancelled traversal must not start registry follow-on.
+                        return AuditRecord.from_mapping(result, module="gitlab", service="gitlab")
                     if result.get("provided_credentials_ok") is True and not web_ctx.credential.token:
                         collector.partial("projects", "authenticated API content requires a token")
                     result["content_discovery"] = collector.result()
@@ -329,6 +373,7 @@ def build_gitlab_spec(args: Any) -> ModuleAuditSpec:
             if record.extra.get("provided_credentials_ok") is True
             else "GitLab credentials unverified",
         ),
+        credential_attempt_detail_fields=("token", "token_valid", "token_capability", "credential_verification_reason"),
         continue_after_credential_error=bool(getattr(args, "defcreds", False)),
         continue_after_credential_success=bool(getattr(args, "defcreds", False)),
     )

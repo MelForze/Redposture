@@ -51,7 +51,8 @@ def test_postgres_artifacts_preserve_successful_siblings_and_reuse_columns(monke
     rows = Mock(side_effect=[("public.good", ['{"ID":1}'], None), ("public.bad", None, "rows denied")])
     monkeypatch.setattr(pg, "_pg_query_table_rows", rows)
     names, metadata, counts, dumps, readable, error = pg._pg_collect_database_artifacts(None, **_pg_options())
-    assert names == ["app.public.good", "app.public.bad"] and readable == 2
+    assert names == ["app.public.good", "app.public.bad"]
+    assert readable is None  # Completed siblings do not make an interrupted catalogue exact.
     assert metadata == [
         {"database": "app", "table": "app.public.good", "columns": ["ID"], "error": None},
         {"database": "app", "table": "app.public.bad", "columns": None, "error": "metadata denied"},

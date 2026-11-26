@@ -155,6 +155,7 @@ def test_airflow_auth_collects_access_in_each_verified_session(monkeypatch: pyte
             count=7 if client == "one" else None,
             http_status=200 if client == "one" else 403,
             error=None,
+            error_detail=None,
         )
         return SimpleNamespace(dags=access, keys=access, connections=access)
 

@@ -344,6 +344,22 @@ def test_s3_redirect_records_confirmed_public_base_path(monkeypatch: pytest.Monk
 
 
 def test_auth_retries_ambiguous_http_verification_on_https(monkeypatch: pytest.MonkeyPatch):
+    admin_io_attempts = []
+
+    def unexpected_admin_io(*_args, **_kwargs):
+        admin_io_attempts.append("request")
+        raise AssertionError("This auth/retry fixture must not use real Admin HTTP")
+
+    monkeypatch.setattr(actions.MinioClient, "_request", unexpected_admin_io)
+    # This fixture owns auth/retry behavior; Admin response validation has its
+    # own tests. Never probe its literal target through a mocked valid login.
+    admin_probe_calls = []
+
+    def fake_admin_capability(_client):
+        admin_probe_calls.append("admin")
+        return actions.AdminCapability(capability="unknown")
+
+    monkeypatch.setattr(actions, "classify_admin_capability", fake_admin_capability)
     state = actions.MinioLifecycleState(_fake_args(), "10.0.0.9", 9000, scheme="http")
     probes: list[str] = []
     verified_schemes: list[str] = []
@@ -356,7 +372,7 @@ def test_auth_retries_ambiguous_http_verification_on_https(monkeypatch: pytest.M
             body=b"<Error><Code>AccessDenied</Code></Error>",
         )
 
-    def fake_verify(client: actions.MinioClient) -> CredentialResult:
+    def fake_verify(client: actions.MinioClient, **_kwargs: object) -> CredentialResult:
         scheme = str(client.scheme)
         verified_schemes.append(scheme)
         if scheme == "http":
@@ -379,6 +395,8 @@ def test_auth_retries_ambiguous_http_verification_on_https(monkeypatch: pytest.M
     assert probes == ["http", "https"]
     assert verified_schemes == ["http", "https"]
     state.close()
+    assert admin_io_attempts == []
+    assert admin_probe_calls == ["admin"]
 
 
 def test_resolve_scheme_keeps_guess_when_no_mismatch(monkeypatch: pytest.MonkeyPatch):
@@ -480,8 +498,26 @@ def test_auth_record_without_credentials_returns_prior_copy():
 
 
 def test_auth_record_with_credentials_marks_verified(monkeypatch: pytest.MonkeyPatch):
+    admin_io_attempts = []
+
+    def unexpected_admin_io(*_args, **_kwargs):
+        admin_io_attempts.append("request")
+        raise AssertionError("This auth/retry fixture must not use real Admin HTTP")
+
+    monkeypatch.setattr(actions.MinioClient, "_request", unexpected_admin_io)
+    # This fixture owns auth/retry behavior; Admin response validation has its
+    # own tests. Never probe its literal target through a mocked valid login.
+    admin_probe_calls = []
+
+    def fake_admin_capability(_client):
+        admin_probe_calls.append("admin")
+        return actions.AdminCapability(capability="unknown")
+
+    monkeypatch.setattr(actions, "classify_admin_capability", fake_admin_capability)
     monkeypatch.setattr(
-        actions, "verify_credential", lambda client: CredentialResult(state="valid", access_key="AK", error_code=None)
+        actions,
+        "verify_credential",
+        lambda client, **_kwargs: CredentialResult(state="valid", access_key="AK", error_code=None),
     )
     ctx = SimpleNamespace(
         args=_fake_args(session_token="TOK"),
@@ -495,9 +531,27 @@ def test_auth_record_with_credentials_marks_verified(monkeypatch: pytest.MonkeyP
     assert merged["credential_type"] == "session-token"
     assert merged["provided_credentials_ok"] is True
     assert merged["credential_results"] == [{"access_key": "AK", "state": "valid", "error_code": None}]
+    assert admin_io_attempts == []
+    assert admin_probe_calls == ["admin"]
 
 
 def test_build_minio_spec_detect_and_auth_hooks_end_to_end(monkeypatch: pytest.MonkeyPatch):
+    admin_io_attempts = []
+
+    def unexpected_admin_io(*_args, **_kwargs):
+        admin_io_attempts.append("request")
+        raise AssertionError("This auth/retry fixture must not use real Admin HTTP")
+
+    monkeypatch.setattr(actions.MinioClient, "_request", unexpected_admin_io)
+    # This fixture owns auth/retry behavior; Admin response validation has its
+    # own tests. Never probe its literal target through a mocked valid login.
+    admin_probe_calls = []
+
+    def fake_admin_capability(_client):
+        admin_probe_calls.append("admin")
+        return actions.AdminCapability(capability="unknown")
+
+    monkeypatch.setattr(actions, "classify_admin_capability", fake_admin_capability)
     monkeypatch.setattr(
         actions,
         "detect_minio",
@@ -511,7 +565,9 @@ def test_build_minio_spec_detect_and_auth_hooks_end_to_end(monkeypatch: pytest.M
     monkeypatch.setattr(
         actions,
         "verify_credential",
-        lambda client: CredentialResult(state="valid_but_restricted", access_key="AK", error_code="AccessDenied"),
+        lambda client, **_kwargs: CredentialResult(
+            state="valid_but_restricted", access_key="AK", error_code="AccessDenied"
+        ),
     )
     spec = stage.build_minio_spec(parse_args(["minio", "-t", "127.0.0.1", "-u", "AK", "-p", "SK"]))
     ctx = SimpleNamespace(
@@ -534,6 +590,8 @@ def test_build_minio_spec_detect_and_auth_hooks_end_to_end(monkeypatch: pytest.M
     assert isinstance(authed, AuditRecord)
     assert authed.extra["credential_state"] == "valid_but_restricted"
     assert authed.extra["provided_credentials_ok"] is True
+    assert admin_io_attempts == []
+    assert admin_probe_calls == ["admin"]
 
 
 def test_minio_policy_validate_args_branches():

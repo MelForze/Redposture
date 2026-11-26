@@ -15,6 +15,7 @@ from urllib.parse import quote, urlencode
 
 from ...clients.airflow_api import AirflowClient
 from ...data_discovery import _scan_portioned_value
+from ...discovery_context import field_binding
 from ...discovery_occurrences import OccurrenceRegistry
 from ...discovery_options import DEFAULT_DISCOVER_MAX_BYTES, DEFAULT_DISCOVER_TIME, UNLIMITED_DISCOVER_BYTES
 from ...discovery_paths import concat_discovery_text
@@ -25,6 +26,7 @@ from ...discovery_values import DiskBackedText, iter_json_chunks
 from ...json_stream import JSONPath, JSONScalarStream, SingleStringFieldStream
 from ...scheduler import NestedSchedulerCancelled
 from ...secret_detection import fingerprint
+from .config_reader import read_exposed_server_config
 
 AIRFLOW_FINDING_SPOOL_THRESHOLD = 4096
 
@@ -42,6 +44,7 @@ class DiscoverConfig:
     include_dag_sources: bool = False
     include_variables: bool = False
     include_connections: bool = False
+    include_server_config: bool = False
 
 
 @dataclass(frozen=True)
@@ -697,12 +700,12 @@ def list_variable_keys(client: AirflowClient, generation: str, *, limit: int | N
     keys = [
         str(item["key"]) for item in result.items if isinstance(item.get("key"), str) and str(item.get("key") or "")
     ]
-    total = result.total if result.total is not None else len(keys)
+    total = result.total if result.total is not None else len(keys) if result.complete else None
     return {
         "keys": keys,
         "count": len(keys),
         "total": total,
-        "truncated": total > len(keys),
+        "truncated": not result.complete or (total is not None and total > len(keys)),
         "error": result.error,
     }
 
@@ -713,12 +716,12 @@ def list_connections(client: AirflowClient, generation: str, *, limit: int | Non
     prefix = "/api/v2" if generation == "v2" else "/api/v1"
     result = _collection(client, f"{prefix}/connections", "connections", limit, None)
     connections = [dict(item) for item in result.items]
-    total = result.total if result.total is not None else len(connections)
+    total = result.total if result.total is not None else len(connections) if result.complete else None
     return {
         "connections": connections,
         "count": len(connections),
         "total": total,
-        "truncated": total > len(connections),
+        "truncated": not result.complete or (total is not None and total > len(connections)),
         "error": result.error,
     }
 
@@ -731,7 +734,7 @@ def list_dag_ids(client: AirflowClient, generation: str, *, limit: int | None = 
     return {
         "dags": dag_ids,
         "count": len(dag_ids),
-        "total": result.total if result.total is not None else len(dag_ids),
+        "total": result.total if result.total is not None else len(dag_ids) if result.complete else None,
         "truncated": not result.complete,
         "error": result.error,
     }
@@ -1006,6 +1009,7 @@ def discover_task_logs(
     on_finding: Callable[[dict[str, Any]], bool | None] | None = None,
     cancelled: Callable[[], bool] | None = None,
     started_at: float | None = None,
+    _completed_checkpoint: Any = None,
 ) -> dict[str, Any]:
     """Read DAG task logs in stable order and retain only secret findings."""
     started = time.monotonic() if started_at is None else started_at
@@ -1014,9 +1018,12 @@ def discover_task_logs(
     reasons: list[str] = []
     errors: list[dict[str, str]] = []
     findings: list[dict[str, Any]] = []
-    registry: OccurrenceRegistry | None = None
+    registry: OccurrenceRegistry | None = _completed_checkpoint.findings if _completed_checkpoint is not None else None
+    if registry is not None:
+        findings = registry
     dags_scanned = runs_scanned = tasks_seen = logs_scanned = bytes_scanned = 0
     dag_sources_scanned = variables_scanned = connections_scanned = 0
+    server_config_options_scanned = server_config_bytes_scanned = 0
     dag_source_bytes_scanned = variable_bytes_scanned = connection_bytes_scanned = log_bytes_scanned = 0
     variable_keys: list[str] = []
     variables_error: str | None = None
@@ -1030,9 +1037,16 @@ def discover_task_logs(
         "task_catalog",
         "dag_sources",
         "task_logs",
+        "server_config",
     ):
         manifest.declare("airflow." + kind)
     partial_events = 0
+
+    def checkpoint_sources(pending: str | None = None) -> None:
+        if _completed_checkpoint is not None:
+            _completed_checkpoint.sources(manifest.result(), pending=pending)
+
+    checkpoint_sources()
 
     @contextmanager
     def source_attempt(kind: str, *, catalog: bool = False) -> Iterator[SourceRead]:
@@ -1040,6 +1054,7 @@ def discover_task_logs(
         manifest.request(source, scope="selected_collection_pages" if catalog else "selected_complete_content_reads")
         evidence, finished = SourceRead(), False
         before = partial_events
+        checkpoint_sources(source)
         try:
             with manifest.guard(source):
                 yield evidence
@@ -1050,7 +1065,9 @@ def discover_task_logs(
                 source,
                 complete=finished and evidence.complete and (catalog or before == partial_events),
                 denied=evidence.status in {401, 403},
+                unsupported=evidence.unsupported,
             )
+            checkpoint_sources()
 
     def partial(reason: str, path: str | None = None) -> None:
         nonlocal partial_events
@@ -1059,11 +1076,23 @@ def discover_task_logs(
             reasons.append(reason)
         if path is not None:
             errors.append({"path": path, "reason": reason})
+        if _completed_checkpoint is not None:
+            _completed_checkpoint.progress(reasons, bytes_scanned)
 
-    def add_matches(value: Any, *, source_kind: str, place: str, context: dict[str, Any] | None = None) -> bool:
+    def add_matches(
+        value: Any,
+        *,
+        source_kind: str,
+        place: str,
+        context: dict[str, Any] | None = None,
+        object_path: str = "$",
+        field_name: str | None = None,
+    ) -> bool:
         """Append and stream stable, de-duplicated findings. Return False at the finding limit."""
         nonlocal findings, registry
-        matches, _scanned_bytes, covered = _scan_portioned_value(value, "$", config.max_bytes, _deadline=deadline)
+        matches, _scanned_bytes, covered = _scan_portioned_value(
+            value, object_path, config.max_bytes, _deadline=deadline, _field_name=field_name
+        )
         if not covered:
             partial(
                 "discover_time"
@@ -1120,6 +1149,8 @@ def discover_task_logs(
                 was_emitted = emitted is True or (emitted is None and not isinstance(match.value, DiskBackedText))
                 if was_emitted:
                     registry.mark_emitted(*key)
+            if _completed_checkpoint is not None:
+                _completed_checkpoint.progress(reasons, bytes_scanned)
             if config.max_findings is not None and len(findings) >= config.max_findings:
                 partial("max_findings")
                 return False
@@ -1391,6 +1422,55 @@ def discover_task_logs(
                 stopped = True
                 break
 
+    if config.include_server_config and not stopped:
+        config_path = f"{prefix}/config"
+
+        def config_option(path: str, key: Any, value: Any, section: Any) -> bool:
+            # Exact upstream display sentinel. Do not treat ordinary passwords
+            # containing the word "hidden" as masked configuration values.
+            if value == "< hidden >" or (
+                isinstance(value, DiskBackedText)
+                and value.byte_length == 10
+                and value.digest == fingerprint("< hidden >")
+            ):
+                return True
+            binding = (
+                field_binding({"key": key, "value": value}, deadline=deadline) if not path.endswith("[1]") else None
+            )
+            return add_matches(
+                value,
+                source_kind="server_config",
+                place=config_path,
+                object_path=path,
+                field_name=binding.field_name if binding is not None else None,
+                context={"config_section": section, "config_key": key},
+            )
+
+        if cancelled is not None and cancelled():
+            raise NestedSchedulerCancelled("Airflow discovery cancelled")
+        if deadline is not None and time.monotonic() >= deadline:
+            partial("discover_time")
+            stopped = True
+        else:
+            with source_attempt("server_config") as evidence:
+                config_read = read_exposed_server_config(
+                    client, generation, deadline=deadline, cancelled=cancelled, on_option=config_option
+                )
+                evidence.status = config_read.http_status
+                evidence.unsupported = config_read.http_status in {404, 405, 501}
+                server_config_options_scanned = config_read.options_read
+                server_config_bytes_scanned = config_read.bytes_read
+                bytes_scanned += config_read.bytes_read
+                if config_read.complete:
+                    evidence.accept()
+                else:
+                    partial("server_config:" + str(config_read.reason), config_path)
+                    if (
+                        config_read.reason in {"cancelled", "discover_time", "max_findings"}
+                        or config_read.http_status == 429
+                    ):
+                        stopped = True
+
     dag_items = (
         ()
         if stopped
@@ -1629,6 +1709,8 @@ def discover_task_logs(
         "dag_sources_scanned": dag_sources_scanned,
         "variables_scanned": variables_scanned,
         "connections_scanned": connections_scanned,
+        "server_config_options_scanned": server_config_options_scanned,
+        "server_config_bytes_scanned": server_config_bytes_scanned,
         "bytes_scanned": bytes_scanned,
         "log_bytes_scanned": log_bytes_scanned,
         "dag_source_bytes_scanned": dag_source_bytes_scanned,

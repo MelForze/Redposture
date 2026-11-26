@@ -64,6 +64,7 @@ if [ "${MATRIX_PROFILE}" = "extended" ]; then
     tests/test_yarn_module.py tests/test_yarn_http_integration.py tests/test_portainer.py tests/test_portainer_http.py \
     tests/test_cluster_panel_integration.py tests/test_cluster_panel_fuzz.py tests/test_portainer_budget_regressions.py \
     tests/test_portainer_render_contract.py tests/test_portainer_live_output.py \
+    tests/test_elastic_manual_endpoint_cli_runtime.py \
     --junitxml="${OUT_DIR}/focused-token-apis.xml"
 fi
 if [ "${REDPOSTURE_QA_CLEAN_IMAGES:-0}" = "1" ]; then

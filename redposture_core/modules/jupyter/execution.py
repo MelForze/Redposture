@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import secrets
 from datetime import datetime, timezone
 from http.cookies import SimpleCookie
 from textwrap import indent
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
+from ...clients.http_api import current_http_target_binding
+from ...clients.websocket import WebSocketHandshakeError
 from ..execution_api import api, open_ws, result
 from ..token_api import json_value, path_value
 
@@ -27,7 +31,15 @@ def _create(ctx: Any, prior: dict[str, Any], path: str, body: Any, output: dict[
     # A lost/invalid creation reply can leave a server-side resource whose ID
     # we never received. Do not replay the POST or claim cleanup was unnecessary.
     output.update(cleanup="failed", cleanup_error="creation unconfirmed; resource ID unknown")
-    response = api(ctx, prior, "jupyter", "POST", path, body)
+    response = api(
+        ctx,
+        prior,
+        "jupyter",
+        "POST",
+        path,
+        body,
+        timeout=ctx.args.execute_timeout if getattr(ctx.args, "_rce_probe", False) else None,
+    )
     if response.status in {400, 401, 403, 404, 405, 409, 429, 501} and not response.error:
         output["cleanup"] = "not_needed"
         output.pop("cleanup_error", None)
@@ -37,8 +49,8 @@ def _create(ctx: Any, prior: dict[str, Any], path: str, body: Any, output: dict[
 def _kernel(ctx: Any, prior: dict[str, Any], output: dict[str, Any]) -> dict[str, Any]:
     response = _create(ctx, prior, "/api/kernels", {"name": ctx.args.kernel}, output)
     model = json_value(response)
-    if response.status in {403, 404, 501}:
-        output.update(error=f"kernel creation HTTP {response.status}", setup_denied=True)
+    if response.status in {401, 403, 404, 405, 501} and not response.error:
+        output.update(error=f"kernel creation HTTP {response.status}", setup_denied=True, status="denied")
         return output
     if response.status != 201 or not isinstance(model, dict) or not isinstance(model.get("id"), str) or not model["id"]:
         output["error"] = f"kernel creation unconfirmed: HTTP {response.status}"
@@ -167,6 +179,8 @@ def _terminal(ctx: Any, prior: dict[str, Any], output: dict[str, Any]) -> dict[s
         or not model["name"]
     ):
         output["error"] = f"terminal creation unconfirmed: HTTP {response.status}"
+        if response.status in {401, 403, 404, 405, 501} and not response.error:
+            output["status"] = "denied"
         return output
     name = model["name"]
     output.pop("cleanup_error", None)
@@ -223,6 +237,12 @@ def _terminal(ctx: Any, prior: dict[str, Any], output: dict[str, Any]) -> dict[s
 
 def execute(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
     prior = dict(prior)
+    # Automatic proof may run after a safe API redirect pinned a new mount.
+    # WebSocket URLs bypass HTTP path joining, so carry that mount explicitly.
+    base_path = current_http_target_binding().base_path
+    if base_path:
+        endpoint = urlsplit(prior["api_endpoint"])
+        prior["api_endpoint"] = urlunsplit((endpoint.scheme, endpoint.netloc, base_path, endpoint.query, ""))
     mode = ctx.args.execute_via
     output = result(ctx, "terminal" if mode == "terminal" else "kernel")
     try:
@@ -237,6 +257,37 @@ def execute(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
             if "_xsrf" in cookies:
                 value = cookies["_xsrf"].value
                 prior["_execution_headers"] = {"Cookie": "_xsrf=" + value, "X-XSRFToken": value}
+        if mode == "auto" and getattr(ctx.args, "_rce_probe", False):
+            surfaces = prior.get("rce_surfaces") or []
+            if "terminal" in surfaces and "kernel" not in surfaces:
+                return _terminal(ctx, prior, result(ctx, "terminal"))
+            if not getattr(ctx.args, "_jupyter_kernel_explicit", False):
+                response = api(ctx, prior, "jupyter", "GET", "/api/kernelspecs")
+                specs = json_value(response)
+                models = specs.get("kernelspecs") if isinstance(specs, dict) else None
+                if response.status == 200 and isinstance(models, dict):
+                    python_specs = [
+                        name
+                        for name, model in models.items()
+                        if isinstance(name, str)
+                        and name
+                        and isinstance(model, dict)
+                        and isinstance(model.get("spec"), dict)
+                        and str(model["spec"].get("language") or "").casefold() == "python"
+                    ]
+                    if not python_specs:
+                        return _terminal(ctx, prior, result(ctx, "terminal"))
+                    preferred = str(specs.get("default") or "")
+                    selected = (
+                        ctx.args.kernel
+                        if ctx.args.kernel in python_specs
+                        else preferred
+                        if preferred in python_specs
+                        else sorted(python_specs)[0]
+                    )
+                    ctx = copy.copy(ctx)
+                    object.__setattr__(ctx, "args", copy.copy(ctx.args))
+                    ctx.args.kernel = selected
         if mode != "terminal":
             output = _kernel(ctx, prior, output)
             if mode != "auto" or not output.pop("setup_denied", False):
@@ -246,4 +297,6 @@ def execute(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
         return _terminal(ctx, prior, output)
     except Exception as exc:
         output["error"] = str(exc)
+        if isinstance(exc, WebSocketHandshakeError) and exc.http_status in {401, 403}:
+            output["status"] = "denied"
         return output

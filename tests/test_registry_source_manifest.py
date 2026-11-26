@@ -35,7 +35,14 @@ def run(monkeypatch, product, *, denied=None, malformed=False, selected=False, i
         "/v2/qa/app/blobs/sha256:layer": ("oci_layer", b"invalid gzip" if malformed else archive.getvalue()),
         "/api/v2.0/projects?page_size=100&page=1": ("project_catalog_pages", [{"name": "qa"}]),
         "/api/v2.0/projects/qa/repositories?page_size=100&page=1": ("repository_catalog_pages", [{"name": "qa/app"}]),
-        "/service/rest/v1/repositories": ("repository_catalog_pages", [{"name": "raw"}]),
+        "/service/rest/v1/repositories": (
+            "repository_catalog_pages",
+            [{"name": "raw", "format": "raw", "type": "hosted"}],
+        ),
+        "/service/rest/v1/repositories/raw/hosted/raw": (
+            "repository_configuration",
+            {"name": "raw", "format": "raw", "type": "hosted"},
+        ),
         "/service/rest/v1/components?repository=raw": (
             "component_catalog_pages",
             {"items": [{"assets": [{"path": "app.env", "downloadUrl": "/repository/raw/app.env"}]}]},
@@ -78,7 +85,7 @@ def test_manifest_reports_actual_payload_reads_and_panel_backend_boundary(monkey
     assert result["status"] == "complete", result["partial_reasons"]
     rows = {r["id"].removeprefix(product + "."): r for r in result["sources"]}
     for source in (
-        ["repository_catalog_pages", "component_catalog_pages", "asset_contents"]
+        ["repository_catalog_pages", "component_catalog_pages", "asset_contents", "repository_configuration"]
         if product == "nexus"
         else ["repository_catalog_pages", "tag_catalog_pages", "oci_manifests", "oci_config", "oci_layer"]
     ):

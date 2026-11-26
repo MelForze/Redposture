@@ -470,6 +470,30 @@ def _extract_error_message(payload: bytes) -> str | None:
     return text or None
 
 
+def _is_proxmox_version_data(data: Any) -> bool:
+    if not isinstance(data, dict):
+        return False
+    version, release, repoid = (data.get(key) for key in ("version", "release", "repoid"))
+    return bool(
+        isinstance(version, str)
+        and re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,3}", version, re.ASCII)
+        and isinstance(release, str)
+        and re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", release, re.ASCII)
+        and isinstance(repoid, str)
+        and re.fullmatch(r"[0-9A-Za-z]{6,64}", repoid, re.ASCII)
+    )
+
+
+def _looks_like_proxmox_version_response(status: int, payload: bytes, headers: dict[str, str]) -> bool:
+    """A hidden access route needs a complete version envelope, not just a header."""
+    if status != 200 or any(
+        key.lower() == "x-redposture-truncated" and value.lower() == "true" for key, value in headers.items()
+    ):
+        return False
+    parsed = _parse_json_payload(payload)
+    return isinstance(parsed, dict) and _is_proxmox_version_data(parsed.get("data"))
+
+
 def _looks_like_proxmox_response(
     status: int,
     payload: bytes,
@@ -490,17 +514,7 @@ def _looks_like_proxmox_response(
     if status == 200 and isinstance(data, dict):
         # /api2/json/version has a product-specific three-field response. A
         # reverse proxy may replace Server: pve-api-daemon with Server: nginx.
-        version = data.get("version")
-        release = data.get("release")
-        repoid = data.get("repoid")
-        if (
-            isinstance(version, str)
-            and re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,3}", version, re.ASCII)
-            and isinstance(release, str)
-            and re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", release, re.ASCII)
-            and isinstance(repoid, str)
-            and re.fullmatch(r"[0-9A-Za-z]{6,64}", repoid, re.ASCII)
-        ):
+        if _is_proxmox_version_data(data):
             return True
     if status not in {401, 403}:
         return False
@@ -695,6 +709,30 @@ def _collect_user_ids(payload: bytes) -> list[str]:
     return user_ids
 
 
+def _read_catalogue_ids(payload: bytes, field: str) -> tuple[list[str] | None, str | None]:
+    """Keep completed IDs, but distinguish an incomplete catalogue from zero."""
+    from .discovery import StreamedPayload
+
+    if isinstance(payload, StreamedPayload):
+        return payload.ids(field), payload.catalogue_error
+    data = _unwrap_api_data(_parse_json_payload(payload))
+    if not isinstance(data, list):
+        return None, f"invalid {field} catalogue: expected an array"
+    names: list[str] = []
+    seen: set[str] = set()
+    invalid = False
+    for item in data:
+        value = item.get(field, item.get("user") if field == "userid" else None) if isinstance(item, dict) else None
+        if not isinstance(value, str) or not value.strip():
+            invalid = True
+            continue
+        value = value.strip()
+        if value not in seen:
+            seen.add(value)
+            names.append(value)
+    return (names if names or not invalid else None), f"invalid {field} catalogue rows" if invalid else None
+
+
 def _collect_permission_tokens(value: Any, sink: set[str]) -> None:
     if isinstance(value, dict):
         for key, inner in value.items():
@@ -729,10 +767,7 @@ def _has_any_permission(permission_tokens: set[str], required: tuple[str, ...]) 
 
 def _derive_permission_caps(permission_tokens: set[str]) -> dict[str, bool]:
     return {
-        "adduser": _has_any_permission(
-            permission_tokens,
-            ("User.Modify", "Permissions.Modify", "Realm.AllocateUser"),
-        ),
+        "adduser": {"User.Modify", "Realm.AllocateUser"}.issubset(permission_tokens),
         "read": _has_any_permission(
             permission_tokens,
             (
@@ -757,11 +792,71 @@ def _derive_permission_caps(permission_tokens: set[str]) -> dict[str, bool]:
                 "SDN.Use",
             ),
         ),
-        "backup": _has_any_permission(
-            permission_tokens,
-            ("VM.Backup", "Datastore.AllocateSpace", "Datastore.Allocate"),
-        ),
+        "backup": "VM.Backup" in permission_tokens,
     }
+
+
+def _permission_response_tokens(
+    status: int, payload: bytes, error: str | None, scope: str = "/"
+) -> tuple[set[str] | None, set[str], str | None]:
+    if error or status != 200:
+        return None, set(), error or f"permissions endpoint returned HTTP {status}"
+    envelope = _parse_json_payload(payload)
+    if not isinstance(envelope, dict) or not isinstance(envelope.get("data"), dict):
+        return None, set(), "invalid permissions payload"
+    data = envelope["data"]
+    # Retain the historical fixture envelope, but never recursively search
+    # arbitrary metadata or borrow privileges from a different ACL path.
+    if set(data) == {"permissions"} and isinstance(data["permissions"], dict):
+        data = data["permissions"]
+    if data == {}:
+        privileges = {}
+    elif set(data) == {scope} and isinstance(data[scope], dict):
+        privileges = data[scope]
+    else:
+        return None, set(), f"invalid permissions map for requested scope {scope}"
+    if any(not _PERMISSION_TOKEN_RE.fullmatch(key) for key in privileges):
+        return None, set(), "invalid privilege names in permissions payload"
+    # PVE returns privilege -> PROPAGATE boolean. Zero means the privilege
+    # is granted here without inheritance, not that the privilege is denied.
+    granted = {key for key, value in privileges.items() if type(value) in {int, bool} and value in (0, 1)}
+    uncertain = set(privileges) - granted
+    reason = "invalid permissions propagation values: " + ", ".join(sorted(uncertain)) if uncertain else None
+    return granted, uncertain, reason
+
+
+def _permission_response_caps(
+    status: int, payload: bytes, error: str | None
+) -> tuple[dict[str, bool | None], str | None]:
+    granted, uncertain, reason = _permission_response_tokens(status, payload, error)
+    if granted is None:
+        return {name: None for name in ("adduser", "read", "modify", "backup")}, reason
+    known, unresolved = _derive_permission_caps(granted), _derive_permission_caps(granted | uncertain)
+    caps = {name: True if known[name] else None if unresolved[name] else False for name in known}
+    return caps, reason
+
+
+def _create_user_permission_cap(fetch: Any, requested_user: str | None) -> tuple[bool | None, str | None]:
+    """Read effective ACLs for the groupless user creation this module sends.
+
+    Root ACL propagation cannot establish the result: child ACLs can override
+    it. Both paths must be evaluated by the server for the current identity.
+    No user or group is created by this passive check.
+    """
+    user = _normalize_add_user_id(requested_user or "redposture-probe@pve")
+    if not user or not re.fullmatch(r"[^:/@\s]+@[A-Za-z][A-Za-z0-9._-]*", user):
+        return None, "invalid target user for create-user permission check"
+    realm = user.rsplit("@", 1)[1]
+    checks: list[bool | None] = []
+    reasons: list[str] = []
+    for scope, privilege in ((f"/access/realm/{realm}", "Realm.AllocateUser"), ("/access/groups", "User.Modify")):
+        status, payload, error = fetch("/access/permissions?" + urllib.parse.urlencode({"path": scope}))
+        granted, uncertain, reason = _permission_response_tokens(status, payload, error, scope)
+        checks.append(None if granted is None or privilege in uncertain else privilege in granted)
+        if reason:
+            reasons.append(f"{scope}: {reason}")
+    value = False if False in checks else None if None in checks else True
+    return value, "; ".join(reasons) or None
 
 
 def _cap_text(value: Any) -> str:
@@ -1152,13 +1247,22 @@ def _audit_proxmox_host(
     _discover_time: float | None = None,
     _discover_max_bytes: int | None = None,
     _discovery_started_at: float | None = None,
+    _global_config_node_selected: bool = False,
+    _global_config_vm_selected: bool = False,
+    _completed_checkpoint: Any | None = None,
 ) -> dict[str, Any]:
     from ...discovery_sources import SourceManifest
     from ...discovery_spool import SpoolingRecords
     from .discovery import FindingIndex, ProxmoxFindings
 
     endpoint_results: list[dict[str, Any]] = SpoolingRecords() if discover_creds else []
-    findings: list[dict[str, Any]] = ProxmoxFindings() if discover_creds else []
+    findings: list[dict[str, Any]] = (
+        _completed_checkpoint.findings
+        if discover_creds and _completed_checkpoint is not None
+        else ProxmoxFindings()
+        if discover_creds
+        else []
+    )
     findings_seen: Any = FindingIndex() if discover_creds else set()
     stream_started = False
     streamed_url_count = 0
@@ -1174,8 +1278,13 @@ def _audit_proxmox_host(
     discover_limit_reason: str | None = None
     discover_content_incomplete = False
     source_manifest = SourceManifest()
+    pending_sources: dict[str, int] = {}
+    config_diagnostics: dict[str, dict[str, int]] = {}
     source_kinds = (
         "auth_metadata",
+        "global_storage_config",
+        "realm_catalog",
+        "realm_configs",
         "node_catalog",
         "qemu_catalog",
         "lxc_catalog",
@@ -1193,9 +1302,30 @@ def _audit_proxmox_host(
         for kind in source_kinds:
             source_manifest.declare("proxmox." + kind)
 
+    def source_rows() -> list[dict[str, Any]]:
+        # SourceManifest aggregates completed attempts. A snapshot taken while
+        # one of the same source's requests is still in flight must not expose
+        # its initially optimistic completion bit as an acknowledged traversal.
+        return [
+            {**row, "complete": bool(row["complete"] and not pending_sources.get(row["id"], 0))}
+            for row in source_manifest.result()
+        ]
+
+    def checkpoint_sources() -> None:
+        if _completed_checkpoint is not None:
+            _completed_checkpoint.source_snapshot(source_rows())
+
+    checkpoint_sources()
+
     def source_kind(path: str) -> str:
         parts = path.split("?", 1)[0].strip("/").split("/")
-        if parts[0] == "access":
+        if parts == ["storage"]:
+            kind = "global_storage_config"
+        elif parts == ["access", "domains"]:
+            kind = "realm_catalog"
+        elif len(parts) == 3 and parts[:2] == ["access", "domains"]:
+            kind = "realm_configs"
+        elif parts[0] == "access":
             kind = "auth_metadata"
         elif parts == ["nodes"]:
             kind = "node_catalog"
@@ -1268,9 +1398,11 @@ def _audit_proxmox_host(
         with result_lock:
             before = len(findings)
             findings.append(finding)
-            if len(findings) > before and on_credential_finding is not None:
-                on_credential_finding(finding)
+            publish = len(findings) > before and on_credential_finding is not None
             streamed_finding_count = len(findings)
+        if publish:
+            assert on_credential_finding is not None
+            on_credential_finding(finding)
 
     def perform_request(
         path: str,
@@ -1285,12 +1417,16 @@ def _audit_proxmox_host(
         if observe:
             with result_lock:
                 source_manifest.request(source, scope="selected_api_responses")
+                pending_sources[source] = pending_sources.get(source, 0) + 1
+                checkpoint_sources()
         try:
             return read_request(path, method=method, form=form)
         except BaseException:
             if observe:
                 with result_lock:
                     source_manifest.finish(source, complete=False)
+                    pending_sources[source] -= 1
+                    checkpoint_sources()
             raise
 
     def read_request(
@@ -1422,6 +1558,10 @@ def _audit_proxmox_host(
                         discover_limit_reason = "discover_max_bytes"
             if discover_creds and request_method == "GET":
                 source = source_kind(path)
+                catalogue_field = {"/nodes": "node", "/access/users": "userid"}.get(path.split("?", 1)[0])
+                if status == 200 and catalogue_field and _read_catalogue_ids(payload, catalogue_field)[1]:
+                    scan_complete = False
+                    discover_content_incomplete = True
                 complete = (
                     status == 200
                     and not error
@@ -1435,6 +1575,8 @@ def _audit_proxmox_host(
                 source_manifest.finish(
                     source, complete=bool(complete), denied=status in {401, 403}, unsupported=status in {404, 405, 501}
                 )
+                pending_sources[source] -= 1
+                checkpoint_sources()
             flush_stream_buffers()
 
     def fetch(
@@ -1532,11 +1674,22 @@ def _audit_proxmox_host(
             else 0
         )
         if discover_creds:
-            result["discover_sources"] = source_manifest.result()
+            result["discover_sources"] = source_rows()
+            for source_row in result["discover_sources"]:
+                if source_row["id"] in {
+                    "proxmox.global_storage_config",
+                    "proxmox.realm_catalog",
+                    "proxmox.realm_configs",
+                }:
+                    source_row["diagnostics"] = config_diagnostics.get(source_row["id"], {})
         result["responses_truncated"] = truncated_count
         result["discover_bytes_scanned"] = discover_bytes_scanned
         result["partial"] = (
-            truncated_count > 0 or discover_limit_reason is not None or denied_count > 0 or discover_content_incomplete
+            truncated_count > 0
+            or discover_limit_reason is not None
+            or denied_count > 0
+            or discover_content_incomplete
+            or any(pending_sources.values())
         )
         if discover_limit_reason is not None:
             result["partial_error"] = discover_limit_reason
@@ -1544,7 +1697,7 @@ def _audit_proxmox_host(
             result["partial_error"] = f"{truncated_count} endpoint response(s) exceeded the body limit"
         elif denied_count:
             result["partial_error"] = f"{denied_count} discovery endpoint(s) denied or unreadable"
-        elif discover_content_incomplete:
+        elif discover_content_incomplete or any(pending_sources.values()):
             result["partial_error"] = "incomplete_payload"
         else:
             result["partial_error"] = None
@@ -1552,6 +1705,8 @@ def _audit_proxmox_host(
             findings_seen.close()
         if isinstance(findings, (SpoolingRecords, ProxmoxFindings)):
             findings.finish()
+        if _completed_checkpoint is not None:
+            _completed_checkpoint.metadata_snapshot(result)
         return result
 
     access_status, access_payload, access_headers, access_error = perform_request("/access")
@@ -1617,24 +1772,13 @@ def _audit_proxmox_host(
         )
 
         permissions_status, permissions_payload, permissions_error = fetch("/access/permissions?path=/")
-        if permissions_error:
-            cap_adduser: bool | None = None
-            cap_read: bool | None = None
-            cap_modify: bool | None = None
-            cap_backup: bool | None = None
-        elif permissions_status != 200:
-            cap_adduser = None
-            cap_read = None
-            cap_modify = None
-            cap_backup = None
-        else:
-            permission_tokens: set[str] = set()
-            _collect_permission_tokens(_unwrap_api_data(_parse_json_payload(permissions_payload)), permission_tokens)
-            caps = _derive_permission_caps(permission_tokens)
-            cap_adduser = caps["adduser"]
-            cap_read = caps["read"]
-            cap_modify = caps["modify"]
-            cap_backup = caps["backup"]
+        caps, permissions_error = _permission_response_caps(permissions_status, permissions_payload, permissions_error)
+        caps["adduser"], create_user_permissions_error = _create_user_permission_cap(fetch, requested_add_user)
+        if create_user_permissions_error:
+            permissions_error = "; ".join(filter(None, (permissions_error, create_user_permissions_error)))
+        if permissions_error and _debug_emit is not None:
+            _debug_emit(f"proxmox permissions scope=/ unverified reason={permissions_error}")
+        cap_adduser, cap_read, cap_modify, cap_backup = (caps[name] for name in ("adduser", "read", "modify", "backup"))
 
         users: list[str] | None = None
         users_error: str | None = None
@@ -1645,7 +1789,9 @@ def _audit_proxmox_host(
             elif users_status != 200:
                 users_error = f"unexpected HTTP {users_status} from /access/users"
             else:
-                users = _collect_user_ids(users_payload)
+                users, users_error = _read_catalogue_ids(users_payload, "userid")
+            if users_error and _debug_emit is not None:
+                _debug_emit(f"proxmox catalogue source=/access/users unverified reason={users_error}")
 
         result = {
             "timestamp": utc_now_iso(),
@@ -1685,6 +1831,8 @@ def _audit_proxmox_host(
             "cap_read": cap_read,
             "cap_modify": cap_modify,
             "cap_backup": cap_backup,
+            "permissions_error": permissions_error,
+            "permissions_scope": "/",
             "checked_endpoints": len(endpoint_results),
             "successful_endpoints": 0,
             "findings": findings,
@@ -1743,24 +1891,13 @@ def _audit_proxmox_host(
         return result
 
     permissions_status, permissions_payload, permissions_error = fetch("/access/permissions?path=/")
-    if permissions_error:
-        cap_adduser = None
-        cap_read = None
-        cap_modify = None
-        cap_backup = None
-    elif permissions_status != 200:
-        cap_adduser = None
-        cap_read = None
-        cap_modify = None
-        cap_backup = None
-    else:
-        permission_tokens = set()
-        _collect_permission_tokens(_unwrap_api_data(_parse_json_payload(permissions_payload)), permission_tokens)
-        caps = _derive_permission_caps(permission_tokens)
-        cap_adduser = caps["adduser"]
-        cap_read = caps["read"]
-        cap_modify = caps["modify"]
-        cap_backup = caps["backup"]
+    caps, permissions_error = _permission_response_caps(permissions_status, permissions_payload, permissions_error)
+    caps["adduser"], create_user_permissions_error = _create_user_permission_cap(fetch, requested_add_user)
+    if create_user_permissions_error:
+        permissions_error = "; ".join(filter(None, (permissions_error, create_user_permissions_error)))
+    if permissions_error and _debug_emit is not None:
+        _debug_emit(f"proxmox permissions scope=/ unverified reason={permissions_error}")
+    cap_adduser, cap_read, cap_modify, cap_backup = (caps[name] for name in ("adduser", "read", "modify", "backup"))
 
     added_user: str | None = None
     added_password: str | None = None
@@ -1804,16 +1941,18 @@ def _audit_proxmox_host(
                         },
                     )
                     if acl_fetch_error:
-                        add_user_privileges_granted = False
+                        add_user_privileges_granted = None
                         add_user_privileges_error = acl_fetch_error
                     elif acl_status not in {200, 201}:
-                        add_user_privileges_granted = False
+                        add_user_privileges_granted = False if acl_status in {400, 401, 403, 404} else None
                         add_user_privileges_error = (
                             _extract_error_message(acl_payload) or f"unexpected HTTP {acl_status} from /access/acl"
                         )
                     else:
                         add_user_privileges_granted = True
                         add_user_privileges_role = requested_grant_role
+                    if add_user_privileges_granted is None and add_user_privileges_error and _debug_emit is not None:
+                        _debug_emit(f"proxmox ACL grant outcome unverified reason={add_user_privileges_error}")
 
     users = None
     users_error = None
@@ -1824,7 +1963,11 @@ def _audit_proxmox_host(
         elif users_status != 200:
             users_error = f"unexpected HTTP {users_status} from /access/users"
         else:
-            users = _collect_user_ids(users_payload)
+            users, users_error = _read_catalogue_ids(users_payload, "userid")
+        if users_error and _debug_emit is not None:
+            _debug_emit(f"proxmox catalogue source=/access/users unverified reason={users_error}")
+        if users_error and discover_creds:
+            discover_content_incomplete = True
     else:
         users = None
         users_error = None
@@ -1844,6 +1987,8 @@ def _audit_proxmox_host(
         "cap_read": cap_read,
         "cap_modify": cap_modify,
         "cap_backup": cap_backup,
+        "permissions_error": permissions_error,
+        "permissions_scope": "/",
         "add_user": requested_add_user or None,
         "grant_role": requested_grant_role or None,
         "grant_path": requested_grant_path if requested_grant_role else None,
@@ -1856,6 +2001,8 @@ def _audit_proxmox_host(
         "add_user_privileges_error": add_user_privileges_error,
         "error": None,
     }
+    if _completed_checkpoint is not None:
+        _completed_checkpoint.metadata_snapshot(status_preview)
     if on_status_ready is not None:
         on_status_ready(status_preview)
     stream_started = True
@@ -1865,18 +2012,22 @@ def _audit_proxmox_host(
     # or individual VM. Let the API's filtered /nodes response decide scope.
     discover_creds_crawl = discover_creds
 
-    nodes: list[str] = []
+    nodes: list[str] | None = None
     nodes_error: str | None = None
     if show_nodes or discover_creds_crawl:
         nodes_status, nodes_payload, nodes_fetch_error = fetch("/nodes")
         if nodes_fetch_error:
             nodes_error = nodes_fetch_error
         elif nodes_status == 200:
-            nodes = _collect_nodes(nodes_payload)
+            nodes, nodes_error = _read_catalogue_ids(nodes_payload, "node")
         elif nodes_status in {401, 403}:
             nodes_error = _extract_error_message(nodes_payload) or "permission denied"
         else:
             nodes_error = f"unexpected HTTP {nodes_status} from /nodes"
+        if nodes_error and _debug_emit is not None:
+            _debug_emit(f"proxmox catalogue source=/nodes unverified reason={nodes_error}")
+        if nodes_error and discover_creds_crawl:
+            discover_content_incomplete = True
 
     if discover_creds_crawl:
         if _debug_emit is not None:
@@ -1889,7 +2040,7 @@ def _audit_proxmox_host(
         from ...discovery_frontier import DiscoveryFrontier
 
         def node_groups() -> Iterable[list[str]]:
-            iterator = iter(nodes)
+            iterator = iter(nodes or ())
             while group := list(islice(iterator, 2)):
                 yield group
 
@@ -1942,6 +2093,100 @@ def _audit_proxmox_host(
         for _path, _value in fetch_paths(("/sdn", "/cluster/backup")):
             pass
 
+    if discover_creds and not (_global_config_node_selected or _global_config_vm_selected):
+        from .discovery import stream_proxmox_config_response
+
+        config_halted = False
+        config_pool = _transport_pool or getattr(_THREAD_LOCAL_HTTP, "pool", None)
+        owned_config_pool: HttpSessionPool | None = None
+        if not callable(getattr(config_pool, "request_stream", None)):
+            owned_config_pool = HttpSessionPool(timeout=timeout, insecure=bool(insecure), proxy=proxy)
+            config_pool = owned_config_pool
+
+        def fetch_config(path: str) -> Any:
+            nonlocal config_halted, discover_content_incomplete, discover_limit_reason
+            if config_halted or discover_limit_reason is not None:
+                return None
+            if bool(getattr(_nested_scheduler, "cancelled", False)):
+                raise NestedSchedulerCancelled("Proxmox discovery cancelled")
+            if discover_deadline is not None and time.monotonic() >= discover_deadline:
+                discover_limit_reason = "discover_time"
+                return None
+            scheme = str(getattr(_origin_state, "scheme", None) or ("https" if use_https else "http"))
+            url = build_http_target_url(
+                str(getattr(_origin_state, "host", None) or host),
+                int(getattr(_origin_state, "port", None) or port),
+                f"{_PROXMOX_API_PREFIX}{path}",
+                default_scheme=scheme,
+                override_bound_scheme=True,
+            )
+            source = source_kind(path)
+            # Never replay an accepted response prefix after a transport fault.
+            attempts = max(1, retries + 1)
+            for attempt in range(attempts):
+                source_manifest.request(source, scope="selected_api_responses")
+                pending_sources[source] = pending_sources.get(source, 0) + 1
+                checkpoint_sources()
+                try:
+                    status, config_payload, response_headers, error = stream_proxmox_config_response(
+                        config_pool,
+                        url,
+                        path,
+                        headers={"User-Agent": "RedPosture/1.0", "Accept": "application/json", **auth_headers},
+                        timeout=timeout,
+                        deadline=discover_deadline if discover_deadline is not None else discover_started + 900,
+                        on_finding=accept_stream_finding if stream_started else None,
+                        cancelled=lambda: bool(getattr(_nested_scheduler, "cancelled", False)),
+                    )
+                except BaseException:
+                    source_manifest.finish(source, complete=False)
+                    pending_sources[source] -= 1
+                    checkpoint_sources()
+                    raise
+                record_response(
+                    path,
+                    method="GET",
+                    status=status,
+                    payload=config_payload,
+                    response_headers=response_headers,
+                    error=error,
+                )
+                if not config_payload.completed:
+                    discover_content_incomplete = True
+                diagnostics = config_diagnostics.setdefault(source, {})
+                for code, count in config_payload.diagnostics.items():
+                    diagnostics[code] = diagnostics.get(code, 0) + count
+                config_halted = config_payload.halted
+                if config_payload.deadline_exceeded:
+                    discover_limit_reason = "discover_time"
+                if _debug_emit is not None and not config_payload.completed:
+                    _debug_emit(
+                        f"proxmox configuration source={path} diagnostics={config_payload.diagnostics} error={error}"
+                    )
+                if not (
+                    error
+                    and status == 0
+                    and config_payload.bytes_read == 0
+                    and not config_halted
+                    and attempt + 1 < attempts
+                ):
+                    return config_payload
+                time.sleep(_retry_delay(attempt))
+            return None
+
+        try:
+            storage_config = fetch_config("/storage")
+            del storage_config
+            realm_catalog = fetch_config("/access/domains")
+            if realm_catalog is not None:
+                for realm in realm_catalog.ids("realm"):
+                    if config_halted:
+                        break
+                    fetch_config("/access/domains/" + urllib.parse.quote(realm, safe=""))
+        finally:
+            if owned_config_pool is not None:
+                owned_config_pool.close()
+
     successful_endpoints = sum(1 for item in endpoint_results if int(item.get("status") or 0) == 200)
     result = {
         "timestamp": utc_now_iso(),
@@ -1978,6 +2223,8 @@ def _audit_proxmox_host(
         "cap_backup": cap_backup,
         "checked_endpoints": len(endpoint_results),
         "successful_endpoints": successful_endpoints,
+        "permissions_error": permissions_error,
+        "permissions_scope": "/",
         "findings": findings,
         "credential_hits": len(findings),
         "endpoint_results": endpoint_results,
@@ -2006,7 +2253,8 @@ def _format_detect_record(record: dict[str, Any], output_format: str) -> str:
             },
             ensure_ascii=False,
         )
-    return f"{_nxc_prefix(record)} [*] Proxmox API"
+    suffix = " (auth required:unknown)" if record.get("status") == "auth_unknown" else ""
+    return f"{_nxc_prefix(record)} [*] Proxmox API{suffix}"
 
 
 def _proxmox_sweep_attempts(record: dict[str, Any]) -> list[dict[str, Any]]:
@@ -2026,7 +2274,7 @@ def _format_record(record: dict[str, Any], output_format: str) -> str:
     if output_format == "json":
         return json.dumps(record, ensure_ascii=False)
 
-    if record.get("status") == "auth_required":
+    if record.get("status") in {"auth_required", "auth_unknown"}:
         return ""
     prefix = _nxc_prefix(record)
     status = str(record.get("status") or "fail")
@@ -2044,7 +2292,7 @@ def _format_record(record: dict[str, Any], output_format: str) -> str:
             return f"{prefix} [+] {username}:{password} {_caps_suffix(record)}"
         return f"{prefix} [+] token accepted {_caps_suffix(record)}"
     if status == "insufficient_privileges":
-        return f"{prefix} [-] token valid but insufficient privileges {_caps_suffix(record)}"
+        return f"{prefix} [+] token valid but insufficient privileges {_caps_suffix(record)}"
     if status == "auth_failed":
         if str(record.get("auth_method") or "") == "password":
             suffix = _password_auth_attempts_suffix(record)
@@ -2270,7 +2518,7 @@ def _format_nodes_detail_records(record: dict[str, Any], output_format: str) -> 
                     "service": "proxmox",
                     "host": record.get("host"),
                     "port": record.get("port"),
-                    "nodes": [str(item) for item in nodes] if isinstance(nodes, list) else [],
+                    "nodes": [str(item) for item in nodes] if isinstance(nodes, list) else None,
                     "error": str(nodes_error) if nodes_error else None,
                 },
                 ensure_ascii=False,
@@ -2278,7 +2526,7 @@ def _format_nodes_detail_records(record: dict[str, Any], output_format: str) -> 
         ]
 
     prefix = _nxc_prefix(record)
-    count = len(nodes) if isinstance(nodes, list) else "unknown"
+    count = len(nodes) if isinstance(nodes, list) and not nodes_error else "unknown"
     lines = [f"{prefix} [*] Nodes Enumeration (Count:{count})"]
     if nodes_error:
         lines.append(f"{prefix} <error:{_clip(str(nodes_error), 120)}>")
@@ -2287,7 +2535,7 @@ def _format_nodes_detail_records(record: dict[str, Any], output_format: str) -> 
         for node in nodes:
             lines.append(f"{prefix} {str(node)}")
         return lines
-    lines.append(f"{prefix} <no nodes>")
+    lines.append(f"{prefix} <nodes unavailable>" if nodes is None else f"{prefix} <no nodes>")
     return lines
 
 
@@ -2309,7 +2557,7 @@ def _format_users_detail_records(record: dict[str, Any], output_format: str) -> 
                     "service": "proxmox",
                     "host": record.get("host"),
                     "port": record.get("port"),
-                    "users": [str(item) for item in users] if isinstance(users, list) else [],
+                    "users": [str(item) for item in users] if isinstance(users, list) else None,
                     "error": str(users_error) if users_error else None,
                 },
                 ensure_ascii=False,
@@ -2317,7 +2565,7 @@ def _format_users_detail_records(record: dict[str, Any], output_format: str) -> 
         ]
 
     prefix = _nxc_prefix(record)
-    count = len(users) if isinstance(users, list) else "unknown"
+    count = len(users) if isinstance(users, list) and not users_error else "unknown"
     lines = [f"{prefix} [*] Users Enumeration (Count:{count})"]
     if users_error:
         lines.append(f"{prefix} <error:{_clip(str(users_error), 120)}>")
@@ -2326,7 +2574,7 @@ def _format_users_detail_records(record: dict[str, Any], output_format: str) -> 
         for user in users:
             lines.append(f"{prefix} {str(user)}")
         return lines
-    lines.append(f"{prefix} <no users>")
+    lines.append(f"{prefix} <users unavailable>" if users is None else f"{prefix} <no users>")
     return lines
 
 
@@ -2382,6 +2630,10 @@ def _format_add_user_detail_records(record: dict[str, Any], output_format: str) 
         return [f"{prefix} [+] User {added_user} added with password {added_password} (no ACL grant requested)"]
     if added_user and added_password:
         error_text = _clip(add_user_privileges_error or "failed to grant administrator privileges", 120)
+        if add_user_privileges_granted is None:
+            return [
+                f"{prefix} [!] User {added_user} added with password {added_password}, ACL grant outcome unverified err={error_text}"
+            ]
         return [
             f"{prefix} [!] User {added_user} added with password {added_password}, but privileges were not granted err={error_text}"
         ]
@@ -2392,8 +2644,16 @@ def _format_add_user_detail_records(record: dict[str, Any], output_format: str) 
 def _render_colored_proxmox_line(console: Console, line: str) -> bool:
     def _extra_spans(marker: str, payload: str) -> list[tuple[int, int, str]]:
         spans = discovery_color_spans(marker, payload)
+        if "ACL grant outcome unverified" in payload:
+            start = payload.index("ACL grant outcome unverified")
+            spans.append((0, start - 2, "true_red"))
+            spans.append((start, len(payload), "orange"))
         if marker == "[+]" and payload.startswith("token accepted"):
             spans.append((0, len("token accepted"), "true_red"))
+        if marker == "[+]" and payload.startswith("token valid but insufficient privileges"):
+            spans.append((0, len("token valid"), "true_red"))
+            start = payload.index("insufficient privileges")
+            spans.append((start, start + len("insufficient privileges"), "bright_green"))
         if marker == "[*]" and payload.startswith(("http://", "https://")):
             spans.append((0, len(payload), "orange"))
         if marker == "[*]" and payload.startswith("VM="):
@@ -2532,6 +2792,8 @@ def _call_audit_proxmox_host_with_stage_debug(
     grant_role: str | None = None,
     grant_path: str = "/",
     grant_propagate: bool = True,
+    _global_config_node_selected: bool = False,
+    _global_config_vm_selected: bool = False,
 ) -> dict[str, Any]:
     started = time.monotonic()
     audit_kwargs: dict[str, Any] = {
@@ -2546,6 +2808,15 @@ def _call_audit_proxmox_host_with_stage_debug(
         "on_discovered_url": on_discovered_url if run_deep_checks else None,
         "on_credential_finding": on_credential_finding if run_deep_checks else None,
     }
+    if run_deep_checks:
+        parameters = inspect.signature(_audit_proxmox_host).parameters
+        accepts_keywords = any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())
+        for key, value in (
+            ("_global_config_node_selected", _global_config_node_selected),
+            ("_global_config_vm_selected", _global_config_vm_selected),
+        ):
+            if key in parameters or accepts_keywords:
+                audit_kwargs[key] = value
     if run_deep_checks and grant_role:
         audit_kwargs.update(
             {

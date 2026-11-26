@@ -273,6 +273,14 @@ def _probe_submit(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
         allow_cross_origin_redirects=False,
         preserve_authorization_on_cross_origin=False,
     )
+    if response.error or response.truncated:
+        return {
+            "access": "unverified",
+            "parser_reachable": None,
+            "execution": False,
+            "http_status": response.status,
+            "reason": response.error or "truncated submission probe response",
+        }
     data = json_value(response)
     parser = bool(
         response.status == 400

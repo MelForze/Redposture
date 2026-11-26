@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable, Mapping
 from contextlib import closing
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ...discovery_context import JSONFieldContext
 from ...discovery_frontier import DiscoveryFrontier
@@ -22,6 +22,9 @@ from ...discovery_values import DiskBackedText, iter_json_chunks
 from ...json_stream import JSONPath, JSONScalarStream
 from ...rendering import sanitize_report_line
 from ...secret_detection import fingerprint
+
+if TYPE_CHECKING:
+    from .config_reader import ConfigPayload
 
 
 class FindingIndex:
@@ -79,6 +82,7 @@ class StreamedPayload(bytes):
         self.permissions: dict[str, bool] = {}
         self.bytes_read = 0
         self.partial_reasons: list[str] = []
+        self.catalogue_error: str | None = "catalogue schema not checked"
 
     def ids(self, name: str) -> list[str]:
         return self.names.get(name, [])
@@ -160,18 +164,52 @@ class _ResponseScanner:
         self.pending: list[str] = []
         self.pending_size = 0
         self.large: DiskBackedText | None = None
+        self.catalogue_field = {"/nodes": "node", "/access/users": "userid"}.get(endpoint.split("?", 1)[0])
+        self.catalogue_prefix: JSONPath = ("data",)
+        self.catalogue_array = False
+        self.catalogue_rows = 0
+        self.valid_catalogue_rows = 0
+        self.catalogue_ambiguous = False
         self.contexts = JSONFieldContext(self.inspect, self.payload.partial_reasons.append, deadline=deadline)
         self.decoder = JSONScalarStream(
             self.string,
             on_primitive=self.primitive,
             deadline=deadline,
-            on_container=self.contexts.container,
+            on_container=self.container,
             on_container_end=self.contexts.end,
         )
         self.text_decoder = codecs.getincrementaldecoder("utf-8")("strict")
         self.plain: DiskBackedText | None = None
         self.kind: str | None = None
         self.storage_failed = False
+
+    def catalogue_row(self, path: JSONPath) -> bool:
+        return bool(self.catalogue_field and path and path[:-1] == self.catalogue_prefix and isinstance(path[-1], int))
+
+    def container(self, path: JSONPath, kind: str) -> None:
+        if self.catalogue_field:
+            if path == () and kind == "array":
+                self.catalogue_prefix = ()
+                self.catalogue_array = True
+            elif path == ("data",) and kind == "array":
+                self.catalogue_array = True
+            if self.catalogue_row(path):
+                self.catalogue_rows += 1
+        self.contexts.container(path, kind)
+
+    def validate_catalogue(self, *, complete: bool) -> None:
+        if not self.catalogue_field:
+            return
+        reason = (
+            "incomplete catalogue response"
+            if not complete
+            else "invalid catalogue array or identifiers"
+            if not self.catalogue_array or self.catalogue_rows != self.valid_catalogue_rows or self.catalogue_ambiguous
+            else None
+        )
+        self.payload.catalogue_error = reason
+        if reason:
+            self.payload.partial_reasons.append(reason)
 
     def emit(self, finding: dict[str, Any]) -> None:
         value = finding["sample"]
@@ -200,15 +238,28 @@ class _ResponseScanner:
             return
         full_path = self.path(path)
         parent_path = self.path(path[:-1]) if name is not None else full_path
-        if len(path) == 3 and path[0] == "data" and isinstance(path[1], int) and name in _NAVIGATION:
-            if isinstance(value, (str, int)) and not isinstance(value, bool):
-                text = str(value).strip()
-                if text and self.seen.claim("navigation:" + str(name) + ":" + text):
-                    if str(name) not in self.payload.names:
-                        self.payload.names[str(name)] = SpoolingStrings()
-                    self.payload.names[str(name)].append(text)
-            elif isinstance(value, DiskBackedText):
+        navigation_row = (len(path) == 3 and path[0] == "data" and isinstance(path[1], int)) or (
+            self.catalogue_field and len(path) == 2 and self.catalogue_prefix == () and isinstance(path[0], int)
+        )
+        if navigation_row and name in _NAVIGATION:
+            canonical_name = "userid" if name == "user" and self.catalogue_field == "userid" else str(name)
+            catalogue_identifier = self.catalogue_field == canonical_name
+            if catalogue_identifier and (not isinstance(value, str) or not value.strip()):
                 self.payload.partial_reasons.append("invalid_navigation_identifier")
+            else:
+                if catalogue_identifier:
+                    if self.seen.claim("catalogue-row:" + str(path[-2])):
+                        self.valid_catalogue_rows += 1
+                    else:
+                        self.catalogue_ambiguous = True
+                if isinstance(value, (str, int)) and not isinstance(value, bool):
+                    text = str(value).strip()
+                    if text and self.seen.claim("navigation:" + canonical_name + ":" + text):
+                        if canonical_name not in self.payload.names:
+                            self.payload.names[canonical_name] = SpoolingStrings()
+                        self.payload.names[canonical_name].append(text)
+                elif isinstance(value, DiskBackedText):
+                    self.payload.partial_reasons.append("invalid_navigation_identifier")
         if name in _CAPABILITIES and value not in (False, 0, None):
             self.payload.permissions[str(name)] = True
         if isinstance(value, str) and value in _CAPABILITIES:
@@ -247,6 +298,8 @@ class _ResponseScanner:
         else:
             self.large.append_text(text)
         if final:
+            if self.catalogue_row(path):
+                self.catalogue_rows += 1
             if self.large is not None:
                 self.large.finish()
                 self.contexts.value(path, self.large)
@@ -257,6 +310,8 @@ class _ResponseScanner:
             self.pending_size = 0
 
     def primitive(self, item: tuple[JSONPath, Any]) -> None:
+        if self.catalogue_row(item[0]):
+            self.catalogue_rows += 1
         self.contexts.value(*item)
 
     def feed(self, data: bytes) -> None:
@@ -349,6 +404,7 @@ def stream_proxmox_response(
             deadline=deadline,
             allow_cross_origin_redirects=False,
         )
+        finished = False
         if response.status in {401, 403}:
             scanner.payload.partial_reasons.append("access_denied")
         elif response.error or response.status != 200:
@@ -356,6 +412,7 @@ def stream_proxmox_response(
         elif not failed:
             try:
                 scanner.finish()
+                finished = True
             except (ValueError, UnicodeError):
                 scanner.payload.partial_reasons.append("invalid_json")
             except OSError:
@@ -366,6 +423,10 @@ def stream_proxmox_response(
         except OSError:
             scanner.storage_failed = True
             scanner.payload.partial_reasons.append("storage_failure")
+        if response.status == 200:
+            scanner.validate_catalogue(complete=finished and not scanner.storage_failed)
+        else:
+            scanner.payload.catalogue_error = "; ".join(scanner.payload.partial_reasons) or "catalogue read unavailable"
         result_headers = {str(key).lower(): str(value) for key, value in response.headers.items()}
         if scanner.payload.partial_reasons:
             result_headers["x-redposture-discovery-error"] = "; ".join(scanner.payload.partial_reasons[:4])
@@ -389,7 +450,7 @@ def write_proxmox_views(record: dict[str, Any]) -> str:
             if not record.get("show_" + field):
                 continue
             rows = record.get(field)
-            count = len(rows) if isinstance(rows, list) else "unknown"
+            count = len(rows) if isinstance(rows, list) and not record.get(field + "_error") else "unknown"
             line(f"{prefix} [*] {title} Enumeration (Count:{count})")
             if record.get(field + "_error"):
                 line(f"{prefix} <error:{record[field + '_error']}>")
@@ -397,7 +458,7 @@ def write_proxmox_views(record: dict[str, Any]) -> str:
                 for value in rows:
                     line(f"{prefix} {value}")
             else:
-                line(f"{prefix} <no {field}>")
+                line(f"{prefix} <{field} unavailable>" if rows is None else f"{prefix} <no {field}>")
         if record.get("discover_creds"):
             line(f"{prefix} [*] Discovered Credentials")
             line(f"{prefix} [*] Discovered URL")
@@ -437,3 +498,29 @@ def write_proxmox_views(record: dict[str, Any]) -> str:
         writer.close()
         Path(writer.name).unlink(missing_ok=True)
         raise
+
+
+def stream_proxmox_config_response(
+    pool: Any,
+    url: str,
+    endpoint: str,
+    *,
+    headers: Mapping[str, str],
+    timeout: float,
+    deadline: float,
+    on_finding: Callable[[dict[str, Any]], None] | None = None,
+    cancelled: Callable[[], bool] | None = None,
+) -> tuple[int, ConfigPayload, dict[str, str], str | None]:
+    """Read typed global config rows through the dedicated strict reader."""
+    from .config_reader import stream_proxmox_config_response as read_config
+
+    return read_config(
+        pool,
+        url,
+        endpoint,
+        headers=headers,
+        timeout=timeout,
+        deadline=deadline,
+        on_finding=on_finding,
+        cancelled=cancelled,
+    )

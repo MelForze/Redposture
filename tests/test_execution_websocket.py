@@ -26,7 +26,7 @@ def frame(value, opcode=1, fin=True):
 
 
 @contextmanager
-def server(frames, *, bad_accept=False, tls=None, wait=False):
+def server(frames, *, bad_accept=False, tls=None, wait=False, status=101):
     connected = threading.Event()
     release = threading.Event()
     requests = []
@@ -41,6 +41,9 @@ def server(frames, *, bad_accept=False, tls=None, wait=False):
                     return
                 raw += part
             requests.append(raw.decode())
+            if status != 101:
+                self.request.sendall(f"HTTP/1.1 {status} Denied\r\nContent-Length: 0\r\n\r\n".encode())
+                return
             key = next(
                 row.split(":", 1)[1].strip()
                 for row in raw.decode().splitlines()
@@ -119,6 +122,19 @@ def test_bad_handshake_never_sends_command():
             with pytest.raises(ConnectionError, match="upgrade"):
                 with WebSocket(pool, url, headers={}, timeout=1, max_bytes=1024):
                     pytest.fail("must not execute after invalid upgrade")
+            assert not pool._connections
+        assert len(requests) == 1
+
+
+@pytest.mark.parametrize("status", [401, 403, 429])
+def test_handshake_rejection_has_a_machine_readable_status(status):
+    with server([], status=status) as (url, _, requests):
+        with closing(HttpSessionPool(timeout=1)) as pool:
+            with pytest.raises(ConnectionError) as error:
+                with WebSocket(pool, url, headers={}, timeout=1, max_bytes=1024):
+                    pytest.fail("must not execute after rejection")
+            assert error.value.http_status == status
+            assert f"HTTP {status}" in str(error.value)
             assert not pool._connections
         assert len(requests) == 1
 

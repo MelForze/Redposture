@@ -50,11 +50,16 @@ def test_keycloak_token_verdict_requires_identity_or_explicit_rejection(
 ) -> None:
     monkeypatch.setattr(keycloak_actions, "_client", lambda _ctx: object())
 
-    def fake_get(_client: object, url: str, _token: str) -> HttpResponse:
+    def fake_get(_client: object, url: str, _token: str | None) -> HttpResponse:
+        if _token is None:
+            return HttpResponse(401, b"{}", {"WWW-Authenticate": 'Bearer realm="master"'})
         position = 0 if url.endswith("/admin/serverinfo") else 1 if url.endswith("/admin/realms") else 2
         status = statuses[position]
         body = b'{"sub":"test-user"}' if position == 2 and status == 200 else b'{"error":"denied"}'
-        return HttpResponse(status, body, {"Content-Type": "application/json"})
+        headers = {"Content-Type": "application/json"}
+        if status == 401:
+            headers["WWW-Authenticate"] = 'Bearer realm="master", error="invalid_token"'
+        return HttpResponse(status, body, headers)
 
     monkeypatch.setattr(keycloak_actions, "_get", fake_get)
     context = SimpleNamespace(args=SimpleNamespace(_keycloak_token=None), credential=SimpleNamespace(token="candidate"))
@@ -215,6 +220,11 @@ class _KeycloakHandler(BaseHTTPRequestHandler):
         body = json.dumps(payload).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
+        if code == 401:
+            challenge = 'Bearer realm="master"'
+            if self.headers.get("Authorization"):
+                challenge += ', error="invalid_token"'
+            self.send_header("WWW-Authenticate", challenge)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)

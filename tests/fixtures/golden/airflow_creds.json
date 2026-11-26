@@ -109,8 +109,12 @@
       "dag_sources_scanned": 1,
       "dags_scanned": 1,
       "emitted_fingerprints": [],
-      "errors": [],
-      "finding_count": 4,
+      "errors": [
+        {
+          "reason": "server_config:http_403"
+        }
+      ],
+      "finding_count": 3,
       "findings": [
         {
           "confidence": "high",
@@ -162,6 +166,8 @@
           "confidence": "high",
           "dag_id": "redposture_discovery",
           "detectors": [
+            "credential_pair",
+            "sensitive_field",
             "stripe_key_format"
           ],
           "fingerprint": "<DOCKER_ID>",
@@ -191,36 +197,16 @@
           "source_kind": "dag_source",
           "type": "stripe_key",
           "value": "sk_live_RedpostureTaskLogD4w6kP8"
-        },
-        {
-          "confidence": "high",
-          "dag_id": "redposture_discovery",
-          "detectors": [
-            "credential_pair",
-            "sensitive_field"
-          ],
-          "fingerprint": "<DOCKER_ID>",
-          "locations": [
-            {
-              "dag_id": "redposture_discovery",
-              "object": "dag_source:redposture_discovery",
-              "object_path": "$",
-              "place": "dag_source:redposture_discovery$",
-              "source_kind": "dag_source"
-            }
-          ],
-          "object_path": "$",
-          "occurrence_count": 1,
-          "place": "dag_source:redposture_discovery$",
-          "source_kind": "dag_source",
-          "type": "api_key",
-          "value": "sk_live_RedpostureTaskLogD4w6kP8\")"
         }
       ],
       "log_bytes_scanned": 75,
       "logs_scanned": 1,
-      "partial_reasons": [],
+      "partial_reasons": [
+        "server_config:http_403"
+      ],
       "runs_scanned": 1,
+      "server_config_bytes_scanned": 0,
+      "server_config_options_scanned": 0,
       "sources": [
         {
           "complete": true,
@@ -291,9 +277,19 @@
           "requested": 1,
           "scope": "selected_complete_content_reads",
           "unsupported": false
+        },
+        {
+          "complete": false,
+          "denied": 1,
+          "id": "airflow.server_config",
+          "implemented": true,
+          "read": 0,
+          "requested": 1,
+          "scope": "selected_complete_content_reads",
+          "unsupported": false
         }
       ],
-      "status": "complete",
+      "status": "partial",
       "task_instances_seen": 1,
       "variable_bytes_scanned": 80,
       "variable_keys": [

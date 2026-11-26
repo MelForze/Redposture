@@ -66,7 +66,9 @@ def detect_sync(ctx: Any) -> AuditRecord:
     )
 
 
-async def _anonymous_data(client: Any, names: list[str] | None, database: str | None) -> dict[str, Any]:
+async def _anonymous_data(
+    client: Any, names: list[str] | None, database: str | None, *, database_error: str | None = None
+) -> dict[str, Any]:
     # The empty collector is pure. An explicit database historically still walks
     # collections/counts during detection, despite all show/dump flags being off.
     # Preserve these existing requests with native awaits and the same outcomes.
@@ -83,17 +85,20 @@ async def _anonymous_data(client: Any, names: list[str] | None, database: str | 
         dump_limit=None,
         query_filter=None,
         projection=None,
+        database_error=database_error,
     )
     if not database:
         return data
-    outcomes: dict[str, list[bool]] = {"can_list_collections": [], "can_read_documents": []}
+    outcomes: dict[str, list[bool | None]] = {"can_list_collections": [], "can_count_documents": []}
     errors: list[str] = []
 
     def note(
-        capability: str, ok: bool, operation: str, collection: str | None = None, error: str | None = None
+        capability: str, ok: bool | None, operation: str, collection: str | None = None, error: str | None = None
     ) -> None:
         outcomes[capability].append(ok)
-        row: dict[str, Any] = {"operation": operation, "ok": ok, "database": database}
+        row: dict[str, Any] = {"operation": operation, "ok": ok is True, "database": database}
+        if ok is None:
+            row["access_state"] = "unknown"
         if collection is not None:
             row["collection"] = collection
         if error:
@@ -108,38 +113,34 @@ async def _anonymous_data(client: Any, names: list[str] | None, database: str | 
     except Exception as exc:
         reraise_fallback(exc)
         collections = []
-        note("can_list_collections", False, "list_collections", error=client_helpers.normalize_mongodb_error(exc))
+        error = client_helpers.normalize_mongodb_error(exc)
+        note("can_list_collections", actions._metadata_failure_evidence(exc, error), "list_collections", error=error)
     for collection in collections:
         try:
             count = await client.count_documents(database, collection)
             if count is not None:
-                note("can_read_documents", True, "count_documents", collection)
+                note("can_count_documents", True, "count_documents", collection)
         except Exception as exc:
             reraise_fallback(exc)
+            error = client_helpers.normalize_mongodb_error(exc)
             note(
-                "can_read_documents", False, "count_documents", collection, client_helpers.normalize_mongodb_error(exc)
+                "can_count_documents",
+                actions._metadata_failure_evidence(exc, error),
+                "count_documents",
+                collection,
+                error,
             )
-    for capability, values in outcomes.items():
-        if not values:
-            continue
-        successes = sum(values)
-        failures = len(values) - successes
-        data["capabilities"][capability] = successes > 0
-        data["capability_coverage"][capability] = {
-            "state": "partial" if successes and failures else "allowed" if successes else "denied",
-            "successes": successes,
-            "failures": failures,
-        }
-    coverage = data["capability_coverage"].values()
-    data["partial"] = (
-        sum(row["successes"] for row in coverage) > 0
-        and sum(row["failures"] for row in data["capability_coverage"].values()) > 0
+    data["capability_coverage"], data["partial"] = actions._summarize_capability_outcomes(
+        outcomes, data["capabilities"]
     )
     data["query_error"] = "; ".join(errors) if errors else None
     return data
 
 
 def _finish(ctx: Any, payload: dict[str, Any], cfg: AuditConfig, started: float) -> AuditRecord:
+    actions._emit_mongodb_error_detail(
+        payload, debug=cfg.debug, debug_emit=ctx.debug_emit, cancelled=getattr(ctx, "cancelled", None)
+    )
     status = str(payload.get("status") or "fail")
     detected = bool(payload.get("is_mongodb"))
     elapsed = int((time.monotonic() - started) * 1000)
@@ -216,6 +217,7 @@ async def detect(ctx: Any, _http: Any) -> AuditRecord:
     )
     stage_started = time.monotonic()
     last_error = None
+    last_error_detail = None
     for attempt in range(max(1, cfg.retries + 1)):
         started = time.monotonic()
         client = None
@@ -242,14 +244,11 @@ async def detect(ctx: Any, _http: Any) -> AuditRecord:
             except Exception as exc:
                 reraise_fallback(exc)
                 names = None
-                error = (
-                    "authentication required"
-                    if client_helpers.is_auth_error(exc)
-                    else client_helpers.normalize_mongodb_error(exc)
-                )
-            required = names is None and error == "authentication required"
+                error = actions._database_listing_error(exc)
+            access = actions._database_listing_access(names, error)
+            required = None if access is None else not access
             status = "open_no_auth" if names is not None else "auth_required" if required else "fail"
-            data = await _anonymous_data(client, names, database)
+            data = await _anonymous_data(client, names, database, database_error=error)
             payload = {
                 **template,
                 **data,
@@ -257,6 +256,7 @@ async def detect(ctx: Any, _http: Any) -> AuditRecord:
                 "is_mongodb": True,
                 "status": status,
                 "auth_required": required,
+                "auth_required_error": error if required is None else None,
                 "server_version": version,
                 "hello": hello,
                 "elapsed_ms": int((time.monotonic() - started) * 1000),
@@ -267,6 +267,7 @@ async def detect(ctx: Any, _http: Any) -> AuditRecord:
             raise
         except (client_helpers.MongoNotMongoError, client_helpers.MongoDependencyError) as exc:
             last_error = client_helpers.normalize_mongodb_error(exc)
+            last_error_detail = str(exc)
             break
         except Exception as exc:
             reraise_fallback(exc)
@@ -300,6 +301,7 @@ async def detect(ctx: Any, _http: Any) -> AuditRecord:
                     }
                     return _finish(ctx, payload, cfg, stage_started)
             last_error = client_helpers.normalize_mongodb_error(exc)
+            last_error_detail = str(exc)
             if attempt < max(1, cfg.retries + 1) - 1:
                 from ...detect_backoff import detect_backoff
 
@@ -318,6 +320,7 @@ async def detect(ctx: Any, _http: Any) -> AuditRecord:
             "status": "fail",
             "is_mongodb": False,
             "error": last_error or "connection failed",
+            "error_detail": last_error_detail,
         },
         cfg,
         stage_started,

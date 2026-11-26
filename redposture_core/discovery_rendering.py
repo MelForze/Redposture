@@ -221,6 +221,7 @@ def discovery_color_spans(_marker: str, payload: str) -> list[tuple[int, int, st
             status_color = {
                 "complete": "bright_green",
                 "partial": "orange",
+                "unavailable": "orange",
                 "running": "cyan",
             }.get(status, "true_red")
             spans.append((status_match.start(), status_match.end(), status_color))

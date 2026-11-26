@@ -68,6 +68,11 @@ def test_redis_exact_proof_and_same_socket(ping_reply, info_reply, status, ident
                     await command(reader)
                     writer.write(info_reply)
                     await writer.drain()
+                if status == "open_no_auth":
+                    await command(reader)
+                    assert requests[-1] == [b"DBSIZE"]
+                    writer.write(b":7\r\n")
+                    await writer.drain()
                 if status != "fail":
                     await command(reader)
                     writer.write(b"+PONG\r\n")
@@ -90,6 +95,8 @@ def test_redis_exact_proof_and_same_socket(ping_reply, info_reply, status, ident
             record = await async_detect.detect(ctx, None)
             assert record.status == status
             assert state.implementation == identity
+            if status == "open_no_auth":
+                assert record.extra["key_count"] == 7
             if status != "fail":
                 assert state.sock.gettimeout() == 1
                 # Synchronous ownership is checked without blocking the peer's event loop.
@@ -103,5 +110,6 @@ def test_redis_exact_proof_and_same_socket(ping_reply, info_reply, status, ident
         assert connected == 1
         assert requests[0] == [b"PING"]
         assert [b"INFO", b"SERVER"] in requests if info_reply else len(requests) == 2
+        assert requests.count([b"DBSIZE"]) == (1 if status == "open_no_auth" else 0)
 
     asyncio.run(run())

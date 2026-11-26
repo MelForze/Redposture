@@ -59,6 +59,50 @@ def test_listener_and_driver_target_evidence(monkeypatch):
     assert cached["service"] == "XE"
 
 
+@pytest.mark.parametrize(
+    "protocol,wallet,fingerprint,expected_calls",
+    [
+        ("tcp", None, False, ["fingerprint"]),
+        ("tcp", None, True, ["fingerprint", "full_probe"]),
+        ("tcps", "qa-wallet", False, ["full_probe"]),
+    ],
+)
+def test_status_failed_async_descriptor_requires_bounded_tns_proof(
+    monkeypatch, protocol, wallet, fingerprint, expected_calls
+):
+    calls = []
+
+    async def listener(*_args, **_kwargs):
+        return {"ok": False, "text": "", "error": "unavailable"}
+
+    async def proof(*_args, **kwargs):
+        assert kwargs["service"] == "XE"
+        assert kwargs["protocol"] == protocol
+        calls.append("fingerprint")
+        return fingerprint
+
+    async def targets(*_args, **_kwargs):
+        calls.append("full_probe")
+        return [
+            {
+                "protocol": protocol,
+                "service": "XE",
+                "sid": None,
+                "status": "available",
+                "exists": True,
+                "auth_required": True,
+                "error": "ORA-01017",
+            }
+        ]
+
+    monkeypatch.setattr(async_detect, "listener_command", listener)
+    monkeypatch.setattr(async_detect, "service_fingerprint", proof, raising=False)
+    monkeypatch.setattr(async_detect, "probe_targets", targets)
+    record = asyncio.run(async_detect.detect(ctx(service="XE", protocol=protocol, wallet=wallet), None))
+    assert calls == expected_calls
+    assert record.extra["is_oracle"] is ("full_probe" in expected_calls)
+
+
 def test_thick_mode_requests_full_legacy(monkeypatch):
     monkeypatch.setattr(
         async_detect.client_helpers,
@@ -81,6 +125,12 @@ def test_thick_mode_requests_full_legacy(monkeypatch):
                 insecure=True,
             )
         )
+
+
+def test_overridden_sync_descriptor_proof_requests_sync_fallback(monkeypatch):
+    monkeypatch.setattr(async_detect.actions, "tns_service_fingerprint", lambda *_args, **_kwargs: True)
+    with pytest.raises(AsyncHttpFallback, match="legacy verification"):
+        asyncio.run(async_detect.detect(SimpleNamespace(), None))
 
 
 def test_spec_registers_matching_sync_hook():

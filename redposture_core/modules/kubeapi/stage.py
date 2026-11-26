@@ -96,6 +96,7 @@ def build_kubeapi_spec(args: Any) -> ModuleAuditSpec:
     def _deep_gate(record: AuditRecord) -> tuple[bool, str]:
         status = str(record.status or "unknown")
         allowed = {
+            "custom_header_access",
             "open_no_auth",
             "anonymous_limited",
             "auth_valid",
@@ -130,6 +131,13 @@ def build_kubeapi_spec(args: Any) -> ModuleAuditSpec:
         is_detected=lambda record: record.extra.get("is_kubeapi") is True,
         deep_gate=_deep_gate,
         credential_gate=_credential_gate,
+        credential_attempt_detail_fields=(
+            "token",
+            "auth_valid",
+            "auth_verified_identity",
+            "auth_observed_identity",
+            "auth_verification_method",
+        ),
         # E3 opt-in: kubeapi anon-open (system:anonymous binding, common on
         # dev/testing clusters) is confirmed by the detect probe.
         keep_anonymous_open_no_auth=True,

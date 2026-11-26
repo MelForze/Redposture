@@ -175,12 +175,17 @@ def test_another_credential_endpoint_or_generation_cannot_reuse_evidence(monkeyp
     ctx = case.ctx(password="second" if change == "password" else "correct")
     if change == "username":
         ctx.credential = AuditCredentialRun(username="other", password="second", source="provided")
+    if change == "generation":
+        ctx.lifecycle_state = actions.AirflowLifecycleState(SimpleNamespace(timeout=1, retries=0), "qa.local", 8080)
+        ctx.lifecycle_state.bearer_tokens[("reader", "correct")] = "selected-v2-token"
     monkeypatch.setattr(actions, "_client_for", case.factory)
     result = actions.capabilities_record(
         ctx,
         {"api_generation": "v2" if change == "generation" else "v1", "credential_state": "valid"},
         auth_evidence=proof.resource_evidence,
     )
+    if change == "generation":
+        ctx.lifecycle_state.close()
     assert len(case.calls) == 3
     assert any("dags?limit=1" in call[0] for call in case.calls)
     assert result["authenticated_dags_count"] == (None if change == "generation" else 7)

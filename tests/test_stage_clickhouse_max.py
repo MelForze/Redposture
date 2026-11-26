@@ -12,6 +12,7 @@ import pytest
 from redposture_core import stage_clickhouse as clickhouse_stage
 from redposture_core.audit_models import AuditRecord
 from tests.stage_runtime_helpers import patch_module_host_stage_for_test
+from tests.state_evidence_helpers import clickhouse_probe_rows
 
 
 class _DummyClient:
@@ -351,7 +352,7 @@ def test_protocol_attempt_order_variants() -> None:
 
 
 def test_query_rows_native_success() -> None:
-    session = _session(protocol="native", client=_DummyClient(rows=[(1, "a"), 2]))
+    session = _session(protocol="native", client=_DummyClient(rows=[(1, "a"), (2,)]))
     rows, err = clickhouse_stage._query_rows(session, "SELECT 1")
     assert err is None
     assert rows == [[1, "a"], [2]]
@@ -364,8 +365,8 @@ def test_query_rows_http_success_with_none_result_rows() -> None:
 
     session = _session(protocol="http", client=_HttpClient())
     rows, err = clickhouse_stage._query_rows(session, "SELECT 1")
-    assert err is None
-    assert rows == []
+    assert err == "invalid query result matrix"
+    assert rows is None
 
 
 def test_query_rows_handles_driver_exception() -> None:
@@ -381,9 +382,13 @@ def test_query_database_names_and_readable_tables(monkeypatch: pytest.MonkeyPatc
     assert err is None
     assert names == ["a", "b"]
 
-    monkeypatch.setattr(clickhouse_stage, "_query_rows", lambda *_args, **_kwargs: ([["db", "t"], ["db"]], None))
+    monkeypatch.setattr(
+        clickhouse_stage,
+        "_query_rows",
+        lambda _session, query: ([[1]], None) if query.startswith("CHECK GRANT") else ([["db", "t"], ["db"]], None),
+    )
     tables, err2 = clickhouse_stage._query_readable_tables(_session())
-    assert err2 is None
+    assert err2 == "invalid table catalogue row"
     assert tables == ["db.t"]
 
 
@@ -418,10 +423,12 @@ def test_query_table_rows_serializes_datetime_without_crash(monkeypatch: pytest.
 
 
 def test_query_show_grants_joins_columns(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(clickhouse_stage, "_query_rows", lambda *_args, **_kwargs: ([["GRANT", "SELECT", None]], None))
+    monkeypatch.setattr(clickhouse_stage, "_query_rows", lambda *_args, **_kwargs: ([["GRANT SELECT"]], None))
     grants, err = clickhouse_stage._query_show_grants(_session())
     assert err is None
     assert grants == ["GRANT SELECT"]
+    monkeypatch.setattr(clickhouse_stage, "_query_rows", lambda *_args, **_kwargs: ([["GRANT", "SELECT", None]], None))
+    assert clickhouse_stage._query_show_grants(_session()) == (None, "invalid SHOW GRANTS row")
 
 
 def test_collect_capabilities_from_grants(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -433,6 +440,11 @@ def test_collect_capabilities_from_grants(monkeypatch: pytest.MonkeyPatch) -> No
             ["GRANT SELECT ON *.*", "GRANT CREATE ON *.*", "GRANT ACCESS MANAGEMENT ON *.*"],
             None,
         ),
+    )
+    monkeypatch.setattr(
+        clickhouse_stage,
+        "_query_rows",
+        lambda _session, sql: (clickhouse_probe_rows(sql) if "executable(" in sql else [], None),
     )
     read, execute, admin, db_count, db_names, err = clickhouse_stage._collect_capabilities(_session())
     assert (read, execute, admin, db_count, db_names, err) == (True, True, True, 1, ["default"], None)
@@ -450,7 +462,7 @@ def test_collect_capabilities_upgrades_read_when_probe_succeeds(
         if query == "SELECT name FROM system.tables LIMIT 1":
             return [["events"]], None
         if query.startswith("SELECT output FROM executable("):
-            return [], None
+            return clickhouse_probe_rows(query), None
         raise AssertionError(f"unexpected query: {query}")
 
     monkeypatch.setattr(clickhouse_stage, "_query_rows", fake_query_rows)
@@ -481,7 +493,14 @@ def test_collect_capabilities_probe_fallback(
 ) -> None:
     monkeypatch.setattr(clickhouse_stage, "_query_database_names", lambda *_args, **_kwargs: (None, "db error"))
     monkeypatch.setattr(clickhouse_stage, "_query_show_grants", lambda *_args, **_kwargs: (None, "grants error"))
-    monkeypatch.setattr(clickhouse_stage, "_query_rows", lambda *_args, **_kwargs: ([], probe_error))
+    monkeypatch.setattr(
+        clickhouse_stage,
+        "_query_rows",
+        lambda _session, sql: (
+            clickhouse_probe_rows(sql) if probe_error is None and "executable(" in sql else [],
+            probe_error,
+        ),
+    )
     read, execute, admin, db_count, db_names, err = clickhouse_stage._collect_capabilities(_session())
     assert read is expected_read
     assert execute is expected_execute

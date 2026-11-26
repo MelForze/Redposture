@@ -269,10 +269,11 @@ def test_elastic_credential_gate_requires_explicit_identity_verification() -> No
     assert _elastic_credential_gate(credential, verified)[0] is True
 
 
-def test_elastic_structured_output_redacts_top_level_secrets() -> None:
+def test_elastic_structured_output_preserves_input_pairs_but_hides_reflected_token() -> None:
     spec = build_elastic_spec(SimpleNamespace())
 
-    assert set(spec.structured_output_redact_fields) == {"api_token", "provided_password"}
+    assert set(spec.structured_output_redact_fields) == {"api_token"}
+    assert "provided_password" not in spec.structured_output_redact_fields
 
 
 def test_default_runtime_does_not_add_attempt_history_after_late_success() -> None:

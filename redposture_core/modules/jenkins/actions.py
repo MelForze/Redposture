@@ -7,6 +7,7 @@ import json
 import re
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import closing
 from dataclasses import replace
@@ -28,7 +29,11 @@ from ...discovery_frontier import DiscoveryFrontier
 from ...discovery_sources import SourceManifest
 from ...discovery_spool import SpoolingFindings, SpoolingRecords
 from ...html_fingerprint import markup_evidence
+from ...http_headers import http_auth_header_context, merge_custom_http_headers
 from ...storage_discovery import DiscoveryCollector
+from .completed_discovery import Collector as CheckpointCollector
+from .completed_discovery import build_collector
+from .discover_agents import discover_agent_configs
 
 _VERSION = re.compile(r"^\d+\.\d+(?:\.\d+)?$")
 _MAX_JOBS = 200
@@ -54,6 +59,7 @@ class JenkinsLifecycleState(HttpLifecycleState):
         pool = self.http
         return (
             base,
+            tuple(sorted(merge_custom_http_headers({}).items())),
             pool,
             *(
                 (getattr(pool, key, None))
@@ -65,7 +71,8 @@ class JenkinsLifecycleState(HttpLifecycleState):
         # These are memo limits, never response-reading limits. A larger or
         # ambiguous control is fetched normally during credential verification.
         usable = (
-            not response.error
+            not http_auth_header_context().custom_header_names
+            and not response.error
             and not response.truncated
             and len(response.body) <= 16_384
             and sum(len(key) + len(value) for key, value in response.headers.items()) <= 8192
@@ -136,7 +143,10 @@ def _jenkins_api(value: dict[str, Any] | None) -> bool:
     klass = value.get("_class")
     jobs = value.get("jobs")
     return (
-        isinstance(klass, str) and klass in {"hudson.model.Hudson", "jenkins.model.Jenkins"} and isinstance(jobs, list)
+        isinstance(klass, str)
+        and klass in {"hudson.model.Hudson", "jenkins.model.Jenkins"}
+        and isinstance(jobs, list)
+        and _entries(value, "jobs") is not None
     )
 
 
@@ -145,7 +155,9 @@ def _whoami(value: dict[str, Any] | None) -> bool:
         value is not None
         and type(value.get("authenticated")) is bool
         and isinstance(value.get("name"), str)
+        and bool(value["name"].strip())
         and isinstance(value.get("authorities"), list)
+        and all(isinstance(authority, str) for authority in value["authorities"])
     )
 
 
@@ -289,8 +301,11 @@ def detect_requests(ctx: Any) -> DetectionRequests:
         signals.extend(current)
         probable |= bool(current)
         if (api_ok and (version or who_ok or login_ok)) or (who_ok and login_ok) or (version and login_ok):
-            anonymous_access = api_ok
-            auth_required = False if anonymous_access else True if api.status in {401, 403} else None
+            header_context = _jenkins_header_context()
+            anonymous_access = api_ok and header_context is None
+            auth_required = (
+                None if header_context else False if anonymous_access else True if _complete_denial(api) else None
+            )
             confirmed_base = _confirmed_base(base, api, who, login, api_ok=api_ok, who_ok=who_ok, login_ok=login_ok)
             state = getattr(ctx, "lifecycle_state", None)
             if isinstance(state, JenkinsLifecycleState) and who is not None:
@@ -304,7 +319,18 @@ def detect_requests(ctx: Any) -> DetectionRequests:
                 "detection_status": "confirmed",
                 "detection_signals": list(dict.fromkeys(signals)),
                 "auth_required": auth_required,
-                "anonymous_jobs_access": False if api.status in {401, 403} else True if anonymous_access else None,
+                "anonymous_jobs_access": None
+                if header_context
+                else False
+                if _complete_denial(api)
+                else True
+                if anonymous_access
+                else None,
+                **(
+                    {"http_auth_context": header_context, "request_capabilities": {"jobs": _jobs_observation(api)}}
+                    if header_context
+                    else {}
+                ),
                 "version": version,
                 "api_endpoint": confirmed_base,
             }
@@ -331,6 +357,60 @@ def detect_requests(ctx: Any) -> DetectionRequests:
 _SYNC_DETECT_RECORD = detect_record
 
 
+def _jenkins_header_context(basic: str | None = None) -> dict[str, Any] | None:
+    context = http_auth_header_context({"Authorization": basic} if basic else None)
+    if not context.custom_header_names:
+        return None
+    return {
+        "source": "custom_headers",
+        "custom_header_names": list(context.custom_header_names),
+        "replaced_header_names": list(context.replaced_header_names),
+        "matches_intended_credentials": context.matches_intended_credentials,
+    }
+
+
+def _jobs_observation(response: HttpResponse) -> dict[str, Any]:
+    rows, partial = _collection_rows(_json_object(response), "jobs")
+    return {
+        "access": "allowed" if rows is not None else "denied" if _complete_denial(response) else "unknown",
+        "count": len(rows) if rows is not None else None,
+        "http_status": response.status,
+        "partial": partial,
+        "error_detail": _response_detail(response) if rows is None or partial else None,
+    }
+
+
+def _complete_denial(response: HttpResponse) -> bool:
+    return response.status in {401, 403} and not response.error and not response.truncated
+
+
+def _response_detail(response: HttpResponse) -> str:
+    return "; ".join(
+        str(value)
+        for value in (
+            response.error,
+            "response truncated" if response.truncated else None,
+            f"HTTP {response.status}",
+            _header(response, "WWW-Authenticate"),
+            response.text,
+        )
+        if value
+    )
+
+
+def _native_basic_rejection(response: HttpResponse) -> bool:
+    return (
+        response.status == 401
+        and _complete_denial(response)
+        and re.search(
+            r'(?:^|,)\s*Basic\s+realm\s*=\s*"Jenkins"(?:\s*,|\s*$)',
+            _header(response, "WWW-Authenticate"),
+            re.I,
+        )
+        is not None
+    )
+
+
 def auth_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
     result = dict(prior)
     credential = getattr(ctx, "credential", None)
@@ -340,7 +420,20 @@ def auth_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
         return result
     base = str(prior.get("api_endpoint") or "")
     client = _client(ctx)
-    identity = _get(client, base, "/whoAmI/api/json", _basic(username, secret))
+    basic = _basic(username, secret)
+    header_context = _jenkins_header_context(basic)
+    for field in (
+        "observed_identity",
+        "authenticated_identity",
+        "credential_jobs_access",
+        "credential_jobs_count",
+        "credential_jobs_partial",
+        "credential_jobs_error_detail",
+        "credential_stop_reason",
+        "credential_control",
+    ):
+        result.pop(field, None)
+    identity = _get(client, base, "/whoAmI/api/json", basic)
     evidence = identity
     safety_reason = _auth_stop_reason(identity)
     data = _json_object(identity)
@@ -348,7 +441,7 @@ def auth_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
         _whoami(data) and data is not None and data.get("authenticated") is True and data.get("name") != "anonymous"
     )
     verified = False
-    if identity_observed and data is not None and not safety_reason:
+    if identity_observed and data is not None and not safety_reason and header_context is None:
         state = getattr(ctx, "lifecycle_state", None)
         anonymous = state.anonymous_control(base) if isinstance(state, JenkinsLifecycleState) else None
         if anonymous is None:
@@ -359,12 +452,30 @@ def auth_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
             evidence = anonymous
             safety_reason = _auth_stop_reason(anonymous)
         anonymous_data = _json_object(anonymous)
-        verified = anonymous.status in {401, 403} or (
+        verified = _complete_denial(anonymous) or (
             _whoami(anonymous_data)
             and anonymous_data is not None
             and (anonymous_data.get("authenticated") is False or anonymous_data.get("name") != data.get("name"))
         )
-    rejected = identity.status == 401 and not safety_reason and not identity.error
+        if not verified:
+            evidence = anonymous
+        if verified and not safety_reason:
+            control = _get(client, base, "/whoAmI/api/json", _basic(username, "redposture-control-" + uuid.uuid4().hex))
+            control_data = _json_object(control)
+            result["credential_control"] = {
+                "http_status": control.status,
+                "error_detail": _response_detail(control),
+                "authenticated": control_data.get("authenticated")
+                if _whoami(control_data) and control_data is not None
+                else None,
+            }
+            safety_reason = _auth_stop_reason(control)
+            verified = _complete_denial(control) or (
+                _whoami(control_data) and control_data is not None and control_data.get("authenticated") is False
+            )
+            if not verified or safety_reason:
+                evidence = control
+    rejected = _native_basic_rejection(identity) and not safety_reason and header_context is None
     verified = verified and not safety_reason
     result["credential_state"] = "valid" if verified else "invalid" if rejected else "unknown"
     result["provided_credentials_ok"] = True if verified else False if rejected else None
@@ -375,10 +486,12 @@ def auth_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
         if rejected
         else safety_reason
         if safety_reason
+        else "detected"
+        if header_context
         else "auth_required"
     )
     result["auth_http_status"] = evidence.status
-    result["auth_error_detail"] = evidence.error
+    result["auth_error_detail"] = None if verified else _response_detail(evidence)
     result["auth_response_body"] = evidence.text
     result["auth_retry_after"] = _header(evidence, "Retry-After") or None
     if safety_reason:
@@ -387,7 +500,7 @@ def auth_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
     result["credential_password"] = secret
     result["credential_source"] = getattr(credential, "source", "provided")
     if identity_observed and data is not None:
-        result["authenticated_identity"] = data["name"]
+        result["authenticated_identity" if verified else "observed_identity"] = data["name"]
     result["credential_verification_reason"] = (
         "Jenkins whoAmI authenticated identity"
         if verified
@@ -396,12 +509,25 @@ def auth_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
         else f"{safety_reason}: HTTP {evidence.status}"
         + (f"; Retry-After={result['auth_retry_after']}" if result["auth_retry_after"] else "")
         if safety_reason
-        else evidence.error
-        if evidence.error
-        else "observed identity does not establish credential-specific access"
-        if identity_observed
-        else "identity unavailable or Basic authentication not supported"
+        else (
+            "observed identity does not establish credential-specific access; "
+            if identity_observed
+            else "identity unavailable or native Basic rejection not established; "
+        )
+        + _response_detail(evidence)
     )
+    if header_context is not None:
+        result["http_auth_context"] = header_context
+        result["auth_required"] = None
+        result["anonymous_jobs_access"] = None
+        result.pop("credential_jobs_access", None)
+        result.pop("credential_jobs_count", None)
+        reason = "Fixed custom authentication headers prevent an independent Basic credential control"
+        detail = evidence.error or evidence.text
+        result["credential_verification_reason"] = reason
+        result["auth_error_detail"] = f"{reason}; whoAmI HTTP {evidence.status}; {detail}"
+        jobs_response = identity if safety_reason else _get(client, base, "/api/json?tree=jobs[name]", basic)
+        result["request_capabilities"] = {"jobs": _jobs_observation(jobs_response)}
     if verified:
         if not result.get("version") and _VERSION.fullmatch(version := _header(identity, "X-Jenkins")):
             result["version"] = version
@@ -412,12 +538,12 @@ def auth_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
             result["auth_retry_after"] = _header(jobs_response, "Retry-After") or None
             result["auth_error_detail"] = jobs_response.error
             result["auth_response_body"] = jobs_response.text
-        jobs = _entries(_json_object(jobs_response), "jobs")
-        result["credential_jobs_access"] = (
-            "allowed" if jobs is not None else "denied" if jobs_response.status in {401, 403} else "unknown"
-        )
-        if jobs is not None:
-            result["credential_jobs_count"] = len(jobs)
+        jobs = _jobs_observation(jobs_response)
+        result["credential_jobs_access"] = jobs["access"]
+        result["credential_jobs_partial"] = jobs["partial"]
+        result["credential_jobs_error_detail"] = jobs["error_detail"]
+        if jobs["count"] is not None:
+            result["credential_jobs_count"] = jobs["count"]
     return result
 
 
@@ -425,6 +551,10 @@ def _auth_stop_reason(response: HttpResponse) -> str | None:
     """Recognize explicit throttling/lockout evidence before judging a pair."""
     if response.status == 429:
         return "rate_limited"
+    if response.status == 200 and not response.error and not response.truncated:
+        data = _json_object(response)
+        if _whoami(data) or _collection_rows(data, "jobs")[0] is not None:
+            return None
     message = (str(response.error or "") + " " + response.text).lower()
     if any(
         marker in message
@@ -449,10 +579,31 @@ def _limit(value: Any, default: int, cap: int) -> int:
 
 
 def _entries(data: dict[str, Any] | None, key: str) -> list[dict[str, Any]] | None:
+    rows, partial = _collection_rows(data, key)
+    return rows if not partial else None
+
+
+def _valid_entry(item: Any, key: str) -> bool:
+    if not isinstance(item, dict):
+        return False
+    field = {"jobs": "name", "plugins": "shortName", "computer": "displayName"}.get(key)
+    if field is not None:
+        return isinstance(item.get(field), str) and bool(item[field].strip())
+    if key in {"items", "builds"}:
+        value = item.get("id" if key == "items" else "number")
+        return type(value) is int and value >= 0
+    if key == "artifacts":
+        return all(isinstance(item.get(field), str) and bool(item[field]) for field in ("fileName", "relativePath"))
+    return True
+
+
+def _collection_rows(data: dict[str, Any] | None, key: str) -> tuple[list[dict[str, Any]] | None, bool]:
     items = data.get(key) if data is not None else None
     if not isinstance(items, list):
-        return None
-    return [item for item in items if isinstance(item, dict)]
+        return None, False
+    valid = [item for item in items if _valid_entry(item, key)]
+    partial = len(valid) != len(items)
+    return (valid if valid or not items else None), partial
 
 
 def _discovery_jobs(
@@ -464,7 +615,9 @@ def _discovery_jobs(
 ) -> tuple[list[dict[str, Any]] | None, HttpResponse | None]:
     """Retry an oversized Jenkins tree response in verified index ranges."""
     response = _get_discovery(client, base, path, basic, collector, allow_truncated=True)
-    jobs = _entries(_json_object(response) if response is not None else None, "jobs")
+    jobs, partial = _collection_rows(_json_object(response) if response is not None else None, "jobs")
+    if partial:
+        collector.partial(path, "invalid_job_row")
     if jobs is not None or response is None or response.status != 200 or response.error or not response.truncated:
         return _job_catalog(jobs) if jobs is not None else None, response
     page_size = 100
@@ -487,7 +640,12 @@ def _discovery_jobs(
                     return retained_jobs(), response
                 page_size = max(1, page_size // 2)
                 continue
-            page = _entries(_json_object(response), "jobs")
+            page_data = _json_object(response)
+            page, partial = _collection_rows(page_data, "jobs")
+            raw_page = page_data.get("jobs") if page_data is not None else None
+            page_count = len(raw_page) if isinstance(raw_page, list) else 0
+            if partial:
+                collector.partial(page_path, "invalid_job_row")
             if page is None:
                 collector.partial(page_path, "invalid_job_page")
                 return retained_jobs(), response
@@ -497,10 +655,10 @@ def _discovery_jobs(
                 return retained_jobs(), response
             for item in page:
                 collected.append(item, sort_key=str(item.get("name") or ""))
-            if len(page) < page_size:
+            if page_count < page_size:
                 collected.finish()
                 return collected, response
-            offset += len(page)
+            offset += page_count
     collector.partial(path, "discover_time")
     return retained_jobs(), response
 
@@ -567,7 +725,12 @@ def _busy_executors(node: dict[str, Any]) -> int | None:
     if not isinstance(regular, list) or not isinstance(one_off, list):
         return None
     executors = regular + one_off
-    if any(not isinstance(item, dict) or "currentExecutable" not in item for item in executors):
+    if any(
+        not isinstance(item, dict)
+        or "currentExecutable" not in item
+        or (item["currentExecutable"] is not None and not isinstance(item["currentExecutable"], dict))
+        for item in executors
+    ):
         return None
     return sum(item["currentExecutable"] is not None for item in executors)
 
@@ -576,7 +739,7 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
     result = dict(prior)
     args = ctx.args
     discover = bool(getattr(args, "discover", False))
-    collector = DiscoveryCollector("jenkins", ctx, prior) if discover else None
+    collector = build_collector(ctx, prior) if discover else None
     source_manifest = SourceManifest()
     if discover:
         for kind in ("artifact_contents", "job_catalog", "job_configs", "build_logs", "build_envs"):
@@ -585,9 +748,18 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
         collector.source_manifest = source_manifest
     source_started: dict[str, int] = {}
 
+    def checkpoint_source(kind: str, pending: bool) -> None:
+        if isinstance(collector, CheckpointCollector):
+            if pending:
+                collector.pending.add(kind)
+            else:
+                collector.pending.discard(kind)
+            collector.snapshot()
+
     def begin_source(kind: str, scope: str) -> None:
         source_manifest.request(kind, scope=scope)
         assert collector is not None
+        checkpoint_source(kind, True)
         source_started[kind] = collector.partial_events
 
     def finish_source(kind: str, *, ok: bool, status: int | None = None, unsupported: bool = False) -> None:
@@ -599,6 +771,7 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
             denied=status in {401, 403},
             unsupported=unsupported,
         )
+        checkpoint_source(kind, False)
 
     def incomplete(reason: str, resource: str = "jobs", *, collector_reason: str | None = None) -> None:
         result[resource + "_partial"] = True
@@ -615,17 +788,55 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
     show_plugins = bool(getattr(args, "show_plugins", False) or getattr(args, "enum_cve", False))
     show_nodes = bool(getattr(args, "show_nodes", False))
     show_queue = bool(getattr(args, "show_queue", False))
-    if not (show_jobs or show_plugins or show_nodes or show_queue):
+    if not (show_jobs or show_plugins or show_nodes or show_queue or discover):
         return result
+    for field, requested in (
+        ("jobs", show_jobs),
+        ("builds", show_builds),
+        ("artifacts", show_artifacts),
+        ("plugins", show_plugins),
+        ("nodes", show_nodes),
+        ("queue", show_queue),
+    ):
+        if requested:
+            for suffix in (
+                "",
+                "_count",
+                "_access",
+                "_partial",
+                "_errors",
+                "_error_detail",
+                "_latest_access",
+                "_observation_phase",
+            ):
+                result.pop(field + suffix, None)
     base = str(prior.get("api_endpoint") or "")
     client = _client(ctx)
     credential = getattr(ctx, "credential", None)
-    authenticated = prior.get("provided_credentials_ok") is True
+    authenticated = prior.get("provided_credentials_ok") is True or _jenkins_header_context() is not None
     basic = (
         _basic(credential.username, credential.password)
         if authenticated and credential is not None and credential.username and credential.password is not None
         else None
     )
+
+    def resource_issue(field: str, response: HttpResponse | None) -> None:
+        detail = _response_detail(response) if response is not None else "request unavailable or discover deadline"
+        result[field + "_error_detail"] = detail
+        debug = getattr(ctx, "debug_emit", None)
+        if callable(debug):
+            debug(f"jenkins {field} verification unavailable reason={detail}")
+
+    def catalogue(response: HttpResponse, key: str, field: str) -> list[dict[str, Any]] | None:
+        rows, partial = _collection_rows(_json_object(response), key)
+        result[field + "_access"] = (
+            "allowed" if rows is not None else "denied" if _complete_denial(response) else "unknown"
+        )
+        if rows is None or partial:
+            resource_issue(field, response)
+        if partial:
+            incomplete(f"invalid {key} row in collection", field)
+        return rows
 
     def stream_discovery_text(
         path: str,
@@ -679,18 +890,25 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
             else "jobs[name,url,color,lastBuild[number,result]]"
         )
         if collector is not None:
-            source_manifest.request("jenkins.job_catalog", scope="selected_jobs")
+            begin_source("jenkins.job_catalog", "selected_jobs")
             catalog_events = collector.partial_events
             jobs, response = _discovery_jobs(client, base, "/api/json?tree=" + job_tree, basic, collector)
         else:
             response = _get(client, base, "/api/json?tree=" + job_tree, basic)
-            jobs = _entries(_json_object(response), "jobs")
+            jobs = catalogue(response, "jobs", "jobs")
+        if discover and collector is not None and collector.partial_events != catalog_events:
+            incomplete("job catalogue incomplete")
+            resource_issue("jobs", response)
+        if response is not None:
+            result["jobs_latest_access"] = _jobs_observation(response)["access"]
         if jobs is None:
             if discover:
                 source_manifest.finish(
                     "jenkins.job_catalog", complete=False, denied=response is not None and response.status in {401, 403}
                 )
-            result["jobs_access"] = "denied" if response is not None and response.status in {401, 403} else "unknown"
+                checkpoint_source("jenkins.job_catalog", False)
+            result["jobs_access"] = "denied" if response is not None and _complete_denial(response) else "unknown"
+            resource_issue("jobs", response)
             incomplete(
                 "jobs list unavailable",
                 collector_reason="access_denied" if response is not None and response.status in {401, 403} else None,
@@ -708,6 +926,7 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
                     and not response.truncated,
                     denied=response is not None and response.status in {401, 403},
                 )
+                checkpoint_source("jenkins.job_catalog", False)
             discovery_job_limit = (
                 len(jobs)
                 if discover and type(getattr(args, "show_jobs", None)) is not int
@@ -784,7 +1003,7 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
                         break
                     job_class = str(item.get("_class") or "").lower()
                     if "folder" in job_class or "multibranch" in job_class:
-                        source_manifest.request("jenkins.job_catalog", scope="selected_jobs_recursive")
+                        begin_source("jenkins.job_catalog", "selected_jobs_recursive")
                         child_catalog_events = collector.partial_events
                         children, children_response = _discovery_jobs(
                             client, base, path + "/api/json?tree=" + job_tree, basic, collector
@@ -795,6 +1014,7 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
                                 complete=False,
                                 denied=children_response is not None and children_response.status in {401, 403},
                             )
+                            checkpoint_source("jenkins.job_catalog", False)
                             incomplete(f"{job_name}: nested jobs unavailable")
                         else:
                             source_manifest.read("jenkins.job_catalog", len(children))
@@ -807,6 +1027,7 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
                                 and not children_response.truncated,
                                 denied=children_response is not None and children_response.status in {401, 403},
                             )
+                            checkpoint_source("jenkins.job_catalog", False)
                             for child in children:
                                 child_name = child.get("name")
                                 if not isinstance(child_name, str) or not child_name:
@@ -956,6 +1177,9 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
             if show_builds:
                 builds: list[dict[str, Any]] = []
                 artifacts: list[dict[str, Any]] = []
+                build_catalog_read = False
+                artifact_catalog_read = False
+                all_build_requests_denied = True
                 artifact_limit = _limit(getattr(args, "show_artifacts", None), _MAX_ARTIFACTS, _MAX_ARTIFACTS)
                 per_job = _limit(getattr(args, "show_builds", None), _MAX_BUILDS, _MAX_BUILDS)
                 for item in selected:
@@ -966,11 +1190,20 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
                         else "number,result,building"
                     )
                     detail = _get(client, base, path + f"/api/json?tree=builds[{build_fields}]{{0,{per_job}}}", basic)
-                    child_builds = _entries(_json_object(detail), "builds")
+                    all_build_requests_denied = all_build_requests_denied and _complete_denial(detail)
+                    child_builds, builds_partial = _collection_rows(_json_object(detail), "builds")
+                    if child_builds is not None:
+                        build_catalog_read = True
+                    if builds_partial:
+                        incomplete(f"{item['name']}: invalid build row", "builds")
+                        if show_artifacts:
+                            incomplete(f"{item['name']}: invalid artifact build row", "artifacts")
                     if child_builds is None:
                         incomplete(f"{item['name']}: build list unavailable (HTTP {detail.status})", "builds")
+                        resource_issue("builds", detail)
                         if show_artifacts:
                             incomplete(f"{item['name']}: artifact build list unavailable", "artifacts")
+                            resource_issue("artifacts", detail)
                     for build in child_builds or []:
                         if isinstance(build.get("number"), int) and not isinstance(build.get("number"), bool):
                             builds.append(
@@ -982,7 +1215,16 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
                                 }
                             )
                             if show_artifacts:
-                                for artifact in _entries(build, "artifacts") or []:
+                                child_artifacts, artifacts_partial = _collection_rows(build, "artifacts")
+                                if child_artifacts is not None:
+                                    artifact_catalog_read = True
+                                else:
+                                    incomplete(
+                                        f"{item['name']}/{build['number']}: artifact list unavailable", "artifacts"
+                                    )
+                                if artifacts_partial:
+                                    incomplete(f"{item['name']}/{build['number']}: invalid artifact row", "artifacts")
+                                for artifact in child_artifacts or []:
                                     if len(artifacts) >= artifact_limit:
                                         break
                                     name = artifact.get("fileName")
@@ -991,6 +1233,9 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
                                         continue
                                     url = _artifact_url(base, path, build["number"], relative_path)
                                     if url is None:
+                                        incomplete(
+                                            f"{item['name']}/{build['number']}: unsafe artifact path", "artifacts"
+                                        )
                                         continue
                                     artifacts.append(
                                         {
@@ -1001,28 +1246,47 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
                                             "size_bytes": _artifact_size(client, url, basic),
                                         }
                                     )
-                result["builds"] = builds
-                result["builds_count"] = len(builds)
+                build_count_known = build_catalog_read or not selected
+                result["builds"] = builds if build_count_known else None
+                result["builds_count"] = len(builds) if build_count_known else None
+                result["builds_access"] = (
+                    "allowed"
+                    if build_catalog_read
+                    else "denied"
+                    if selected and all_build_requests_denied
+                    else "unknown"
+                )
+                result["builds_observation_phase"] = "data" if selected else "not_requested"
                 if show_artifacts:
                     result["artifacts_requested"] = True
-                    result["artifacts"] = artifacts
-                    result["artifacts_count"] = len(artifacts)
+                    artifact_count_known = artifact_catalog_read or (build_count_known and not builds)
+                    result["artifacts"] = artifacts if artifact_count_known else None
+                    result["artifacts_count"] = len(artifacts) if artifact_count_known else None
+                    result["artifacts_access"] = "allowed" if artifact_catalog_read else "unknown"
+                    result["artifacts_observation_phase"] = "data" if builds else "not_requested"
         if jobs is None and show_artifacts:
             result["artifacts_requested"] = True
-            result["artifacts_access"] = result["jobs_access"]
+            result["artifacts_access"] = "unknown"
+            result["artifacts_observation_phase"] = "not_requested"
+            result["artifacts_error_detail"] = "job catalogue unavailable; artifact requests not attempted"
         if jobs is None and show_builds:
-            result["builds_access"] = result["jobs_access"]
+            result["builds_access"] = "unknown"
+            result["builds_observation_phase"] = "not_requested"
+            result["builds_error_detail"] = "job catalogue unavailable; build requests not attempted"
     if show_plugins:
         result["plugins_requested"] = bool(getattr(args, "show_plugins", False))
         response = _get(client, base, "/pluginManager/api/json?tree=plugins[shortName,version,active]", basic)
-        plugins = _entries(_json_object(response), "plugins")
+        plugins = catalogue(response, "plugins", "plugins")
         if plugins is None:
-            result["plugins_access"] = "denied" if response.status in {401, 403} else "unknown"
+            result["plugins_access"] = "denied" if _complete_denial(response) else "unknown"
         else:
             valid = [
-                {"short_name": item["shortName"], "version": item["version"], "active": item.get("active")}
+                {
+                    "short_name": item["shortName"],
+                    "version": item.get("version") if isinstance(item.get("version"), str) else None,
+                    "active": item.get("active") if type(item.get("active")) is bool else None,
+                }
                 for item in plugins
-                if isinstance(item.get("shortName"), str) and isinstance(item.get("version"), str)
             ]
             valid.sort(key=lambda item: item["short_name"])
             result["plugins"] = valid[: _limit(getattr(args, "show_plugins", None), _MAX_PLUGINS, _MAX_PLUGINS)]
@@ -1036,16 +1300,18 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
             "/computer/api/json?tree=computer[displayName,offline,temporarilyOffline,numExecutors,executors[currentExecutable[url]],oneOffExecutors[currentExecutable[url]]]",
             basic,
         )
-        nodes = _entries(_json_object(response), "computer")
+        nodes = catalogue(response, "computer", "nodes")
         if nodes is None:
-            result["nodes_access"] = "denied" if response.status in {401, 403} else "unknown"
+            result["nodes_access"] = "denied" if _complete_denial(response) else "unknown"
         else:
             selected_nodes = nodes[: _limit(getattr(args, "show_nodes", None), _MAX_NODES, _MAX_NODES)]
             result["nodes"] = [
                 {
                     "name": item.get("displayName"),
                     "offline": item.get("offline") if type(item.get("offline")) is bool else None,
-                    "executors": item.get("numExecutors") if type(item.get("numExecutors")) is int else None,
+                    "executors": item.get("numExecutors")
+                    if type(item.get("numExecutors")) is int and item["numExecutors"] >= 0
+                    else None,
                     "busy": _busy_executors(item),
                 }
                 for item in selected_nodes
@@ -1056,22 +1322,26 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
     if show_queue:
         result["queue_requested"] = True
         response = _get(client, base, "/queue/api/json?tree=items[id,task[name,url],why,inQueueSince]", basic)
-        queue = _entries(_json_object(response), "items")
+        queue = catalogue(response, "items", "queue")
         if queue is None:
-            result["queue_access"] = "denied" if response.status in {401, 403} else "unknown"
+            result["queue_access"] = "denied" if _complete_denial(response) else "unknown"
         else:
             result["queue"] = [
                 {
                     "id": item.get("id") if type(item.get("id")) is int else None,
-                    "task": task.get("name"),
+                    "task": task.get("name")
+                    if isinstance(task := item.get("task"), dict) and isinstance(task.get("name"), str)
+                    else None,
                     "why": reason[:300] if isinstance(reason := item.get("why"), str) else None,
                 }
                 for item in queue[: _limit(getattr(args, "show_queue", None), _MAX_QUEUE, _MAX_QUEUE)]
-                if isinstance(task := item.get("task"), dict) and isinstance(task.get("name"), str)
             ]
             result["queue_count"] = len(queue)
             result["queue_access"] = "allowed"
     if collector is not None:
+        if isinstance(collector, CheckpointCollector):
+            collector.capsule.inventory(result)
+        discover_agent_configs(ctx, prior, collector, client, base, basic)
         result["content_discovery"] = collector.result()
         result["content_discovery"]["sources"] = source_manifest.result()
     return result

@@ -18,7 +18,7 @@ from ...stage_runtime import (
     run_basic_host_audit,
     sort_default_audit_credential_runs,
 )
-from . import actions, policy, render
+from . import actions, completed_discovery, policy, render
 
 _DEFAULT_PORT = 8080
 _DEFAULT_PORTS: tuple[int, ...] = (8080, 8081, 18080, 28080, 8443)
@@ -83,12 +83,25 @@ def build_airflow_spec(args: Any) -> ModuleAuditSpec:
             "credential_password",
             "_credential_capabilities_pending",
             "_inventory_streamed",
+            completed_discovery.PRIVATE_CONTEXT,
         ),
         continue_after_credential_error=bool(getattr(args, "defcreds", False)),
         # `--defcreds` is exhaustive (house convention): try every default pair and
         # render each attempt, instead of stopping at the first accepted one.
         continue_after_credential_success=bool(getattr(args, "defcreds", False)),
-        credential_attempt_detail_fields=("credential_state", "credential_capabilities"),
+        preserve_completed_frontier=bool(getattr(args, "discover", False)),
+        materialize_completed_data_checkpoint=(
+            completed_discovery.materialize_checkpoint if bool(getattr(args, "discover", False)) else None
+        ),
+        close_completed_data_checkpoint=(
+            completed_discovery.close_checkpoint if bool(getattr(args, "discover", False)) else None
+        ),
+        credential_attempt_detail_fields=(
+            "credential_state",
+            "credential_capabilities",
+            "request_capabilities",
+            "credential_verification_reason",
+        ),
     )
 
     return with_async_io_detection(spec, actions, root_name="detect_record", options=None, api_prefixes=())

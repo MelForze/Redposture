@@ -421,7 +421,11 @@ def test_grafana_token_verifier_needs_two_rejections_or_valid_identity(monkeypat
 
     monkeypatch.setattr(
         "redposture_core.stage_grafana._http_request",
-        lambda *_args, **_kwargs: (401, "", {}),
+        lambda *_args, **_kwargs: (
+            401,
+            '{"message":"Invalid API key","messageId":"api-key.invalid","statusCode":401}',
+            {"Content-Type": "application/json"},
+        ),
     )
     assert grafana_stage._verify_apitoken("127.0.0.1", 3000, 1.0, "glsa-token")[0] is False
 
@@ -454,7 +458,7 @@ def test_run_temp_prometheus_check_success_and_failure(monkeypatch: pytest.Monke
         _ = (host, port, timeout, headers, data)
         calls.append((method, path))
         if method == "POST":
-            return 200, '{"datasource":{"id":12,"uid":"uid-12"}}', {}
+            return 200, json.dumps({"datasource": {"id": 12, "uid": "uid-12", "name": json.loads(data)["name"]}}), {}
         if method == "DELETE":
             return 200, "", {}
         return 502, "bad gateway", {}
@@ -1450,6 +1454,8 @@ def test_grafana_defcreds_falls_back_after_api_token_transport_error(
         if path == "/api/datasources":
             datasource_headers.append(authorization)
             return (200, "[]", {}) if authorization == winning_header else (401, "{}", {})
+        if path in grafana_stage._GRAFANA_AUTH_FALLBACK_PATHS:
+            return 404, "{}", {}
         raise AssertionError(path)
 
     monkeypatch.setattr("redposture_core.stage_grafana._http_request", fake_http)
@@ -1472,7 +1478,7 @@ def test_grafana_defcreds_falls_back_after_api_token_transport_error(
     assert record["auth_attempts"][0]["source"] == "apitoken"
     assert record["auth_attempts"][0]["ok"] is None
     assert "token transport failure" in record["auth_attempts"][0]["error"]
-    assert datasource_headers == [None, winning_header]
+    assert datasource_headers == [None, "Bearer must-not-appear", winning_header]
     lines = _format_auth_attempt_detail_records(record, "txt")
     assert lines[0].endswith("[*] API token (source:apitoken) (unverified: api's unavailable)")
     assert all("must-not-appear" not in line for line in lines)

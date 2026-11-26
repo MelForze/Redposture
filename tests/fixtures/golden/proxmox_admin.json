@@ -15,14 +15,14 @@
     "cap_backup": true,
     "cap_modify": true,
     "cap_read": true,
-    "checked_endpoints": 41,
+    "checked_endpoints": 43,
     "credential_hits": 21,
     "detection_signals": [
       "proxmox.probe",
       "proxmox.product_fingerprint"
     ],
     "detection_status": "confirmed",
-    "discover_bytes_scanned": 7413,
+    "discover_bytes_scanned": 7917,
     "discover_creds": true,
     "discover_sources": [
       {
@@ -30,8 +30,8 @@
         "denied": 0,
         "id": "proxmox.auth_metadata",
         "implemented": true,
-        "read": 3,
-        "requested": 3,
+        "read": 5,
+        "requested": 5,
         "scope": "selected_api_responses",
         "unsupported": false
       },
@@ -157,6 +157,18 @@
       }
     ],
     "endpoint_results": [
+      {
+        "error": null,
+        "method": "GET",
+        "status": 200,
+        "truncated": false
+      },
+      {
+        "error": null,
+        "method": "GET",
+        "status": 200,
+        "truncated": false
+      },
       {
         "error": null,
         "method": "GET",
@@ -873,6 +885,8 @@
     "nodes_error": null,
     "partial": false,
     "partial_error": null,
+    "permissions_error": null,
+    "permissions_scope": "/",
     "port": 18006,
     "responses_truncated": 0,
     "service": "proxmox",
@@ -906,7 +920,7 @@
       }
     ],
     "status": "token_ok",
-    "successful_endpoints": 41,
+    "successful_endpoints": 43,
     "use_https": true,
     "users": [
       "root@pam",

@@ -35,6 +35,101 @@ def test_qdrant_api_key_requires_protected_collection_response(
     assert result["provided_credentials_ok"] is expected
 
 
+def test_public_collections_keep_anonymous_provenance_with_unverified_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        qdrant_actions,
+        "_qdrant_get_collections",
+        lambda *_args, **_kwargs: (
+            200,
+            {"result": {"collections": [{"name": "qa_collection"}]}},
+            None,
+        ),
+    )
+    ctx = SimpleNamespace(
+        host="localhost",
+        port=6333,
+        args=SimpleNamespace(timeout=1),
+        credential=SimpleNamespace(token="wrong-key"),
+        lifecycle_state=qdrant_actions.QdrantLifecycleState(),
+    )
+    detected = {
+        "status": "open_no_auth",
+        "anonymous_access": True,
+        "collections": ["qa_collection"],
+        "collections_count": 1,
+        "collections_source": "anonymous",
+    }
+    result = qdrant_actions.authenticate_qdrant(ctx, detected, {})
+    assert result["api_key_access"] is None
+    assert result["provided_credentials_ok"] is None
+    assert result["credential_state"] == "unverified"
+    assert result["collections_source"] == "anonymous"
+    assert result["collections_count"] == 1
+    rendered = qdrant_actions._format_detail_records(
+        {**result, "host": "localhost", "port": 6333, "show_collections": True}, "txt"
+    )
+    assert any("Collections (count:1) (source:anonymous)" in line for line in rendered)
+    assert all("\x1b" not in line for line in rendered)
+
+
+@pytest.mark.parametrize("status, error", [(0, "connection timed out"), (429, None), (503, None)])
+def test_qdrant_unavailable_key_verifier_keeps_access_unknown(
+    monkeypatch: pytest.MonkeyPatch, status: int, error: str | None
+) -> None:
+    monkeypatch.setattr(
+        qdrant_actions,
+        "_qdrant_get_collections",
+        lambda *_args, **_kwargs: (status, {"status": {"error": "temporarily unavailable"}}, error),
+    )
+    ctx = SimpleNamespace(
+        host="localhost",
+        port=6333,
+        args=SimpleNamespace(timeout=1),
+        credential=SimpleNamespace(token="candidate"),
+        lifecycle_state=qdrant_actions.QdrantLifecycleState(),
+    )
+    detected = {"status": "auth_required", "anonymous_access": False}
+    result = qdrant_actions.authenticate_qdrant(ctx, detected, {})
+    assert result["api_key_access"] is None
+    assert result["provided_credentials_ok"] is None
+    assert result["credential_state"] == "unverified"
+
+
+@pytest.mark.parametrize("anonymous_status", [401, 503])
+def test_qdrant_legacy_unavailable_key_verifier_keeps_access_unknown(
+    monkeypatch: pytest.MonkeyPatch, anonymous_status: int
+) -> None:
+    monkeypatch.setattr(
+        qdrant,
+        "_qdrant_get_root_info",
+        lambda *_args, **_kwargs: (200, {"title": "Qdrant - Vector Search Engine", "version": "1.15.5"}, None),
+    )
+
+    def collections(_host: str, _port: int, _timeout: float, *, headers=None):
+        if headers is None:
+            return anonymous_status, {"status": {"error": "authorization required"}}, None
+        return 429, {"status": {"error": "too many requests"}}, None
+
+    monkeypatch.setattr(qdrant, "_qdrant_get_collections", collections)
+    monkeypatch.setattr(qdrant, "_qdrant_logger_endpoint_probe", lambda *_a, **_k: {"reachable": False})
+    result = qdrant._audit_qdrant_host(
+        "localhost",
+        6333,
+        1.0,
+        0,
+        api_key="candidate",
+        show_collections=False,
+        dump_requested=False,
+        collection_name=None,
+        ssrf_urls=None,
+    )
+    assert result["api_key_access"] is None
+    assert result["provided_credentials_ok"] is None
+    assert result["credential_state"] == "unverified"
+
+
 @pytest.mark.parametrize(
     "body, expected",
     [("Invalid API key or JWT", False), ("Forbidden", None)],
@@ -278,7 +373,8 @@ def test_format_detect_and_summary_records() -> None:
     assert "[!] connection failed" in fail_line
 
 
-def test_audit_qdrant_host_open_access_dump_and_ssrf(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("api_key", [None, "wrong-key"])
+def test_audit_qdrant_host_open_access_dump_and_ssrf(monkeypatch: pytest.MonkeyPatch, api_key: str | None) -> None:
     monkeypatch.setattr(
         qdrant,
         "_qdrant_get_root_info",
@@ -335,7 +431,7 @@ def test_audit_qdrant_host_open_access_dump_and_ssrf(monkeypatch: pytest.MonkeyP
         6333,
         1.0,
         0,
-        api_key=None,
+        api_key=api_key,
         show_collections=True,
         dump_requested=True,
         collection_name="alpha",
@@ -345,6 +441,9 @@ def test_audit_qdrant_host_open_access_dump_and_ssrf(monkeypatch: pytest.MonkeyP
     assert record["status"] == "open_no_auth"
     assert record["collections_count"] == 2
     assert record["collections_source"] == "anonymous"
+    assert record["api_key_access"] is None
+    assert record["provided_credentials_ok"] is None
+    assert record["credential_state"] == ("unverified" if api_key else None)
     assert record["collection_dump_items"][0]["ok"] is True
     assert record["edit_probe"]["source"] == "anonymous"
     assert record["ghsa_f632_vm87_2m2f"]["assessment"] == "potentially_vulnerable"
@@ -486,8 +585,10 @@ def test_audit_qdrant_auth_required_dump_and_unknown_auth_edges(monkeypatch: pyt
         ssrf_urls=None,
     )
     assert unknown["status"] == "unknown_auth"
-    assert unknown["api_key_access"] is True
+    assert unknown["api_key_access"] is None
     assert unknown["collections_source"] == "api_key"
+    assert unknown["credential_state"] == "unverified"
+    assert unknown["provided_credentials_ok"] is None
 
 
 def test_audit_qdrant_dump_limit_and_collection_error_edges(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1226,6 +1327,8 @@ def test_api_key_and_potential_rce_are_separate_and_do_not_claim_execution() -> 
         "host": "127.0.0.1",
         "port": 6333,
         "status": "open_auth",
+        "api_key_provided": True,
+        "provided_credentials_ok": True,
         "collections_count": 0,
         "ghsa_f632_vm87_2m2f": {"assessment": "potentially_vulnerable", "version_affected": True},
     }

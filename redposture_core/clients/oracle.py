@@ -19,6 +19,7 @@ from ..discovery_mapping import DiskObjectStore
 from ..discovery_spool import SpoolingValues
 from ..discovery_text import _Value
 from ..discovery_values import DiskBackedText
+from ..scheduler import NestedSchedulerCancelled
 from .oracle_stream import LongFetch, LongStreamError, StreamedLongValue, connect_tracked, connection_state
 from .tls_cache import shared_client_ssl_context
 
@@ -57,6 +58,16 @@ class OracleNotOracleError(OracleClientError):
 
 class OracleTnsError(OracleClientError):
     """Oracle TNS listener command failed."""
+
+
+def oracle_read_denied(error: BaseException | str) -> bool:
+    """A SQL privilege refusal, not a transport or object-existence guess."""
+    code = getattr(error, "code", None)
+    args = getattr(error, "args", ())
+    if code is None and args:
+        code = getattr(args[0], "code", None)
+    text = str(error).strip()
+    return code == 1031 or "ORA-01031" in text.upper() or text.casefold() == "insufficient privileges"
 
 
 @dataclass(frozen=True)
@@ -684,6 +695,8 @@ def oracle_connection_usable(connection: Any) -> bool:
 class OracleAuditClient:
     def __init__(self, connection: Any) -> None:
         self.connection = connection
+        self.read_evidence: dict[str, dict[str, Any]] = {}
+        self.password_hash_metadata: list[dict[str, Any]] = []
 
     def close(self) -> None:
         close = getattr(self.connection, "close", None)
@@ -1017,6 +1030,8 @@ class OracleAuditClient:
         for query in ("select banner_full from v$version", "select banner from v$version"):
             try:
                 rows = self.query(query, limit=5)
+            except NestedSchedulerCancelled:
+                raise
             except Exception:
                 continue
             if rows:
@@ -1052,6 +1067,8 @@ class OracleAuditClient:
                 ]
                 if banners:
                     return banners
+            except NestedSchedulerCancelled:
+                raise
             except Exception:
                 continue
         return []
@@ -1059,26 +1076,106 @@ class OracleAuditClient:
     def list_pdbs(self) -> list[dict[str, Any]]:
         try:
             return self.query("select name, open_mode, restricted from v$pdbs order by name")
+        except NestedSchedulerCancelled:
+            raise
         except Exception:
             return []
 
     def list_users(self) -> list[dict[str, Any]]:
-        for sql in (
-            "select username, account_status, default_tablespace, profile from dba_users order by username",
-            "select username from all_users order by username",
-            "select user as username from dual",
-        ):
+        return self._catalogue_read(
+            "can_list_users",
+            [
+                (
+                    "DBA_USERS",
+                    "select username, account_status, default_tablespace, profile from dba_users order by username",
+                    True,
+                ),
+                ("ALL_USERS", "select username from all_users order by username", True),
+                ("SESSION_USER_ONLY", "select user as username from dual", False),
+            ],
+        )
+
+    def _catalogue_read(
+        self, name: str, queries: list[tuple[str, str, bool]], *, prefer_nonempty: bool = False
+    ) -> list[dict[str, Any]]:
+        """Keep fallback scopes and failures without changing public row APIs."""
+        attempts: list[dict[str, Any]] = []
+        evidence: dict[str, Any] = {
+            "requested": True,
+            "allowed": None,
+            "scope": None,
+            "complete": False,
+            "attempts": attempts,
+            "error": None,
+        }
+        self.read_evidence[name] = evidence
+        result: list[dict[str, Any]] = []
+        for scope, sql, proves_catalogue in queries:
             try:
-                return self.query(sql, limit=500)
-            except Exception:
-                continue
-        return []
+                rows = self.query(sql, limit=500)
+                if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+                    raise OracleClientError("malformed catalogue rows")
+            except NestedSchedulerCancelled:
+                raise
+            except Exception as exc:
+                attempts.append(
+                    {
+                        "scope": scope,
+                        "proves_catalogue": proves_catalogue,
+                        "allowed": False if oracle_read_denied(exc) else None,
+                        "complete": False,
+                        "error": str(exc).strip() or type(exc).__name__,
+                    }
+                )
+            else:
+                attempts.append(
+                    {
+                        "scope": scope,
+                        "proves_catalogue": proves_catalogue,
+                        "allowed": True,
+                        "complete": len(rows) < 500,
+                        "incomplete_reason": "row_limit:500" if len(rows) >= 500 else None,
+                        "count": len(rows),
+                        "error": None,
+                    }
+                )
+                evidence["result_scope"] = scope
+                result = rows
+            proofs = [attempt for attempt in attempts if attempt["proves_catalogue"]]
+            allowed = next((attempt for attempt in proofs if attempt["allowed"] is True), None)
+            evidence["allowed"] = (
+                True
+                if allowed is not None
+                else (
+                    False
+                    if len(proofs) == sum(proof for _, _, proof in queries)
+                    and all(attempt["allowed"] is False for attempt in proofs)
+                    else None
+                )
+            )
+            evidence["proof_scope"] = allowed["scope"] if allowed else None
+            evidence["scope"] = (
+                allowed["scope"] if allowed else " | ".join(scope for scope, _, proof in queries if proof)
+            )
+            evidence["complete"] = allowed["complete"] if allowed else False
+            evidence["incomplete_reason"] = allowed.get("incomplete_reason") if allowed else None
+            evidence["error"] = (
+                None
+                if allowed
+                else "; ".join(f"{attempt['scope']}: {attempt['error']}" for attempt in proofs if attempt["error"])
+                or "catalogue access was not established"
+            )
+            if attempts[-1]["allowed"] is True and (result or not prefer_nonempty):
+                break
+        return result
 
     def list_roles(self) -> list[dict[str, Any]]:
         try:
             return self.query(
                 "select granted_role, admin_option, default_role from user_role_privs order by granted_role", limit=500
             )
+        except NestedSchedulerCancelled:
+            raise
         except Exception:
             return []
 
@@ -1090,6 +1187,8 @@ class OracleAuditClient:
         ):
             try:
                 rows.extend(self.query(sql, limit=1000))
+            except NestedSchedulerCancelled:
+                raise
             except Exception:
                 continue
         return rows
@@ -1097,6 +1196,8 @@ class OracleAuditClient:
     def list_schemas(self) -> list[dict[str, Any]]:
         try:
             return self.query("select distinct owner as schema_name from all_tables order by owner", limit=500)
+        except NestedSchedulerCancelled:
+            raise
         except Exception:
             return []
 
@@ -1196,6 +1297,7 @@ class OracleAuditClient:
         )
 
     def check_privesc(self) -> list[dict[str, Any]]:
+        self.read_evidence.pop("can_privesc_check", None)
         checks = [
             (
                 "CRITICAL",
@@ -1254,6 +1356,15 @@ class OracleAuditClient:
                 count = int(raw or 0)
                 ok = count > 0
                 findings.append({"severity": severity, "title": title, "result": ok, "count": count, "error": None})
+            except NestedSchedulerCancelled as exc:
+                self.read_evidence["can_privesc_check"] = {
+                    "allowed": None,
+                    "scope": "readonly privilege-check suite",
+                    "complete": False,
+                    "error": str(exc).strip() or "cancelled",
+                    "partial_rows": findings,
+                }
+                raise
             except Exception as exc:
                 findings.append(
                     {
@@ -1261,7 +1372,7 @@ class OracleAuditClient:
                         "title": title,
                         "result": None,
                         "count": None,
-                        "error": normalize_oracle_error(exc),
+                        "error": str(exc).strip() or type(exc).__name__,
                     }
                 )
         return findings
@@ -1684,30 +1795,37 @@ public class RedpostureExec {
         return findings
 
     def password_hashes(self) -> list[dict[str, Any]]:
-        for sql in (
-            "select name, spare4 from sys.user$ where spare4 is not null",
-            "select username, password_versions from dba_users where password_versions is not null",
-        ):
-            try:
-                rows = self.query(sql, limit=500)
-                if rows:
-                    return rows
-            except Exception:
-                continue
-        return []
+        self.password_hash_metadata = []
+        rows = self._catalogue_read(
+            "can_read_hashes",
+            [
+                ("SYS.USER$.SPARE4", "select name, spare4 from sys.user$ where spare4 is not null", True),
+                (
+                    "DBA_USERS.PASSWORD_VERSIONS",
+                    "select username, password_versions from dba_users where password_versions is not null",
+                    False,
+                ),
+            ],
+            prefer_nonempty=True,
+        )
+        if self.read_evidence["can_read_hashes"].get("result_scope") == "DBA_USERS.PASSWORD_VERSIONS":
+            self.password_hash_metadata = rows
+            return []
+        return rows
 
     def db_links(self) -> list[dict[str, Any]]:
-        for sql in (
-            "select owner, db_link, username, host from dba_db_links order by owner, db_link",
-            "select db_link, username, host from user_db_links order by db_link",
-        ):
-            try:
-                rows = self.query(sql, limit=500)
-                if rows:
-                    return rows
-            except Exception:
-                continue
-        return []
+        return self._catalogue_read(
+            "can_list_dblinks",
+            [
+                (
+                    "DBA_DB_LINKS",
+                    "select owner, db_link, username, host from dba_db_links order by owner, db_link",
+                    True,
+                ),
+                ("USER_DB_LINKS", "select db_link, username, host from user_db_links order by db_link", True),
+            ],
+            prefer_nonempty=True,
+        )
 
 
 def close_quietly(client_or_connection: Any) -> None:

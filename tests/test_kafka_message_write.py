@@ -80,6 +80,7 @@ def _response(correlation: int, topic: str, partition: int, code: int, offset: i
         + topic_raw
         + struct.pack(">ii", 1, partition)
         + struct.pack(">hqq", code, offset, -1)
+        + struct.pack(">i", 0)  # mandatory Produce v1+ throttle_time_ms
     )
 
 

@@ -25,6 +25,7 @@ from redposture_core.modules.clickhouse.discover.models import ScanChunk
 from redposture_core.modules.clickhouse.discover.reader import build_chunk_query, read_chunk
 from redposture_core.scheduler import SharedNestedScheduler
 from redposture_core.secret_detection import detector_names, fingerprint, scan_value
+from tests.clickhouse_configuration_helpers import returned_configuration_response
 
 
 class _NativeClient:
@@ -42,6 +43,9 @@ def _session(rows: list[tuple[Any, ...]]) -> Any:
 
 
 def _inventory_query(query: str) -> tuple[list[list[Any]] | None, str | None]:
+    configuration = returned_configuration_response(query)
+    if configuration is not None:
+        return configuration
     if "FROM system.tables" in query:
         return [["app", "events", "MergeTree", "toYYYYMM(ts)", "ts", "ts", 2, 1024]], None
     if "FROM system.columns" in query:
@@ -565,6 +569,9 @@ def test_discovery_uses_four_independent_table_sessions() -> None:
             yield ("password=ParallelSecret123",)
 
     def inventory_query(query: str):
+        configuration = returned_configuration_response(query)
+        if configuration is not None:
+            return configuration
         if "FROM system.tables" in query:
             return [["app", f"table_{index}", "MergeTree", "", "", "", 1, 128] for index in range(8)], None
         if "FROM system.columns" in query:
@@ -623,6 +630,9 @@ def test_discovery_parallelizes_independent_chunks_of_one_large_table(monkeypatc
             yield ("plain value",)
 
     def inventory_query(query: str):
+        configuration = returned_configuration_response(query)
+        if configuration is not None:
+            return configuration
         if "FROM system.tables" in query:
             return [["app", "large_table", "MergeTree", "", "", "", 8, 1024]], None
         if "FROM system.columns" in query:

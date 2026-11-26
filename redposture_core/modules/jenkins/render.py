@@ -8,7 +8,13 @@ from typing import Any
 
 from ...auth_detection import auth_required_text
 from ...console import Console
-from ...rendering import BooleanColorRule, RegexColorRule, render_colored_marker_line, render_tagged_detail_line
+from ...rendering import (
+    BooleanColorRule,
+    RegexColorRule,
+    format_count_value,
+    render_colored_marker_line,
+    render_tagged_detail_line,
+)
 from ..execution_api import render as render_execution
 
 
@@ -55,7 +61,9 @@ def _format_record(record: dict[str, Any], output_format: str) -> str:
     pair = f"{username}:{password}" + (" (type:API token)" if record.get("credential_source") == "api_token" else "")
     jobs_access = record.get("credential_jobs_access")
     jobs = (
-        str(record["credential_jobs_count"])
+        format_count_value(
+            record["credential_jobs_count"], state="partial" if record.get("credential_jobs_partial") else None
+        )
         if jobs_access == "allowed" and isinstance(record.get("credential_jobs_count"), int)
         else "Access Denied"
         if jobs_access == "denied"
@@ -80,6 +88,7 @@ def _format_credential_attempts_records(record: dict[str, Any], output_format: s
                 "password": record.get("credential_password"),
                 "source": record.get("credential_source") or "provided",
                 "status": record.get("status"),
+                "http_auth_context": record.get("http_auth_context"),
                 "reason": record.get("credential_verification_reason") or record.get("error"),
             }
         ]
@@ -107,6 +116,9 @@ def _format_credential_attempts_records(record: dict[str, Any], output_format: s
         elif status == "invalid_credentials":
             lines.append(f"{_prefix(record)} [-] {pair}")
         else:
+            if status != "skipped" and isinstance(attempt.get("http_auth_context"), dict):
+                lines.append(f"{_prefix(record)} [*] {pair} (unverified: custom HTTP headers)")
+                continue
             verdict = "skipped" if status == "skipped" else "unverified"
             reason = str(
                 attempt.get("reason")
@@ -115,6 +127,15 @@ def _format_credential_attempts_records(record: dict[str, Any], output_format: s
                 or status
                 or "identity unavailable"
             )
+            if verdict == "unverified" and (
+                len(reason) > 100 or any(ord(character) < 32 or ord(character) == 127 for character in reason)
+            ):
+                stop_reason = attempt.get("credential_stop_reason")
+                reason = (
+                    stop_reason
+                    if isinstance(stop_reason, str) and stop_reason in {"rate_limited", "account_locked"}
+                    else "identity not verified"
+                )
             lines.append(f"{_prefix(record)} [*] {pair} (status:{verdict}) reason={reason}")
     return lines
 
@@ -144,7 +165,10 @@ def _iter_inventory_records(record: dict[str, Any]) -> Iterator[str]:
                 readable = "Access Denied" if access == "denied" else "Unknown"
                 yield f"{prefix} [*] {title} (access:{readable})"
             continue
-        total = record.get(count) if isinstance(record.get(count), int) else len(entries)
+        total = format_count_value(
+            record.get(count) if type(record.get(count)) is int else len(entries),
+            state="partial" if record.get(field + "_partial") else None,
+        )
         yield f"{prefix} [*] {title} ({kind}:{total})"
         for item in entries:
             if not isinstance(item, dict):
@@ -159,7 +183,7 @@ def _iter_inventory_records(record: dict[str, Any]) -> Iterator[str]:
             else:
                 if field == "plugins":
                     yield (
-                        f"{prefix} [+] {label}={_display(item.get('short_name'))} Version={_display(item.get('version'))} (active:{item.get('active')})"
+                        f"{prefix} [+] {label}={_display(item.get('short_name'))} Version={_display(item.get('version') or 'unknown')} (active:{item['active'] if type(item.get('active')) is bool else 'unknown'})"
                     )
                 elif field == "nodes":
                     online = not item["offline"] if isinstance(item.get("offline"), bool) else "Unknown"
@@ -180,7 +204,7 @@ def _iter_inventory_records(record: dict[str, Any]) -> Iterator[str]:
     if record.get("job_discovery_partial"):
         reason = json.dumps(record.get("discovery_errors") or ["incomplete discovery"], ensure_ascii=False)
         yield f"{prefix} [*] Discovery coverage (status:partial) reason={reason}"
-    for field in ("builds", "artifacts"):
+    for field in ("jobs", "builds", "artifacts", "plugins", "nodes", "queue"):
         if record.get(field + "_partial"):
             reason = json.dumps(record.get(field + "_errors") or ["incomplete inventory"], ensure_ascii=False)
             yield f"{prefix} [*] {field.title()} coverage (status:partial) reason={reason}"
@@ -202,15 +226,21 @@ def _render_colored_jenkins_line(console: Console, line: str) -> bool:
             BooleanColorRule("auth required", true_color="bright_green", false_color="true_red"),
             BooleanColorRule("jobs allowed anonymously", true_color="true_red", false_color="bright_green"),
             BooleanColorRule("online", true_color="true_red", false_color="bright_green"),
+            BooleanColorRule("active", true_color="true_red", false_color="bright_green"),
             BooleanColorRule("rce", true_color="true_red", false_color="bright_green"),
         ),
         regexes=(
             RegexColorRule(r"\((?:jobs|builds|plugins|nodes|queue|artifacts|Jobs):0\)", "bright_green"),
-            RegexColorRule(r"\((?:jobs|builds|plugins|nodes|queue|artifacts|Jobs):[1-9]\d*\)", "true_red"),
+            RegexColorRule(r"\((?:jobs|builds|plugins|nodes|queue|artifacts|Jobs):[1-9]\d*\+?\)", "true_red"),
+            RegexColorRule(r"\((?:jobs|builds|plugins|nodes|queue|artifacts|Jobs):0\+\)", "orange"),
+            RegexColorRule(
+                r"\((?:active|auth required|jobs allowed anonymously|online):(?:unknown|Unknown)\)", "orange"
+            ),
             RegexColorRule(r"\(busy:0\)", "bright_green"),
             RegexColorRule(r"\(busy:[1-9]\d*\)", "true_red"),
             RegexColorRule(r"\(executors:0\)", "bright_green"),
             RegexColorRule(r"\(executors:[1-9]\d*\)", "true_red"),
+            RegexColorRule(r"\((?:executors|busy|size_bytes):Unknown\)", "orange"),
             RegexColorRule(r"\(size_bytes:0\)", "bright_green"),
             RegexColorRule(r"\(size_bytes:[1-9]\d*\)", "true_red"),
             RegexColorRule(r"\(Jobs:Access Denied\)", "bright_green"),
@@ -222,10 +252,13 @@ def _render_colored_jenkins_line(console: Console, line: str) -> bool:
             RegexColorRule(r"\(status:partial\)", "orange"),
             RegexColorRule(r"\(status:(?:unverified|skipped|stopped)\)", "orange"),
             RegexColorRule(r"reason=.*", "orange"),
+            RegexColorRule(r"\(unverified:[^)]*\)", "orange"),
         ),
         extra_spans=lambda marker, payload: (
             [(0, payload.find(" (online:"), "orange")]
             if marker == "[+]" and payload.startswith("Node Name=")
+            else [(0, payload.find(" (active:"), "orange")]
+            if marker == "[+]" and payload.startswith("Plugin Name=") and " (active:" in payload
             else [(0, payload.find(" ("), "orange")]
             if marker == "[+]" and payload.startswith("Artifact Name=") and " (" in payload
             else [(0, len(payload), "orange")]

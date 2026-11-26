@@ -14,14 +14,14 @@ from redposture_core.modules.consul import actions as consul
 @pytest.mark.parametrize(
     ("status", "payload", "error", "verdict", "message"),
     [
-        (200, {"AccessorID": " id ", "Description": 8, "Local": "true"}, None, True, None),
+        (200, {"AccessorID": " id ", "SecretID": "t", "Description": 8, "Local": "true"}, None, True, None),
         (200, {"SecretID": "secret"}, None, None, "unexpected token identity response"),
-        (200, [], None, None, "unexpected status=200"),
-        (401, "proxy", None, False, "Unauthorized"),
+        (200, [], None, None, "unexpected status=200; []"),
+        (401, "proxy", None, None, "Unauthorized"),
         (403, " Token does not exist: ACL not found ", None, False, "Consul ACL token not found"),
         (403, {"error": "Token does not exist: ACL not found"}, None, None, "Forbidden"),
         (403, "proxy forbidden", None, None, "Forbidden"),
-        (502, "bad gateway", None, None, "unexpected status=502"),
+        (502, "bad gateway", None, None, "unexpected status=502; bad gateway"),
         (0, None, "connection timeout", None, "connection timeout"),
     ],
 )
@@ -73,7 +73,7 @@ def test_auth_cache_changes_identity_without_discarding_anonymous_evidence() -> 
         (0, None, "timeout", (None, "timeout")),
         (401, [], None, (None, "Unauthorized")),
         (403, [], None, (None, "Forbidden")),
-        (500, [], None, (None, "status=500")),
+        (500, [], None, (None, "status=500 []")),
         (200, {}, None, (None, "invalid kv keys response")),
         (200, ["z", "  A  ", "", "  "], None, (["A", "z"], None)),
     ],

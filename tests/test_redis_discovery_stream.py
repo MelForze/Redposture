@@ -112,6 +112,9 @@ def test_discovery_keeps_full_large_value_and_emits_before_next_scan() -> None:
                         server.sendall(b"+string\r\n")
                     elif args[0] == b"GET":
                         server.sendall(bulk(expected.encode()))
+                    elif args[0] == b"CONFIG":
+                        assert args == [b"CONFIG", b"GET", b"*"]
+                        server.sendall(b"*0\r\n")
                     else:
                         raise AssertionError(args)
         except (ConnectionError, OSError):
@@ -139,7 +142,8 @@ def test_discovery_keeps_full_large_value_and_emits_before_next_scan() -> None:
         assert value.digest == hashlib.sha256(expected.encode()).hexdigest()
         assert "key_value_entries.api_token" in findings[0]["object_path"]
         assert result["key_value_entries"] is None and result["key_values"] is None
-        assert seen == [b"SCAN", b"TYPE", b"GET", b"SCAN"]
+        assert seen[:-1] == [b"SCAN", b"TYPE", b"GET", b"SCAN"]
+        assert seen[-1] == b"CONFIG"
     finally:
         client.close()
         thread.join(4)
@@ -194,7 +198,9 @@ def test_explicit_dump_and_discover_preserve_large_value_without_repr(output_for
     from redposture_core.modules.redis.discovery import discover_redis
 
     expected = "exact-" + "r" * 100_000 + "λ-tail"
-    sock = ReadSocket(b"*2\r\n$1\r\n0\r\n*1\r\n" + bulk(b"api_token") + b"+string\r\n" + bulk(expected.encode()))
+    sock = ReadSocket(
+        b"*2\r\n$1\r\n0\r\n*1\r\n" + bulk(b"api_token") + b"+string\r\n" + bulk(expected.encode()) + b"*0\r\n"
+    )
     ctx = SimpleNamespace(
         args=SimpleNamespace(discover_time=30, output_format=output_format, dump=True, _discover_implicit_dump=False),
         host="qa",
@@ -281,6 +287,7 @@ def test_manual_dump_limit_does_not_stop_secret_discovery() -> None:
         + bulk(b"two")
         + b"+string\r\n"
         + bulk(b"last-token-value")
+        + b"*0\r\n"
     )
     result = discover_redis(context(dump=2, show_keys=1), {"status": "open_no_auth"}, sock)
     assert len(result["key_value_entries"]) == 2
@@ -293,7 +300,9 @@ def test_all_key_values_denied_are_unavailable_not_complete() -> None:
     from redposture_core.modules.redis.discovery import discover_redis
 
     page = b"*2\r\n$1\r\n0\r\n*1\r\n" + bulk(b"secret")
-    result = discover_redis(context(), {"status": "open_no_auth"}, ReadSocket(page + b"-NOPERM TYPE denied\r\n"))
+    result = discover_redis(
+        context(), {"status": "open_no_auth"}, ReadSocket(page + b"-NOPERM TYPE denied\r\n-NOPERM CONFIG denied\r\n")
+    )
     assert result["content_discovery"]["status"] == "unavailable"
     assert result["content_discovery"]["findings"] == []
 
@@ -312,7 +321,7 @@ def test_repeated_scan_cursor_is_partial_without_repeating_the_first_finding() -
     from redposture_core.modules.redis.discovery import discover_redis
 
     page = b"*2\r\n" + bulk(b"1") + b"*1\r\n" + bulk(b"api_token")
-    wire = ReadSocket(page + b"+string\r\n" + bulk(b"first-real-value") + page)
+    wire = ReadSocket(page + b"+string\r\n" + bulk(b"first-real-value") + page + b"*0\r\n")
     report = discover_redis(context(), {"status": "open_no_auth"}, wire)["content_discovery"]
     assert report["status"] == "partial"
     assert any("repeated_scan_cursor" in reason for reason in report["partial_reasons"])
@@ -327,7 +336,9 @@ def test_large_redis_json_is_scanned_as_fields_not_as_one_secret(key) -> None:
         {"notes": "ordinary daily report " * 60_000, "credentials": {"password": "late-real-password"}}
     ).encode()
     page = b"*2\r\n$1\r\n0\r\n*1\r\n" + bulk(key.encode())
-    result = discover_redis(context(), {"status": "open_no_auth"}, ReadSocket(page + b"+string\r\n" + bulk(payload)))
+    result = discover_redis(
+        context(), {"status": "open_no_auth"}, ReadSocket(page + b"+string\r\n" + bulk(payload) + b"*0\r\n")
+    )
     report = result["content_discovery"]
     assert report["status"] == "complete", report["partial_reasons"]
     found = list(report["findings"])
@@ -348,7 +359,7 @@ def test_redis_zset_scans_members_and_never_interprets_scores_as_passwords():
     from redposture_core.modules.redis.discovery import discover_redis
 
     token = b"ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"
-    wire = ReadSocket(resp([b"0", [b"sample"]]) + b"+zset\r\n" + resp([token, b"1", b"password", b"123456"]))
+    wire = ReadSocket(resp([b"0", [b"sample"]]) + b"+zset\r\n" + resp([token, b"1", b"password", b"123456"]) + resp([]))
     report = discover_redis(context(), {"status": "open_no_auth"}, wire)["content_discovery"]
     assert report["status"] == "complete"
     assert [item["value"] for item in report["findings"]] == [token.decode()]
@@ -358,7 +369,11 @@ def test_redis_stream_reads_entry_values_instead_of_just_length():
     from redposture_core.modules.redis.discovery import discover_redis
 
     wire = ReadSocket(
-        resp([b"0", [b"events"]]) + b"+stream\r\n" + resp([[b"1-0", [b"password", b"qa-stream-secret"]]]) + resp([])
+        resp([b"0", [b"events"]])
+        + b"+stream\r\n"
+        + resp([[b"1-0", [b"password", b"qa-stream-secret"]]])
+        + resp([])
+        + resp([])
     )
     ctx = context()
     positions = []

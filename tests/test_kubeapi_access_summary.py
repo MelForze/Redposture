@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from redposture_core.console import Console
-from redposture_core.modules.kubeapi import actions
+from redposture_core.modules.kubeapi import actions, render
 
 
 def options(**overrides):
@@ -129,6 +129,127 @@ def test_collection_does_not_erase_passive_access_flags(monkeypatch, context):
         context, {"status": "open_no_auth", "can_list_namespaces": True, "can_list_pods": True}, options()
     )
     assert record["can_list_pods"] is True
+
+
+@pytest.mark.parametrize(
+    ("code", "items", "error", "expected"),
+    [
+        (200, [], None, True),
+        (403, None, "forbidden", False),
+        (429, None, "rate limited", None),
+        (503, None, "unavailable", None),
+        (0, None, "connection timeout", None),
+        (200, None, "malformed list", None),
+    ],
+)
+def test_requested_inventory_keeps_failures_distinct_from_denials(monkeypatch, context, code, items, error, expected):
+    response = actions.KubeListResult(items, code, error, items is not None, items is not None)
+    calls = []
+
+    def pod_list(host, port, path, timeout, **kwargs):
+        calls.append(path)
+        return response
+
+    monkeypatch.setattr(actions, "_list_namespaces", lambda *a, **kw: response)
+    monkeypatch.setattr(actions, "_invoke_kube_list_items", pod_list)
+    record = actions.collect_kubeapi_data(
+        context, {"status": "open_no_auth"}, options(show_namespaces=True, show_pods=True)
+    )
+    assert calls == ["/api/v1/pods"]
+    assert record["status"] == "open_no_auth"
+    saved = json.loads(actions._format_detect_record(record, "json"))
+    assert saved["can_list_namespaces"] is expected and saved["can_list_pods"] is expected
+    assert saved["namespaces_error"] == saved["pods_error"] == error
+
+
+@pytest.mark.parametrize(("statuses", "expected"), [((403, 401), False), ((403, 503), None), ((200, 503), True)])
+def test_pod_inventory_preserves_per_namespace_uncertainty(monkeypatch, context, statuses, expected):
+    def list_items(host, port, path, timeout, **kwargs):
+        code = statuses[0] if "/first/" in path else statuses[1]
+        if code == 200:
+            return actions.KubeListResult([{"metadata": {"name": "safe"}}], code, None, True, True)
+        return actions.KubeListResult(None, code, f"HTTP {code}")
+
+    monkeypatch.setattr(actions, "_invoke_kube_list_items", list_items)
+    record = actions.collect_kubeapi_data(
+        context, {"status": "open_no_auth"}, options(show_pods=True, namespace_filters=["first", "second"])
+    )
+    assert record["can_list_pods"] is expected
+    assert record["pods_partial"] is True
+    assert f"second: HTTP {statuses[1]}" in record["pods_error"]
+    assert [row["name"] for row in record["pods"]] == (["safe"] if expected is True else [])
+
+
+def test_confirmed_denials_are_preserved_without_repeating_requests(monkeypatch, context):
+    state = context.lifecycle_state
+    state.anonymous_namespace_status = 403
+    state.access_namespaces_error = "namespaces forbidden"
+    state.access_pod_probe = (False, 401, "pods unauthorized")
+
+    def no_request(*args, **kwargs):
+        pytest.fail("collection retried an already confirmed denial")
+
+    monkeypatch.setattr(actions, "_list_namespaces", no_request)
+    monkeypatch.setattr(actions, "_list_pods", no_request)
+    record = actions.collect_kubeapi_data(
+        context, {"status": "open_no_auth"}, options(show_namespaces=True, show_pods=True)
+    )
+    assert record["can_list_namespaces"] is False and record["can_list_pods"] is False
+    assert record["namespaces_error"] == "namespaces forbidden"
+    assert record["pods_error"] == "pods unauthorized"
+
+
+def test_summary_counts_distinguish_completed_partial_and_unavailable_inventory(capsys):
+    record = {
+        "host": "localhost",
+        "port": 6443,
+        "status": "auth_valid",
+        "auth_mode": "token",
+        "auth_valid": True,
+        "show_namespaces": True,
+        "namespaces": [],
+        "can_list_namespaces": True,
+        "show_pods": True,
+        "pods": [{"name": "example"}],
+        "can_list_pods": True,
+        "pods_partial": True,
+        "pods_error": "page timed out",
+        "show_secrets": True,
+        "secrets": [],
+        "can_list_secrets": False,
+        "secrets_error": "Forbidden",
+    }
+    summary = actions._status_summary_line(record)
+    assert summary == "[+] token auth (namespaces:0) (pods:1+) (secrets:unknown)"
+
+    line = render._format_record(record, "txt")
+    assert line.endswith(summary) and "\x1b" not in line
+    actions._render_colored_kubeapi_line(Console(no_color=False), line)
+    colored = capsys.readouterr().out
+    assert "\x1b[1;92mnamespaces:0" in colored
+    assert "\x1b[1;38;5;196mpods:1+" in colored
+    assert "\x1b[1;38;5;208msecrets:unknown" in colored
+    actions._render_colored_kubeapi_line(Console(no_color=True), line)
+    assert "\x1b" not in capsys.readouterr().out
+    saved = actions._format_detect_record(record, "json")
+    assert "\x1b" not in saved
+    assert json.loads(saved) == record
+
+
+@pytest.mark.parametrize(
+    ("rows", "access", "partial", "expected"),
+    [
+        (None, None, False, "unknown"),
+        ([], None, False, "unknown"),
+        ({}, True, False, "unknown"),
+        ("oops", True, False, "unknown"),
+        ([], True, True, "unknown partial"),
+    ],
+)
+def test_summary_does_not_print_zero_for_an_unconfirmed_empty_result(rows, access, partial, expected):
+    record = {"status": "auth_valid", "auth_mode": "token", "auth_valid": True, "show_namespaces": True}
+    record.update(namespaces=rows, can_list_namespaces=access, namespaces_partial=partial)
+    assert actions._status_summary_line(record) == f"[+] token auth (namespaces:{expected})"
 
 
 @pytest.mark.parametrize(

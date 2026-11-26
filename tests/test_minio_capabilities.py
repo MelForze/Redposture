@@ -115,7 +115,7 @@ def test_verified_pair_gets_admin_verdict_before_first_phase_output(monkeypatch)
     monkeypatch.setattr(
         actions,
         "verify_credential",
-        lambda _client: actions.CredentialResult("valid", "AK", None),
+        lambda _client, **_kwargs: actions.CredentialResult("valid", "AK", None),
     )
 
     def classify(_client):
@@ -143,7 +143,7 @@ def test_admin_probe_failure_keeps_verified_s3_pair(monkeypatch):
     monkeypatch.setattr(
         actions,
         "verify_credential",
-        lambda _client: actions.CredentialResult("valid", "AK", None),
+        lambda _client, **_kwargs: actions.CredentialResult("valid", "AK", None),
     )
     monkeypatch.setattr(actions, "classify_admin_capability", lambda _client: (_ for _ in ()).throw(TimeoutError()))
     ctx = SimpleNamespace(
@@ -154,7 +154,8 @@ def test_admin_probe_failure_keeps_verified_s3_pair(monkeypatch):
     record = actions.auth_record(ctx, {"auth_required": True})
     assert record["provided_credentials_ok"] is True
     assert record["admin_capability"] == "unknown"
-    assert record["admin_evidence"] == {"probe_error": "TimeoutError"}
+    assert record["admin_evidence"]["probe_error"] == "TimeoutError"
+    assert record["admin_evidence"]["diagnostics"]["probe_exception"]["reason"] == "TimeoutError"
 
 
 def test_admin_equivalent_is_delegated_admin_not_over_claimed_root():

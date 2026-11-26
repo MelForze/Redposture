@@ -148,11 +148,13 @@
     "query_key_entries_by_api": {
       "v2": {
         "error": null,
+        "found": false,
         "key": "/offlineStocks:city_4949:552400",
         "value": "<not found>"
       },
       "v3": {
         "error": null,
+        "found": false,
         "key": "/offlineStocks:city_4949:552400",
         "value": "<not found>"
       }
@@ -160,6 +162,7 @@
     "query_key_entry": {
       "api": "v2",
       "error": null,
+      "found": false,
       "key": "/offlineStocks:city_4949:552400",
       "value": "<not found>"
     },

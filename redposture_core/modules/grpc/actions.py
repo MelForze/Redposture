@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import json
+import re
+import secrets
 import threading
 import time
 from collections.abc import Callable
@@ -234,11 +236,11 @@ def _confirmed_no_credential_verifier(health_access: object, reflection_access: 
 
 _ACCESS_COLORS: dict[str, str] = {
     _ACCESS_ANONYMOUS: "true_red",
-    _ACCESS_AUTHENTICATED: "bright_green",
+    _ACCESS_AUTHENTICATED: "true_red",
     _ACCESS_AUTH_REQUIRED: "bright_green",
     _ACCESS_MIXED: "orange",
     _ACCESS_NOT_TESTED: "yellow",
-    _ACCESS_UNKNOWN: "yellow",
+    _ACCESS_UNKNOWN: "orange",
     _ACCESS_UNSUPPORTED: "yellow",
 }
 
@@ -356,6 +358,8 @@ def _access_from_grpc_status(
     successful Health or Reflection call only proves access to that service.
     """
 
+    if grpc_status is not None and type(grpc_status) is not int:
+        return _ACCESS_UNKNOWN
     if grpc_status in _GRPC_AUTH_CODES:
         return _ACCESS_AUTH_REQUIRED
     if supported is False or grpc_status == _GRPC_UNIMPLEMENTED:
@@ -756,7 +760,7 @@ def _auth_attempt_entries(
 
 
 def _auth_attempt_success(grpc_status: int | None, is_grpc: bool) -> bool:
-    if not is_grpc:
+    if not is_grpc or type(grpc_status) is not int:
         return False
     if grpc_status in _GRPC_AUTH_CODES:
         return False
@@ -765,6 +769,94 @@ def _auth_attempt_success(grpc_status: int | None, is_grpc: bool) -> bool:
     # The capability probe deliberately requests an absent Reflection symbol,
     # whose NOT_FOUND response proves that the method handled the request.
     return grpc_status in {_GRPC_OK, 5}
+
+
+def _grpc_wrong_secret_candidate(candidate: dict[str, Any]) -> dict[str, Any] | None:
+    """Keep the metadata scheme/actor while changing an actual secret bit."""
+    auth_type = candidate.get("type")
+    field_name = "password" if auth_type == "basic" else "token" if auth_type == "token" else None
+    if field_name is None:
+        return None
+    value = candidate.get(field_name)
+    if not isinstance(value, str) or (auth_type == "token" and not value):
+        return None
+    replacement = dict(candidate)
+    if auth_type == "basic" and not value:
+        replacement["password"] = "!"
+        return replacement
+    parts = value.split(".")
+    if len(parts) == 3:
+        try:
+            header = json.loads(base64.urlsafe_b64decode(parts[0] + "=" * (-len(parts[0]) % 4)))
+        except (ValueError, UnicodeError):
+            header = None
+        if isinstance(header, dict) and isinstance(header.get("alg"), str):
+            if not parts[2] or not re.fullmatch(r"[A-Za-z0-9_-]+", parts[2]):
+                return None
+            # The first signature character changes significant decoded bits,
+            # unlike the unused low bits of a final base64 character.
+            alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+            parts[2] = secrets.choice(alphabet.replace(parts[2][0], "")) + parts[2][1:]
+            replacement[field_name] = ".".join(parts)
+            return replacement
+    if re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value):
+        replacement[field_name] = value[:-1] + format(int(value[-1], 16) ^ 1, "X" if value[-1].isupper() else "x")
+        return replacement
+    positions = [index for index, char in enumerate(value) if char.isascii() and char.isalnum()]
+    if not positions:
+        return None
+    index = positions[-1]
+    alphabet = (
+        "0123456789"
+        if value[index].isdigit()
+        else "abcdefghijklmnopqrstuvwxyz"
+        if value[index].islower()
+        else "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    )
+    altered = secrets.choice(alphabet.replace(value[index], ""))
+    replacement[field_name] = value[:index] + altered + value[index + 1 :]
+    return replacement
+
+
+def _grpc_discriminate_secret(
+    candidate: dict[str, Any], probe: Callable[[str], dict[str, Any]]
+) -> tuple[bool, str | None]:
+    control = _grpc_wrong_secret_candidate(candidate)
+    header = _credential_auth_header(control)
+    if header is None:
+        return False, "a comparable wrong-secret metadata control could not be constructed"
+
+    def diagnostic(detail: Any) -> str:
+        if not isinstance(detail, str):
+            return ""
+        values = {header, header.partition(" ")[2]}
+        if isinstance(control, dict):
+            secret = control.get("password" if control.get("type") == "basic" else "token")
+            if isinstance(secret, str) and secret:
+                values.add(secret)
+        for value in sorted(values, key=len, reverse=True):
+            if value:
+                detail = detail.replace(value, "<wrong-secret control>")
+        return detail
+
+    try:
+        result = probe(header)
+    except (OSError, RuntimeError, ValueError, TypeError) as exc:
+        # A server may echo the synthetic control in an exception. Never put
+        # that generated secret into public diagnostics or the input ledger.
+        return False, f"wrong-secret control unavailable ({type(exc).__name__}): {diagnostic(str(exc))}"
+    if not isinstance(result, dict):
+        return False, "wrong-secret control returned an invalid RPC model"
+    status = _effective_grpc_status(result)
+    call = result.get("call")
+    framed = isinstance(call, dict) and call.get("is_grpc") is True
+    if framed and status == 16:
+        return True, None
+    if framed and status in {0, 5}:
+        return False, "the protected RPC also accepted the wrong-secret control"
+    detail = diagnostic(result.get("error") or (call.get("error") if isinstance(call, dict) else None))
+    reason = f"wrong-secret control inconclusive (grpc_status:{status if status is not None else 'unknown'})"
+    return False, reason + (": " + detail if detail else "")
 
 
 def _try_credentials(
@@ -817,9 +909,6 @@ def _try_credentials(
         health_ok = health_access == _ACCESS_AUTH_REQUIRED and _auth_attempt_success(
             health.get("grpc_status"), bool(health.get("call", {}).get("is_grpc"))
         )
-        if health_ok and health_candidate is None:
-            health_candidate = dict(candidate)
-
         if protocol_flavor == "grpc-web":
             reflection = None
             reflection_ok = False
@@ -835,8 +924,51 @@ def _try_credentials(
             reflection_ok = reflection_access == _ACCESS_AUTH_REQUIRED and _auth_attempt_success(
                 _effective_grpc_status(reflection), bool(reflection.get("call", {}).get("is_grpc"))
             )
-            if reflection_ok and reflection_candidate is None:
-                reflection_candidate = dict(candidate)
+        health_read_ok, reflection_read_ok = health_ok, reflection_ok
+        identity_ok = False
+        verification_reason: str | None = None
+        if health_read_ok:
+
+            def health_control(header: str) -> dict[str, Any]:
+                if protocol_flavor == "grpc-web":
+                    return _grpc_web_health_check_call(
+                        host,
+                        port,
+                        timeout=timeout,
+                        use_tls=use_tls,
+                        authorization=header,
+                        service_name="",
+                        tls_config=tls_config,
+                    )
+                return _health_check_call(
+                    host,
+                    port,
+                    timeout=timeout,
+                    use_tls=use_tls,
+                    authorization=header,
+                    service_name="",
+                    session=session,
+                )
+
+            identity_ok, verification_reason = _grpc_discriminate_secret(candidate, health_control)
+        if not identity_ok and reflection_read_ok:
+            identity_ok, verification_reason = _grpc_discriminate_secret(
+                candidate,
+                lambda header: _reflection_capability_call(
+                    host,
+                    port,
+                    timeout=timeout,
+                    use_tls=use_tls,
+                    authorization=header,
+                    session=session,
+                ),
+            )
+        health_ok = health_read_ok and identity_ok
+        reflection_ok = reflection_read_ok and identity_ok
+        if health_ok and health_candidate is None:
+            health_candidate = dict(candidate)
+        if reflection_ok and reflection_candidate is None:
+            reflection_candidate = dict(candidate)
 
         last_attempt = {
             "candidate": candidate,
@@ -846,6 +978,9 @@ def _try_credentials(
             "reflection_ok": reflection_ok,
             "health_candidate": health_candidate,
             "reflection_candidate": reflection_candidate,
+            "health_access_candidate": dict(candidate) if health_read_ok else None,
+            "reflection_access_candidate": dict(candidate) if reflection_read_ok else None,
+            "verification_reason": verification_reason,
         }
         if required_capability == "health":
             candidate_ok = health_ok
@@ -881,7 +1016,6 @@ def _try_credentials(
         # Authentication on one previously protected RPC remains evidence of
         # valid credentials even when the requested capability is denied.
         # Continue looking for that capability; never promote its permission.
-        identity_ok = health_ok or reflection_ok
         if identity_ok and first_verified_candidate is None:
             first_verified_candidate = dict(candidate)
         verdict = "valid" if identity_ok else "rejected" if rejected else "unverified"
@@ -1165,6 +1299,10 @@ def _audit_grpc_host_detect_steps(
     provided_credentials_ok: bool | None = None
     auth_used: dict[str, Any] | None = None
     auth_error: str | None = None
+    verification_attempted = False
+    verification_reason: str | None = None
+    health_read_candidate: dict[str, Any] | None = None
+    reflection_read_candidate: dict[str, Any] | None = None
     attempted_credentials: list[dict[str, Any]] = []
     if perform_analysis and protocol_flavor != "grpc-web" and (reflection_access == _ACCESS_AUTH_REQUIRED):
         required_credential_capability = "reflection"
@@ -1177,6 +1315,7 @@ def _audit_grpc_host_detect_steps(
     protected_probe_seen = _ACCESS_AUTH_REQUIRED in {health_access, reflection_access}
     should_try_auth = bool(auth_candidates) and protected_probe_seen
     if should_try_auth:
+        verification_attempted = True
         success, matched_candidate, last_attempt = yield _DetectCall(
             _try_credentials,
             (host, port),
@@ -1196,6 +1335,13 @@ def _audit_grpc_host_detect_steps(
         if defcreds:
             attempted_credentials = _public_auth_attempts(last_attempt)
         if isinstance(last_attempt, dict):
+            verification_reason = last_attempt.get("verification_reason")
+            health_read_candidate = last_attempt.get("health_access_candidate")
+            reflection_read_candidate = last_attempt.get("reflection_access_candidate")
+            if isinstance(health_read_candidate, dict):
+                health_access = _merge_access(health_access, _ACCESS_AUTHENTICATED)
+            if isinstance(reflection_read_candidate, dict):
+                reflection_access = _merge_access(reflection_access, _ACCESS_AUTHENTICATED)
             attempted_health_candidate = last_attempt.get("health_candidate")
             attempted_reflection_candidate = last_attempt.get("reflection_candidate")
             if isinstance(attempted_health_candidate, dict):
@@ -1221,10 +1367,12 @@ def _audit_grpc_host_detect_steps(
             if isinstance(last_attempt, dict):
                 health = last_attempt.get("health")
                 reflection = last_attempt.get("reflection")
-                if isinstance(health, dict) and health.get("error"):
-                    auth_error = str(health.get("error"))
-                if not auth_error and isinstance(reflection, dict) and reflection.get("error"):
-                    auth_error = str(reflection.get("error"))
+                errors = [
+                    str(response["error"])
+                    for response in (health, reflection)
+                    if isinstance(response, dict) and response.get("error")
+                ]
+                auth_error = "; ".join(dict.fromkeys(errors)) or None
     auth_duration_ms = int((time.monotonic() - auth_started) * 1000)
     if provided_credentials_ok is True:
         status = "valid_credentials"
@@ -1263,9 +1411,17 @@ def _audit_grpc_host_detect_steps(
             and (current_auth_candidate is not None)
             else None
         )
-        health_deep_auth_used = health_provisional_auth or health_auth_used or _session_state.first_health_auth_used
+        health_deep_auth_used = (
+            health_provisional_auth
+            or health_auth_used
+            or health_read_candidate
+            or _session_state.first_health_auth_used
+        )
         reflection_deep_auth_used = (
-            reflection_provisional_auth or reflection_auth_used or _session_state.first_reflection_auth_used
+            reflection_provisional_auth
+            or reflection_auth_used
+            or reflection_read_candidate
+            or _session_state.first_reflection_auth_used
         )
         health_auth_header = _credential_auth_header(health_deep_auth_used)
         reflection_auth_header = _credential_auth_header(reflection_deep_auth_used)
@@ -1451,23 +1607,62 @@ def _audit_grpc_host_detect_steps(
                 )
         if reflection_provisional_auth is not None:
             if reflection_analysis_satisfied:
-                reflection_auth_used = dict(reflection_provisional_auth)
-                _session_state.reflection_auth_used = dict(reflection_provisional_auth)
-                _session_state.reflection_deep_auth_required = False
-                provided_credentials_ok = True
-                auth_used = dict(reflection_provisional_auth)
-                status = "valid_credentials"
+                verification_attempted = True
+                verified = provided_credentials_ok is True and reflection_provisional_auth == auth_used
+                if (
+                    not verified
+                    and isinstance(reflection, dict)
+                    and _auth_attempt_success(
+                        _effective_grpc_status(reflection), reflection.get("call", {}).get("is_grpc") is True
+                    )
+                ):
+                    verified, verification_reason = _grpc_discriminate_secret(
+                        reflection_provisional_auth,
+                        lambda header: _reflection_list_services_call(
+                            host,
+                            port,
+                            timeout=timeout,
+                            use_tls=use_tls,
+                            authorization=header,
+                            session=native_session,
+                        ),
+                    )
+                if verified:
+                    reflection_auth_used = dict(reflection_provisional_auth)
+                    _session_state.reflection_auth_used = dict(reflection_provisional_auth)
+                    _session_state.reflection_deep_auth_required = False
+                    provided_credentials_ok = True
+                    auth_used = dict(reflection_provisional_auth)
+                    status = "valid_credentials"
             elif reflection_deep_rejection_seen:
                 provided_credentials_ok = False
                 status = "invalid_credentials"
         if health_provisional_auth is not None:
             if health_analysis_satisfied:
-                health_auth_used = dict(health_provisional_auth)
-                _session_state.health_auth_used = dict(health_provisional_auth)
-                _session_state.health_deep_auth_required = False
-                provided_credentials_ok = True
-                auth_used = dict(health_provisional_auth)
-                status = "valid_credentials"
+                verification_attempted = True
+                verified = provided_credentials_ok is True and health_provisional_auth == auth_used
+                if not verified and _auth_attempt_success(
+                    primary_health_status, primary_health.get("call", {}).get("is_grpc") is True
+                ):
+                    verified, verification_reason = _grpc_discriminate_secret(
+                        health_provisional_auth,
+                        lambda header: _grpc_web_health_check_call(
+                            host,
+                            port,
+                            timeout=timeout,
+                            use_tls=use_tls,
+                            authorization=header,
+                            service_name="",
+                            tls_config=_session_state.tls_config,
+                        ),
+                    )
+                if verified:
+                    health_auth_used = dict(health_provisional_auth)
+                    _session_state.health_auth_used = dict(health_provisional_auth)
+                    _session_state.health_deep_auth_required = False
+                    provided_credentials_ok = True
+                    auth_used = dict(health_provisional_auth)
+                    status = "valid_credentials"
             elif health_deep_rejection_seen:
                 provided_credentials_ok = False
                 status = "invalid_credentials"
@@ -1499,9 +1694,12 @@ def _audit_grpc_host_detect_steps(
                     provided_credentials_ok = False
                     status = "invalid_credentials"
             elif invoke_access == _ACCESS_AUTHENTICATED:
-                provided_credentials_ok = True
-                auth_used = invoke_auth_used
-                status = "valid_credentials"
+                # A user-selected method can mutate application state. Never
+                # replay it as an identity control, nor infer secret validation
+                # merely because that credentialed call returned successfully.
+                if provided_credentials_ok is True:
+                    auth_used = invoke_auth_used
+                    status = "valid_credentials"
         data_duration_ms = int((time.monotonic() - data_started) * 1000)
     resolved_access = {_ACCESS_ANONYMOUS, _ACCESS_AUTHENTICATED, _ACCESS_UNSUPPORTED}
     if invoke_path:
@@ -1518,6 +1716,12 @@ def _audit_grpc_host_detect_steps(
         _session_state.health_auth_used = None
     if status == "valid_credentials" and isinstance(auth_used, dict) and (auth_used.get("source") == "defcreds"):
         status = "weak_default_creds"
+    if verification_attempted and provided_credentials_ok is None:
+        reasons = [reason for reason in (verification_reason, auth_error) if reason]
+        verification_reason = (
+            "; ".join(dict.fromkeys(reasons))
+            or "the protected RPC did not independently verify the supplied credential"
+        )
     error_parts: list[str] = []
     if detect_result.get("detect_error") and status in {"fail", "not_grpc"}:
         error_parts.append(str(detect_result.get("detect_error")))
@@ -1541,6 +1745,8 @@ def _audit_grpc_host_detect_steps(
         "provided_username": username,
         "provided_password": password if username is not None and password is not None else None,
         "provided_credentials_ok": provided_credentials_ok,
+        "credential_verification_attempted": verification_attempted,
+        "credential_verification_reason": verification_reason,
         "auth_used": _public_auth_used(auth_used),
         "defcreds_used": bool(defcreds),
         "reflection_enabled": reflection_enabled,
@@ -1660,6 +1866,7 @@ def _format_record(record: dict[str, Any], output_format: str) -> str:
         and credential_attempts
         and status
         in {
+            "detected",
             "auth_required",
             "invalid_credentials",
             "invalid_credentials_anonymous",
@@ -1675,6 +1882,14 @@ def _format_record(record: dict[str, Any], output_format: str) -> str:
     health_supported = record.get("health_supported")
     _ = (services_count, methods_count, reflection_enabled, health_supported)
 
+    if status == "detected" and record.get("credential_verification_attempted") is True:
+        if record.get("provided_credential_type") == "token":
+            label = "token"
+        else:
+            user = record.get("provided_username")
+            password = record.get("provided_password")
+            label = f"{user if user is not None else 'user'}:{password if password else '<empty>'}"
+        return f"{prefix} [*] {label} (unverified: credential verification unavailable)"
     if status in {"detected", "open_no_auth"}:
         return ""
 
@@ -1944,13 +2159,13 @@ def _grpc_marker_color_spans(payload: str) -> list[tuple[int, int, str]]:
         literals=(
             ("(auth required:True)", "bright_green"),
             ("(auth required:False)", "true_red"),
-            ("(auth required:unknown)", "yellow"),
+            ("(auth required:unknown)", "orange"),
             ("(enabled:True)", "true_red"),
             ("(enabled:False)", "bright_green"),
-            ("(enabled:unknown)", "yellow"),
+            ("(enabled:unknown)", "orange"),
             ("(supported:True)", "bright_green"),
             ("(supported:False)", "yellow"),
-            ("(supported:unknown)", "yellow"),
+            ("(supported:unknown)", "orange"),
             ("(transport:tls)", "bright_green"),
             ("(transport:plaintext)", "yellow"),
             ("(transport:-)", "yellow"),
@@ -1958,7 +2173,7 @@ def _grpc_marker_color_spans(payload: str) -> list[tuple[int, int, str]]:
             ("(protocol:grpc-web)", "orange"),
             ("(reflection:enabled)", "true_red"),
             ("(reflection:disable)", "bright_green"),
-            ("(reflection:unknown)", "yellow"),
+            ("(reflection:unknown)", "orange"),
             ("authentication required", "true_red"),
             ("verification unavailable", "orange"),
         )
@@ -1969,6 +2184,7 @@ def _grpc_marker_color_spans(payload: str) -> list[tuple[int, int, str]]:
         ),
         regexes=(
             RegexColorRule(r"token accepted", "true_red"),
+            RegexColorRule(r"\(unverified:[^)]*\)", "orange"),
             RegexColorRule(r"\((services|methods|descriptors|checks):[1-9]\d*\)", "true_red"),
             RegexColorRule(r"\((services|methods|descriptors|checks):0\)", "bright_green"),
             RegexColorRule(r"\((services|methods|descriptors|checks):unknown\)", "orange"),
@@ -2226,6 +2442,8 @@ def _call_audit_grpc_host_with_stage_debug(
     result["stage_failed_at"] = stage_failed_at
     result["stage_durations_ms"] = stage_durations_ms
     result["stage_attempts"] = stage_attempts
+    if result.get("credential_verification_attempted") is True and result.get("provided_credentials_ok") is None:
+        _debug("credential verification unavailable: " + str(result.get("credential_verification_reason") or "unknown"))
     result["debug_events"] = debug_events
     result["debug_events_streamed"] = bool(debug and debug_emit is not None)
     result["elapsed_ms"] = total_ms

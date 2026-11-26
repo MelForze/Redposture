@@ -44,6 +44,9 @@ def test_discovery_reads_scan_key_larger_than_a_small_legacy_budget() -> None:
                         server.sendall(b"+string\r\n")
                     elif command == b"GET":
                         server.sendall(b"$5\r\nvalue\r\n")
+                    elif command == b"CONFIG":
+                        assert args == [b"CONFIG", b"GET", b"*"]
+                        server.sendall(b"*0\r\n")
                     else:
                         raise AssertionError(command)
         except (ConnectionError, OSError):
@@ -55,7 +58,8 @@ def test_discovery_reads_scan_key_larger_than_a_small_legacy_budget() -> None:
         result = discover_redis(discovery_context(), {"status": "open_no_auth"}, client)
         assert result["content_discovery"]["status"] == "complete"
         assert result["key_value_entries"][0] == {"key": "k" * 4096, "value": "value", "error": None}
-        assert seen == [b"SCAN", b"TYPE", b"GET"]
+        assert seen[:-1] == [b"SCAN", b"TYPE", b"GET"]
+        assert seen[-1] == b"CONFIG"
     finally:
         client.close()
         thread.join(2)
@@ -83,6 +87,9 @@ def test_discovery_reads_value_larger_than_a_small_legacy_budget() -> None:
                         server.sendall(b"$5\r\nvalue\r\n")
                     elif command == b"GET":
                         server.sendall(b"$4096\r\n" + b"x" * 4096 + b"\r\n")
+                    elif command == b"CONFIG":
+                        assert args == [b"CONFIG", b"GET", b"*"]
+                        server.sendall(b"*0\r\n")
                     else:
                         raise AssertionError(args)
         except (ConnectionError, OSError):

@@ -68,14 +68,25 @@ def test_application_source_manifest_distinguishes_access_from_read(status):
     assert row["complete"] == (status == 200) and row["denied"] == int(status == 403)
 
 
+def empty_conf_stream(method: str, url: str, *, on_response: Any, on_chunk: Any, **_kwargs: Any) -> HttpResponse:
+    assert method == "GET" and url == "http://localhost:8088/conf"
+    on_response(200, {"Content-Type": "application/json"})
+    on_chunk(b'{"properties":[]}')
+    return HttpResponse(200, b"", {})
+
+
 def test_empty_application_collection_is_a_read_source_not_unavailable():
     ctx = context({"/ws/v1/cluster/apps": (200, {"apps": None})}, discover=True)
-    result = actions().data_record(ctx, {"is_yarn": True, "api_endpoint": "http://qa", "status": "open_no_auth"})[
-        "content_discovery"
-    ]
+    ctx.lifecycle_state.http.request_stream = empty_conf_stream
+    result = actions().data_record(
+        ctx, {"is_yarn": True, "api_endpoint": "http://localhost:8088", "status": "open_no_auth"}
+    )["content_discovery"]
     assert result["status"] == "complete"
     row = next(r for r in result["sources"] if r["id"] == "yarn.application_collection")
     assert row["read"] == 1 and row["complete"]
+
+    conf = next(r for r in result["sources"] if r["id"] == "yarn.exposed_rm_configuration")
+    assert conf["read"] == 0 and conf["complete"] is True
 
 
 def test_cluster_schema_confirms_yarn_without_mutating_requests() -> None:
@@ -202,6 +213,7 @@ def test_discover_scans_all_apps_beyond_inventory_snapshot_limit() -> None:
         for index in range(5001)
     ]
     ctx = context({"/ws/v1/cluster/apps": (200, {"apps": {"app": rows}})}, discover=True, discover_time=60)
+    ctx.lifecycle_state.http.request_stream = empty_conf_stream
     result = actions().data_record(
         ctx,
         {"api_endpoint": "http://localhost:8088", "is_yarn": True, "status": "open_no_auth"},
@@ -210,6 +222,9 @@ def test_discover_scans_all_apps_beyond_inventory_snapshot_limit() -> None:
     assert len(result["app_specs"]) <= 5000
     assert result["content_discovery"]["status"] == "complete"
     assert any(item["type"] == "gitlab_token" for item in result["content_discovery"]["findings"])
+
+    conf = next(r for r in result["content_discovery"]["sources"] if r["id"] == "yarn.exposed_rm_configuration")
+    assert conf["read"] == 0 and conf["complete"] is True
 
 
 def test_discovery_reuses_same_origin_valid_application_snapshot() -> None:
@@ -436,6 +451,9 @@ def test_discover_streams_large_application_list_after_response_cap() -> None:
     ).encode()
 
     def stream(_method: str, _url: str, *, on_chunk: Any, on_response: Any, **_kwargs: Any) -> HttpResponse:
+        if _url == "http://localhost:8088/conf":
+            return empty_conf_stream(_method, _url, on_chunk=on_chunk, on_response=on_response, **_kwargs)
+        assert _url == "http://localhost:8088/ws/v1/cluster/apps"
         on_response(200, {"Content-Type": "application/json"})
         for offset in range(0, len(payload), 257):
             on_chunk(payload[offset : offset + 257])
@@ -446,6 +464,8 @@ def test_discover_streams_large_application_list_after_response_cap() -> None:
     assert record["content_discovery"]["status"] == "complete"
     assert record["app_discovery_partial"] is False
     assert any(item["type"] == "gitlab_token" for item in record["content_discovery"]["findings"])
+    conf = next(r for r in record["content_discovery"]["sources"] if r["id"] == "yarn.exposed_rm_configuration")
+    assert conf["read"] == 0 and conf["complete"] is True
 
 
 def test_discover_streamed_app_keeps_full_long_assignment_in_description() -> None:
@@ -457,6 +477,9 @@ def test_discover_streamed_app_keeps_full_long_assignment_in_description() -> No
     payload = json.dumps({"apps": {"app": [{**APP, "description": "API_TOKEN=" + token}]}}).encode()
 
     def stream(_method: str, _url: str, *, on_chunk: Any, on_response: Any, **_kwargs: Any) -> HttpResponse:
+        if _url == "http://localhost:8088/conf":
+            return empty_conf_stream(_method, _url, on_chunk=on_chunk, on_response=on_response, **_kwargs)
+        assert _url == "http://localhost:8088/ws/v1/cluster/apps"
         on_response(200, {"Content-Type": "application/json"})
         for offset in range(0, len(payload), 257):
             on_chunk(payload[offset : offset + 257])
@@ -468,6 +491,8 @@ def test_discover_streamed_app_keeps_full_long_assignment_in_description() -> No
     values = [item["value"] for item in report["findings"]]
     assert len(values) == 1 and isinstance(values[0], DiskBackedText)
     assert "".join(values[0].iter_text_chunks()) == token
+    conf = next(r for r in report["sources"] if r["id"] == "yarn.exposed_rm_configuration")
+    assert conf["read"] == 0 and conf["complete"] is True
 
 
 @pytest.mark.parametrize("invalid", ["id", "collection"])

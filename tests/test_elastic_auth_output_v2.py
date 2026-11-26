@@ -347,9 +347,19 @@ def test_active_probe_checks_opensearch_own_index_after_generic_index_denial(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     requests: list[tuple[str, str]] = []
+    owned_mapping: dict[str, Any] = {}
+    owned_document: dict[str, Any] = {}
 
     def fake_request(_host: str, _port: int, path: str, _timeout: float, *, method: str = "GET", **_kw: Any):
         requests.append((method, path))
+        if method == "GET" and path == "/logstash/_mapping":
+            return 200, json.dumps({"logstash": {"mappings": owned_mapping}}).encode(), {}, None
+        if method == "GET" and path.startswith("/logstash/_doc/"):
+            return 200, json.dumps({"_source": owned_document, "_seq_no": 0, "_primary_term": 1}).encode(), {}, None
+        if method == "PUT" and path == "/logstash":
+            owned_mapping.update(json.loads(_kw["data"])["mappings"])
+        if method == "PUT" and path.startswith("/logstash/_doc/"):
+            owned_document.update(json.loads(_kw["data"]))
         if method == "PUT" and path.startswith("/redposture-access-probe-"):
             return 403, b'{"error":"forbidden"}', {}, None
         if method == "GET" and path == "/_plugins/_security/authinfo":
@@ -388,21 +398,32 @@ def test_active_probe_cleans_existing_own_index_after_ambiguous_write(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     requests: list[tuple[str, str]] = []
+    owned_mapping: dict[str, Any] = {}
+    owned_document: dict[str, Any] = {}
     document_deletes = 0
 
     def fake_request(_host: str, _port: int, path: str, _timeout: float, *, method: str = "GET", **_kw: Any):
         nonlocal document_deletes
         requests.append((method, path))
+        if method == "GET" and path == "/logstash/_mapping":
+            return 200, json.dumps({"logstash": {"mappings": owned_mapping}}).encode(), {}, None
+        if method == "GET" and path.startswith("/logstash/_doc/"):
+            return 200, json.dumps({"_source": owned_document, "_seq_no": 0, "_primary_term": 1}).encode(), {}, None
+        if method == "PUT" and path == "/logstash":
+            owned_mapping.update(json.loads(_kw["data"])["mappings"])
+        if method == "PUT" and path.startswith("/logstash/_doc/"):
+            owned_document.update(json.loads(_kw["data"]))
         if method == "PUT" and path.startswith("/redposture-access-probe-"):
             return 403, b'{"error":"forbidden"}', {}, None
         if method == "GET" and path == "/_plugins/_security/authinfo":
             return 200, b'{"user_name":"logstash","roles":["own_index"]}', {}, None
         if method == "HEAD" and path == "/logstash":
             return 200, b"", {}, None
+        if method == "HEAD" and path.startswith("/logstash/_doc/"):
+            return 404, b"", {}, None
         if method == "DELETE" and path.startswith("/logstash/_doc/"):
             document_deletes += 1
-            if document_deletes == 1:
-                return 404, b'{"result":"not_found"}', {}, None
+            assert "if_seq_no=0&if_primary_term=1" in path
             return 200, b'{"result":"deleted"}', {}, None
         if method == "PUT" and path.startswith("/logstash/_doc/"):
             return 0, b"", {}, "connection reset after write"
@@ -421,7 +442,7 @@ def test_active_probe_cleans_existing_own_index_after_ambiguous_write(
 
     assert result["credential_write_access"] == "unknown"
     assert result["credential_probe_cleanup"] == "complete"
-    assert document_deletes == 2
+    assert document_deletes == 1
     assert ("DELETE", "/logstash") not in requests
 
 
@@ -483,9 +504,19 @@ def test_active_probe_authinfo_transport_failure_does_not_claim_failed_cleanup(
 
 def test_active_probe_cleans_own_index_after_ambiguous_creation(monkeypatch: pytest.MonkeyPatch) -> None:
     requests: list[tuple[str, str]] = []
+    owned_mapping: dict[str, Any] = {}
+    owned_document: dict[str, Any] = {}
 
     def fake_request(_host: str, _port: int, path: str, _timeout: float, *, method: str = "GET", **_kw: Any):
         requests.append((method, path))
+        if method == "GET" and path == "/logstash/_mapping":
+            return 200, json.dumps({"logstash": {"mappings": owned_mapping}}).encode(), {}, None
+        if method == "GET" and path.startswith("/logstash/_doc/"):
+            return 200, json.dumps({"_source": owned_document, "_seq_no": 0, "_primary_term": 1}).encode(), {}, None
+        if method == "PUT" and path == "/logstash":
+            owned_mapping.update(json.loads(_kw["data"])["mappings"])
+        if method == "PUT" and path.startswith("/logstash/_doc/"):
+            owned_document.update(json.loads(_kw["data"]))
         if method == "PUT" and path.startswith("/redposture-access-probe-"):
             return 403, b'{"error":"forbidden"}', {}, None
         if method == "GET" and path == "/_plugins/_security/authinfo":
@@ -623,6 +654,13 @@ def test_opensearch_resource_access_uses_only_read_only_probes(monkeypatch: pyte
         "credential_indices_access": "allowed",
         "credential_indices_count": 2,
         "credential_documents_access": "allowed",
+        "credential_documents_scope": {
+            "kind": "visible_indices",
+            "indices": ["logs-a", "logs-b"],
+            "catalogue_known": True,
+            "exhaustive_visible": True,
+            "global_access_inferred": False,
+        },
         "credential_cluster_access": "denied",
         "credential_nodes_access": "allowed",
         "credential_nodes_count": 1,
@@ -835,7 +873,7 @@ def test_supported_endpoint_allows_late_success_without_credential_only_privileg
         },
     )
 
-    assert paths == ["/_security/_authenticate", "/_security/_authenticate"]
+    assert paths == ["/_security/_authenticate"] * 4
     assert rejected["auth_probe_status"] == "rejected"
     assert accepted["auth_probe_status"] == "verified"
     assert accepted["status"] == "weak_default_creds"

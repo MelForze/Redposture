@@ -91,7 +91,11 @@ def collect(ctx: Any, record: dict[str, Any], state: Any) -> dict[str, Any]:
                     response_size_cap=limit * 2 + 65536,
                 )
                 if response.error or response.truncated or response.status != 200:
-                    raise ValueError(response.error or f"HTTP {response.status}; execution result unavailable")
+                    output["outcome_unknown"] = bool(response.error or response.truncated)
+                    detail = response.error or f"HTTP {response.status}; execution result unavailable"
+                    if response.truncated:
+                        detail += "; response truncated before execution result was verified"
+                    raise ValueError(detail)
                 data = response.json()
                 error = data.get("error") if isinstance(data, dict) else None
                 match = (

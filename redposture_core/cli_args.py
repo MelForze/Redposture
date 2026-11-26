@@ -626,67 +626,6 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
 
-    from .http_headers import parse_http_header
-
-    http_commands = {
-        "airflow",
-        "clickhouse",
-        "consul",
-        "docker",
-        "docker-registry",
-        "elastic",
-        "etcd",
-        "gitlab",
-        "grafana",
-        "harbor",
-        "jenkins",
-        "jupyter",
-        "kafka",
-        "keycloak",
-        "kubeapi",
-        "minio",
-        "nexus",
-        "nomad",
-        "portainer",
-        "proxmox",
-        "qdrant",
-        "rabbitmq",
-        "spark",
-        "vault",
-        "yarn",
-        "spray",
-    }
-    for name in http_commands:
-        subparser = subparsers.choices.get(name)
-        if subparser is None:
-            continue
-        common = next((group for group in subparser._action_groups if group.title == "Common"), subparser)
-        common.add_argument(
-            "-H",
-            "--header",
-            dest="http_headers",
-            action="append",
-            type=parse_http_header,
-            default=None,
-            metavar="'Name: value'",
-            help="Custom HTTP request header (repeatable; overrides built-in headers).",
-        )
-    exporters_parser = subparsers.choices.get("exporters")
-    if exporters_parser is not None:
-        for action in exporters_parser._actions:
-            if isinstance(action, argparse._SubParsersAction):
-                for name in ("collect", "trigger"):
-                    action.choices[name].add_argument(
-                        "-H",
-                        "--header",
-                        dest="http_headers",
-                        action="append",
-                        type=parse_http_header,
-                        default=None,
-                        metavar="'Name: value'",
-                        help="Custom HTTP request header (repeatable; overrides built-in headers).",
-                    )
-
     from .data_discovery import DISCOVERY_MODULES
     from .discovery_options import add_discovery_budget_flags
 

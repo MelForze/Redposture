@@ -14,22 +14,33 @@ _PAGE_SIZE = 100
 
 
 def discover(ctx: Any, record: dict[str, Any]) -> dict[str, Any]:
-    from .actions import _REALM_PATH, _realms
+    from .actions import _REALM_PATH, _candidate_token, _header_context, _realms
 
     collector = DiscoveryCollector("keycloak", ctx, record)
     collector.declare_sources(
         "realm_catalog", "realm_configs", "clients", "client_credentials", "identity_providers", "components"
     )
     pool = getattr(getattr(ctx, "lifecycle_state", None), "http", None)
-    token = getattr(ctx.args, "_keycloak_token", None) or getattr(ctx.credential, "token", None)
-    if pool is None or not token or record.get("provided_credentials_ok") is not True:
+    token = _candidate_token(ctx)
+    custom_context = _header_context(token)
+    scopes = record.get("request_scopes")
+    observed_read = isinstance(scopes, dict) and any(
+        isinstance(value, dict) and value.get("access") is True for value in scopes.values()
+    )
+    if (
+        pool is None
+        or (not token and custom_context is None)
+        or (record.get("provided_credentials_ok") is not True and custom_context is None and not observed_read)
+    ):
         collector.partial("keycloak", "access_unverified")
         return collector.result()
     base = str(record.get("api_endpoint") or "").rstrip("/")
     if not base:
         collector.partial("keycloak", "api_endpoint_unverified")
         return collector.result()
-    headers = {"Accept": "application/json", "Authorization": "Bearer " + token}
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
 
     def read(path: str, kind: str, *, root: str = "object", scan: bool = True, required: tuple[str, ...] = ()) -> Any:
         return read_json(

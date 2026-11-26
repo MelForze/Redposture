@@ -33,6 +33,7 @@ from ...clients.http_session import HttpSessionPool
 from ...console import Console
 from ...detection_io import DetectCall, DetectDelay, HttpRead, run_sync
 from ...html_fingerprint import markup_evidence
+from ...http_headers import http_auth_header_context
 from ...rendering import CountColorRule, render_colored_marker_line, render_tagged_detail_line
 from ...scheduler import BoundedScheduler
 from ...stage_runtime import (
@@ -76,6 +77,7 @@ class GitLabLifecycleState:
     port: int | None = None
     origin_resolved: bool = False
     web_auth_blocked: bool = False
+    web_observed_user: dict[str, Any] | None = None
 
     def close(self) -> None:
         if self.http is not None:
@@ -298,6 +300,46 @@ def _gitlab_api_headers(token: str | None) -> dict[str, str]:
     return {"PRIVATE-TOKEN": token}
 
 
+def _gitlab_custom_auth_context(token: str | None = None) -> dict[str, Any] | None:
+    context = http_auth_header_context(_gitlab_api_headers(token))
+    if not context.custom_header_names:
+        return None
+    return {
+        "source": "custom_headers",
+        "header_names": list(context.custom_header_names),
+        "replaced_header_names": list(context.replaced_header_names),
+        "reason": "custom HTTP authentication headers ("
+        + ", ".join(context.custom_header_names)
+        + "); request identity is separate from the submitted credential",
+    }
+
+
+def _scope_gitlab_header_record(
+    record: dict[str, Any], token: str | None, *, catalogue_read: bool = False
+) -> dict[str, Any]:
+    context = _gitlab_custom_auth_context(token)
+    if context is None:
+        return record
+    record.update(http_auth_context=context, inventory_source="custom_headers", public_projects_source="custom_headers")
+    record["custom_header_endpoints"] = list(
+        record.get("open_endpoints") or record.get("custom_header_endpoints") or []
+    )
+    record["open_endpoints"] = []
+    if catalogue_read and record.get("token_valid") is not True:
+        for source, destination in (
+            ("token_projects", "custom_header_projects"),
+            ("token_projects_count", "custom_header_projects_count"),
+            ("token_access", "custom_header_access"),
+        ):
+            if source in record:
+                record[destination] = record[source]
+                record[source] = None
+        record["custom_header_projects_error"] = record.get("token_projects_error")
+        # The verifier reason and catalogue reason describe different APIs.
+        record["token_projects_error"] = record.get("credential_verification_reason") or context["reason"]
+    return record
+
+
 def _looks_like_gitlab_user(payload: Any) -> bool:
     if not isinstance(payload, dict):
         return False
@@ -311,6 +353,11 @@ def _looks_like_gitlab_user(payload: Any) -> bool:
         and bool(username.strip())
         and bool(gitlab_fields.intersection(payload))
     )
+
+
+def _gitlab_identity_rejected(status: int, payload: Any) -> bool:
+    """Recognize the native user API rejection, not a proxy's generic 401."""
+    return status == 401 and isinstance(payload, dict) and payload.get("message") == "401 Unauthorized"
 
 
 def _api_get_json(
@@ -421,6 +468,8 @@ def verify_gitlab_web_credentials(ctx: Any, username: str, password: str) -> tup
     state = ctx.lifecycle_state
     if not isinstance(state, GitLabLifecycleState) or state.http is None:
         return None, "GitLab login transport unavailable"
+    state.web_observed_user = None
+    custom_context = _gitlab_custom_auth_context()
     if state.web_auth_blocked:
         return None, "GitLab login attempts stopped after SSO, CAPTCHA or rate limit"
     host, port = str(state.host or ctx.host), int(state.port or ctx.port)
@@ -478,6 +527,8 @@ def verify_gitlab_web_credentials(ctx: Any, username: str, password: str) -> tup
         return None, "GitLab SSO or CAPTCHA login is not checked"
     if posted.status in {200, 401, 422}:
         if _gitlab_login_feedback(posted_text):
+            if custom_context is not None:
+                return None, custom_context["reason"] + "; login feedback has no independent session control"
             return False, "GitLab login rejected"
         if posted.status in {401, 422}:
             return None, f"GitLab login inconclusive status={posted.status}; credential rejection was not confirmed"
@@ -495,6 +546,10 @@ def verify_gitlab_web_credentials(ctx: Any, username: str, password: str) -> tup
         user = _json_loads_bytes(identity.body)
     except json.JSONDecodeError:
         user = None
+    if custom_context is not None:
+        if identity.status == 200 and _looks_like_gitlab_user(user):
+            state.web_observed_user = user
+        return None, custom_context["reason"] + f"; web login identity HTTP {identity.status}"
     if identity.status == 200 and _looks_like_gitlab_user(user) and user.get("username") == username:
         return True, None
     return None, "GitLab identity was not confirmed after login"
@@ -563,7 +618,7 @@ def _extract_access_level(project: dict[str, Any]) -> int | None:
         if not isinstance(section, dict):
             continue
         raw_level = section.get("access_level")
-        if isinstance(raw_level, int):
+        if type(raw_level) is int:
             levels.append(raw_level)
         elif isinstance(raw_level, str) and raw_level.isdigit():
             levels.append(int(raw_level))
@@ -580,70 +635,60 @@ def _status_to_access_flag(status: int) -> bool | None:
     return None
 
 
+def _gitlab_feature_flag(value: Any) -> bool | None:
+    return value if type(value) is bool else None
+
+
 def _probe_project_capabilities(
     host: str,
     port: int,
     timeout: float,
     *,
     use_https: bool,
-    token: str,
+    token: str | None,
     project: dict[str, Any],
 ) -> dict[str, Any]:
     project_id = project.get("id")
-    project_path = _project_path(project)
     project_id_text = str(project_id) if project_id is not None else ""
     encoded_project_id = urllib.parse.quote(project_id_text, safe="") if project_id_text else ""
 
-    repo_read: bool | None = None
-    issues_read: bool | None = None
-    members_read: bool | None = None
-    repo_error: str | None = None
-    issues_error: str | None = None
-    members_error: str | None = None
+    def read_resource(suffix: str) -> tuple[bool | None, str | None]:
+        if not encoded_project_id:
+            return None, "project id unavailable"
+        path = f"/api/v4/projects/{encoded_project_id}/{suffix}?per_page=1"
+        status, payload, _headers, error = _api_get_json(host, port, path, timeout, use_https=use_https, token=token)
+        if error is not None:
+            return None, error
+        if status == 200:
+            if isinstance(payload, list) and all(isinstance(row, dict) for row in payload):
+                return True, None
+            return None, f"invalid GitLab resource list payload: {path}"
+        detail = payload.get("message") if isinstance(payload, dict) else None
+        reason = f"resource response status={status}: {path}"
+        if detail is not None:
+            reason += "; " + (detail if isinstance(detail, str) else json.dumps(detail, ensure_ascii=False))
+        return (False if status in {401, 403} else None), reason
 
-    if encoded_project_id:
-        repo_status, _repo_json, _repo_headers, repo_error = _api_get_json(
-            host,
-            port,
-            f"/api/v4/projects/{encoded_project_id}/repository/tree?per_page=1",
-            timeout,
-            use_https=use_https,
-            token=token,
-        )
-        repo_read = _status_to_access_flag(repo_status) if repo_error is None else None
-
-        issues_status, _issues_json, _issues_headers, issues_error = _api_get_json(
-            host,
-            port,
-            f"/api/v4/projects/{encoded_project_id}/issues?per_page=1",
-            timeout,
-            use_https=use_https,
-            token=token,
-        )
-        issues_read = _status_to_access_flag(issues_status) if issues_error is None else None
-
-        members_status, _members_json, _members_headers, members_error = _api_get_json(
-            host,
-            port,
-            f"/api/v4/projects/{encoded_project_id}/members/all?per_page=1",
-            timeout,
-            use_https=use_https,
-            token=token,
-        )
-        members_read = _status_to_access_flag(members_status) if members_error is None else None
-
+    repo_read, repo_error = read_resource("repository/tree")
+    issues_read, issues_error = read_resource("issues")
+    members_read, members_error = read_resource("members/all")
+    feature_fields = ("merge_requests_enabled", "issues_enabled", "wiki_enabled", "snippets_enabled")
+    features = {name: _gitlab_feature_flag(project.get(name)) for name in feature_fields}
+    feature_errors = {
+        name: "project metadata did not provide a boolean (" + type(project.get(name)).__name__ + ")"
+        for name, value in features.items()
+        if value is None
+    }
     return {
         "id": project_id,
-        "path_with_namespace": project_path,
+        "path_with_namespace": _project_path(project),
         "visibility": project.get("visibility"),
         "access_level": _extract_access_level(project),
         "repo_read": repo_read,
-        "issues_read": issues_read if bool(project.get("issues_enabled", True)) else False,
+        "issues_read": issues_read,
         "members_read": members_read,
-        "merge_requests_enabled": bool(project.get("merge_requests_enabled", False)),
-        "issues_enabled": bool(project.get("issues_enabled", False)),
-        "wiki_enabled": bool(project.get("wiki_enabled", False)),
-        "snippets_enabled": bool(project.get("snippets_enabled", False)),
+        **features,
+        **({"feature_errors": feature_errors} if feature_errors else {}),
         "http_url_to_repo": project.get("http_url_to_repo"),
         "web_url": project.get("web_url"),
         "repo_error": repo_error,
@@ -710,9 +755,16 @@ def _read_project_pages(
     projects: list[dict[str, Any]] = []
     count = 0
     visited_pages: set[int] = set()
+    catalogue_read = False
+    row_error: str | None = None
 
     def obtained() -> list[dict[str, Any]] | int:
         return count if count_only else projects
+
+    def interrupted(message: str) -> tuple[list[dict[str, Any]] | int | None, str]:
+        if row_error:
+            message = f"{row_error}; {message}"
+        return (obtained(), "partial: " + message) if catalogue_read else (None, message)
 
     while len(visited_pages) < _MAX_PROJECT_PAGES:
         if page in visited_pages:
@@ -737,22 +789,26 @@ def _read_project_pages(
             token=token,
         )
         if error:
-            return (obtained() if count else None), f"partial: {error}" if count else error
+            return interrupted(error)
         if status == 401 or status == 403:
             message = "authentication required"
-            return (obtained() if count else None), f"partial: {message}" if count else message
+            return interrupted(message)
         if status == 404:
             message = "GitLab API v4 not available"
-            return (obtained() if count else None), f"partial: {message}" if count else message
+            return interrupted(message)
         if status != 200:
             message = f"unexpected API status={status}"
-            return (obtained() if count else None), f"partial: {message}" if count else message
+            return interrupted(message)
         if not isinstance(payload, list):
             message = "unexpected API payload"
-            return (obtained() if count else None), f"partial: {message}" if count else message
+            return interrupted(message)
 
         page_items: list[dict[str, Any]] = [item for item in payload if isinstance(item, dict)]
-        if count_only and page == 1:
+        if len(page_items) != len(payload):
+            row_error = "invalid GitLab project items in catalogue"
+        if not payload or page_items:
+            catalogue_read = True
+        if count_only and page == 1 and row_error is None:
             exact = _exact_project_total(headers, page_items, payload_items=len(payload))
             if exact is not None:
                 return exact, None
@@ -767,8 +823,10 @@ def _read_project_pages(
         if len(page_items) >= _MAX_PER_PAGE:
             page += 1
             continue
+        if row_error:
+            return interrupted("catalogue contains skipped malformed rows")
         return obtained(), None
-    return obtained(), "partial: GitLab pagination limit exceeded"
+    return interrupted("GitLab pagination limit exceeded")
 
 
 def _fetch_project_by_ref(
@@ -1164,6 +1222,8 @@ def _audit_gitlab_host(
 
             is_gitlab = bool(login_page) or bool(version)
 
+            custom_context = _gitlab_custom_auth_context(token)
+            custom_user: dict[str, Any] | None = None
             if token_provided:
                 user_status, user_payload, _user_headers, user_error = _api_get_json(
                     host,
@@ -1173,13 +1233,21 @@ def _audit_gitlab_host(
                     use_https=use_https,
                     token=token,
                 )
-                if user_error:
+                header_context = http_auth_header_context(_gitlab_api_headers(token))
+                if custom_context is not None and _looks_like_gitlab_user(user_payload):
+                    custom_user = user_payload
+                if custom_context is not None and not header_context.matches_intended_credentials:
+                    token_valid = None
+                    token_projects_error = custom_context["reason"] + f"; /api/v4/user HTTP {user_status}"
+                    if user_error:
+                        token_projects_error += "; " + user_error
+                elif user_error:
                     token_valid = None
                     token_projects_error = user_error
                 elif user_status == 200 and _looks_like_gitlab_user(user_payload):
                     token_valid = True
                     token_user = user_payload
-                elif user_status == 401:
+                elif _gitlab_identity_rejected(user_status, user_payload):
                     token_valid = False
                     token_projects_error = "invalid token"
                 elif user_status == 403:
@@ -1192,37 +1260,38 @@ def _audit_gitlab_host(
                     token_valid = None
                     token_projects_error = f"unexpected /api/v4/user status={user_status}"
 
-                if token_valid and run_deep_checks:
-                    token_projects_all, token_projects_error = _paginate_projects(
-                        host,
-                        port,
-                        timeout,
-                        use_https=use_https,
-                        token=token,
-                        public_only=False,
+            credential_reason = token_projects_error
+            if (token_valid is True or custom_context is not None) and run_deep_checks:
+                token_projects_all, token_projects_error = _paginate_projects(
+                    host,
+                    port,
+                    timeout,
+                    use_https=use_https,
+                    token=token,
+                    public_only=False,
+                )
+                if isinstance(token_projects_all, list):
+                    token_projects = [
+                        item for item in token_projects_all if _project_matches_filters(item, project_filters)
+                    ]
+                    scheduler = BoundedScheduler[dict[str, Any], dict[str, Any]](
+                        max_workers=max(1, min(workers, 20)),
+                        max_inflight=max(1, min(workers, 20)) * 4,
                     )
-                    if isinstance(token_projects_all, list):
-                        token_projects = [
-                            item for item in token_projects_all if _project_matches_filters(item, project_filters)
-                        ]
-                        scheduler = BoundedScheduler[dict[str, Any], dict[str, Any]](
-                            max_workers=max(1, min(workers, 20)),
-                            max_inflight=max(1, min(workers, 20)) * 4,
+
+                    def _probe_project(project: dict[str, Any]) -> dict[str, Any]:
+                        return _probe_project_capabilities(
+                            host,
+                            port,
+                            timeout,
+                            use_https=use_https,
+                            token=token or "",
+                            project=project,
                         )
 
-                        def _probe_project(project: dict[str, Any]) -> dict[str, Any]:
-                            return _probe_project_capabilities(
-                                host,
-                                port,
-                                timeout,
-                                use_https=use_https,
-                                token=token or "",
-                                project=project,
-                            )
-
-                        for _project, access_record in scheduler.iter_completed(token_projects, _probe_project):
-                            token_access.append(access_record)
-                        token_access.sort(key=lambda item: str(item.get("path_with_namespace") or ""))
+                    for _project, access_record in scheduler.iter_completed(token_projects, _probe_project):
+                        token_access.append(access_record)
+                    token_access.sort(key=lambda item: str(item.get("path_with_namespace") or ""))
 
             clone_candidates: list[dict[str, Any]] = []
             if clone and run_deep_checks:
@@ -1298,37 +1367,50 @@ def _audit_gitlab_host(
                     computed_status = "detected"
             else:
                 computed_status = "not_gitlab"
-            return {
-                "timestamp": utc_now_iso(),
-                "host": host,
-                "port": port,
-                "https": use_https,
-                "is_gitlab": is_gitlab,
-                "status": computed_status,
-                "login_page": login_page,
-                "auth_required": True if sso is not None and is_gitlab else None,
-                "auth_method": "sso" if sso is not None and is_gitlab else None,
-                "sso_provider": sso.provider if sso is not None and is_gitlab else None,
-                "sso_protocol": sso.protocol if sso is not None and is_gitlab else None,
-                "sso_evidence": list(sso.evidence) if sso is not None and is_gitlab else [],
-                "version": version,
-                "open_endpoints": open_endpoints,
-                "public_projects": public_projects,
-                "public_projects_error": public_projects_error,
-                "project_filters": list(project_filters),
-                "token_provided": token_provided,
-                "token_valid": token_valid,
-                "token_user": token_user,
-                "token_projects": token_projects,
-                "token_projects_error": token_projects_error,
-                "token_access": token_access,
-                "clone_requested": bool(clone),
-                "clone_scope": clone_scope,
-                "clone_dir": clone_dir if clone else None,
-                "clone_results": clone_results,
-                "elapsed_ms": int((time.monotonic() - started) * 1000),
-                "error": None,
-            }
+            return _scope_gitlab_header_record(
+                {
+                    "timestamp": utc_now_iso(),
+                    "host": host,
+                    "port": port,
+                    "https": use_https,
+                    "is_gitlab": is_gitlab,
+                    "status": computed_status,
+                    "login_page": login_page,
+                    "auth_required": True if sso is not None and is_gitlab else None,
+                    "auth_method": "sso" if sso is not None and is_gitlab else None,
+                    "sso_provider": sso.provider if sso is not None and is_gitlab else None,
+                    "sso_protocol": sso.protocol if sso is not None and is_gitlab else None,
+                    "sso_evidence": list(sso.evidence) if sso is not None and is_gitlab else [],
+                    "version": version,
+                    "open_endpoints": open_endpoints,
+                    "public_projects": public_projects if projects_all is not None else None,
+                    "public_projects_error": public_projects_error,
+                    "project_filters": list(project_filters),
+                    "token_provided": token_provided,
+                    "token_valid": token_valid,
+                    "token_user": token_user,
+                    **(
+                        {"custom_header_user": custom_user, "credential_verification_reason": credential_reason}
+                        if custom_context is not None
+                        else {}
+                    ),
+                    "token_projects": None
+                    if (token_valid is True or custom_context is not None)
+                    and run_deep_checks
+                    and token_projects_all is None
+                    else token_projects,
+                    "token_projects_error": token_projects_error,
+                    "token_access": token_access,
+                    "clone_requested": bool(clone),
+                    "clone_scope": clone_scope,
+                    "clone_dir": clone_dir if clone else None,
+                    "clone_results": clone_results,
+                    "elapsed_ms": int((time.monotonic() - started) * 1000),
+                    "error": None,
+                },
+                token,
+                catalogue_read=run_deep_checks,
+            )
         except (OSError, ValueError, ConnectionError) as exc:
             last_error = str(exc)
             if attempt >= attempts - 1:
@@ -1425,7 +1507,7 @@ def _format_record(record: dict[str, Any], output_format: str) -> str:
 def _project_summary_line(project: dict[str, Any]) -> str:
     path = _project_path(project)
     visibility = str(project.get("visibility") or "-")
-    archived = "True" if bool(project.get("archived")) else "False"
+    archived = _bool_text(_gitlab_feature_flag(project.get("archived")))
     return f"{path} (visibility:{visibility}) (archived:{archived})"
 
 
@@ -1436,9 +1518,9 @@ def _token_access_summary_line(item: dict[str, Any]) -> str:
     repo_text = _bool_text(item.get("repo_read"))
     issues_text = _bool_text(item.get("issues_read"))
     members_text = _bool_text(item.get("members_read"))
-    mr_text = "True" if bool(item.get("merge_requests_enabled")) else "False"
-    wiki_text = "True" if bool(item.get("wiki_enabled")) else "False"
-    snippets_text = "True" if bool(item.get("snippets_enabled")) else "False"
+    mr_text = _bool_text(_gitlab_feature_flag(item.get("merge_requests_enabled")))
+    wiki_text = _bool_text(_gitlab_feature_flag(item.get("wiki_enabled")))
+    snippets_text = _bool_text(_gitlab_feature_flag(item.get("snippets_enabled")))
     return (
         f"{path} (access:{access_text}) (repo:{repo_text}) (issues:{issues_text}) "
         f"(members:{members_text}) (mr:{mr_text}) (wiki:{wiki_text}) (snippets:{snippets_text})"
@@ -1477,17 +1559,20 @@ def _format_detail_records(record: dict[str, Any], output_format: str) -> list[s
             lines.append(f"{prefix} {path} status={status}")
 
     public_projects = record.get("public_projects")
+    header_catalogue = record.get("public_projects_source") == "custom_headers"
+    public_access_label = "HTTP header access to public projects" if header_catalogue else "public access"
+    public_heading = "Public Projects (context:custom HTTP headers)" if header_catalogue else "Public Projects"
     if isinstance(public_projects, list):
         if normalized_filters:
             lines.append(f"{prefix} [*] Project Filter ({len(normalized_filters)}): {','.join(normalized_filters)}")
-            lines.append(f"{prefix} [+] public access (projects:{len(public_projects)},filtered:True)")
+            lines.append(f"{prefix} [+] {public_access_label} (projects:{len(public_projects)},filtered:True)")
         else:
-            lines.append(f"{prefix} [+] public access (projects:{len(public_projects)})")
+            lines.append(f"{prefix} [+] {public_access_label} (projects:{len(public_projects)})")
         if public_projects:
             if normalized_filters:
-                lines.append(f"{prefix} [*] Public Projects (filtered)")
+                lines.append(f"{prefix} [*] {public_heading} (filtered)")
             else:
-                lines.append(f"{prefix} [*] Public Projects")
+                lines.append(f"{prefix} [*] {public_heading}")
             for project in sorted(
                 (item for item in public_projects if isinstance(item, dict)),
                 key=lambda item: _project_path(item),
@@ -1704,37 +1789,40 @@ def _detect_gitlab_steps(ctx: Any, options: dict[str, Any]) -> Any:
                 payload = None
             version = _detect_version_payload(payload)
         if login_page or version is not None:
-            return {
-                "timestamp": utc_now_iso(),
-                "host": str(ctx.host),
-                "port": int(ctx.port),
-                "https": use_https,
-                "is_gitlab": True,
-                "status": "detected",
-                "login_page": login_page,
-                "auth_required": True if sso is not None else None,
-                "auth_method": "sso" if sso is not None else None,
-                "sso_provider": sso.provider if sso is not None else None,
-                "sso_protocol": sso.protocol if sso is not None else None,
-                "sso_evidence": list(sso.evidence) if sso is not None else [],
-                "version": version,
-                "open_endpoints": [],
-                "public_projects": [],
-                "public_projects_error": None,
-                "project_filters": list(options["project_filters"]),
-                "token_provided": False,
-                "token_valid": None,
-                "token_user": None,
-                "token_projects": [],
-                "token_projects_error": None,
-                "token_access": [],
-                "clone_requested": bool(options["clone"]),
-                "clone_scope": None,
-                "clone_dir": options["clone_dir"] if options["clone"] else None,
-                "clone_results": [],
-                "elapsed_ms": int((time.monotonic() - started) * 1000),
-                "error": None,
-            }
+            return _scope_gitlab_header_record(
+                {
+                    "timestamp": utc_now_iso(),
+                    "host": str(ctx.host),
+                    "port": int(ctx.port),
+                    "https": use_https,
+                    "is_gitlab": True,
+                    "status": "detected",
+                    "login_page": login_page,
+                    "auth_required": True if sso is not None else None,
+                    "auth_method": "sso" if sso is not None else None,
+                    "sso_provider": sso.provider if sso is not None else None,
+                    "sso_protocol": sso.protocol if sso is not None else None,
+                    "sso_evidence": list(sso.evidence) if sso is not None else [],
+                    "version": version,
+                    "open_endpoints": [],
+                    "public_projects": [],
+                    "public_projects_error": None,
+                    "project_filters": list(options["project_filters"]),
+                    "token_provided": False,
+                    "token_valid": None,
+                    "token_user": None,
+                    "token_projects": [],
+                    "token_projects_error": None,
+                    "token_access": [],
+                    "clone_requested": bool(options["clone"]),
+                    "clone_scope": None,
+                    "clone_dir": options["clone_dir"] if options["clone"] else None,
+                    "clone_results": [],
+                    "elapsed_ms": int((time.monotonic() - started) * 1000),
+                    "error": None,
+                },
+                None,
+            )
         last_error = login_error or version_error
         if last_error is None:
             return {
@@ -1780,11 +1868,16 @@ def authenticate_gitlab(ctx: Any, detect_record: Any, options: dict[str, Any]) -
         use_https=bool(record.get("https")),
         token=token,
     )
-    if error is not None:
+    header_context = http_auth_header_context(_gitlab_api_headers(token))
+    custom_context = _gitlab_custom_auth_context(token)
+    confounded = custom_context is not None and not header_context.matches_intended_credentials
+    if confounded:
+        state.token_valid = None
+    elif error is not None:
         state.token_valid = None
     elif status == 200 and _looks_like_gitlab_user(payload):
         state.token_valid = True
-    elif status == 401:
+    elif _gitlab_identity_rejected(status, payload):
         state.token_valid = False
     else:
         state.token_valid = None
@@ -1795,12 +1888,17 @@ def authenticate_gitlab(ctx: Any, detect_record: Any, options: dict[str, Any]) -
         if state.token_valid
         else "invalid token"
         if state.token_valid is False
-        else "credential verification unavailable"
+        else f"credential verification unavailable: /api/v4/user HTTP {status}"
     )
-    if error is None and status == 403:
+    if confounded:
+        assert custom_context is not None
+        state.token_error = (
+            custom_context["reason"] + "; /api/v4/user HTTP " + str(status) + ("; " + error if error else "")
+        )
+    elif error is None and status == 403:
         state.token_valid = None
         state.token_capability = None
-        state.token_error = "identity access denied without token evidence"
+        state.token_error = "identity access denied without token evidence: /api/v4/user HTTP 403"
     elif error is None and status == 401:
         probe_errors: list[str] = []
         for project_ref in options["project_filters"]:
@@ -1820,6 +1918,18 @@ def authenticate_gitlab(ctx: Any, detect_record: Any, options: dict[str, Any]) -
                 probe_errors.append(repository_error)
         if state.token_valid is not True and probe_errors:
             state.token_error = "; ".join(dict.fromkeys(probe_errors))
+    if state.token_valid is None:
+        if isinstance(payload, dict):
+            detail = payload.get("message") or payload.get("error")
+            if detail is not None:
+                state.token_error = (
+                    str(state.token_error)
+                    + "; "
+                    + (detail if isinstance(detail, str) else json.dumps(detail, ensure_ascii=False))
+                )
+        debug_emit = getattr(ctx, "debug_emit", None)
+        if callable(debug_emit):
+            debug_emit(f"gitlab token verification unavailable reason={state.token_error}")
     record.update(
         {
             "timestamp": utc_now_iso(),
@@ -1831,12 +1941,16 @@ def authenticate_gitlab(ctx: Any, detect_record: Any, options: dict[str, Any]) -
                 else "detected"
             ),
             "token_provided": True,
+            "token": token,
             "token_valid": state.token_valid,
             "token_user": state.token_user,
             "token_capability": state.token_capability,
             "token_projects_error": state.token_error if not state.token_valid else None,
         }
     )
+    if custom_context is not None and _looks_like_gitlab_user(payload):
+        record["custom_header_user"] = payload
+    record["credential_verification_reason"] = state.token_error
     if state.token_valid is True and not record.get("version"):
         version_status, version_payload, _headers, version_error = _api_get_json(
             str(ctx.host),
@@ -1848,7 +1962,7 @@ def authenticate_gitlab(ctx: Any, detect_record: Any, options: dict[str, Any]) -
         )
         if version_error is None and version_status == 200:
             record["version"] = _detect_version_payload(version_payload)
-    return record
+    return _scope_gitlab_header_record(record, token)
 
 
 def collect_gitlab_data(ctx: Any, source_record: Any, options: dict[str, Any]) -> dict[str, Any]:
@@ -1863,12 +1977,14 @@ def collect_gitlab_data(ctx: Any, source_record: Any, options: dict[str, Any]) -
     timeout = float(getattr(ctx.args, "timeout", 5.0))
     use_https = bool(record.get("https"))
     token = str(ctx.credential.token or "").strip() or None
+    custom_context = _gitlab_custom_auth_context(token)
+    token_valid = record.get("token_valid") if "token_valid" in record else state.token_valid
     project_filters = list(options["project_filters"])
     count_only = bool(options.get("count_only")) and not (
         options.get("show_repositories") or project_filters or options["clone"]
     )
-    public_count: int | None = 0
-    token_count: int | None = 0
+    public_count: int | None = None
+    token_count: int | None = None
     read_catalogue = _count_projects if count_only else _paginate_projects
     open_endpoints: list[dict[str, Any]] = []
     if not token and record.get("version"):
@@ -1892,14 +2008,14 @@ def collect_gitlab_data(ctx: Any, source_record: Any, options: dict[str, Any]) -
         else []
     )
     if count_only:
-        public_count = public_all if isinstance(public_all, int) else 0
+        public_count = public_all if type(public_all) is int else None
     if public_all is not None and not token:
         open_endpoints.append({"path": "/api/v4/projects?visibility=public", "status": 200})
 
     token_projects: list[dict[str, Any]] = []
     token_access: list[dict[str, Any]] = []
     token_projects_error = state.token_error
-    if state.token_valid and token:
+    if (token_valid is True and token) or custom_context is not None:
         token_all, token_projects_error = read_catalogue(
             host,
             port,
@@ -1909,7 +2025,7 @@ def collect_gitlab_data(ctx: Any, source_record: Any, options: dict[str, Any]) -
             public_only=False,
         )
         if count_only:
-            token_count = token_all if isinstance(token_all, int) else 0
+            token_count = token_all if type(token_all) is int else None
         if isinstance(token_all, list):
             token_projects = [item for item in token_all if _project_matches_filters(item, project_filters)]
 
@@ -1943,7 +2059,11 @@ def collect_gitlab_data(ctx: Any, source_record: Any, options: dict[str, Any]) -
             for _project, access in completed_projects:
                 token_access.append(access)
             token_access.sort(key=lambda item: str(item.get("path_with_namespace") or ""))
-        if state.token_capability == "repository" and not token_projects:
+        if (
+            record.get("token_capability", state.token_capability) == "repository"
+            and token_valid is True
+            and not token_projects
+        ):
             token_projects = [
                 {
                     "id": None,
@@ -1962,8 +2082,8 @@ def collect_gitlab_data(ctx: Any, source_record: Any, options: dict[str, Any]) -
     clone_results: list[dict[str, Any]] = []
     clone_scope: str | None = None
     if options["clone"]:
-        clone_scope = "token" if state.token_valid else "public"
-        clone_candidates = list(token_projects if state.token_valid else public_projects)
+        clone_scope = "token" if token_valid else "public"
+        clone_candidates = list(token_projects if token_valid else public_projects)
         if project_filters:
             for ref in project_filters:
                 if any(_project_matches_filters(project, [ref]) for project in clone_candidates):
@@ -1973,7 +2093,7 @@ def collect_gitlab_data(ctx: Any, source_record: Any, options: dict[str, Any]) -
                     port,
                     timeout,
                     use_https=use_https,
-                    token=token if state.token_valid else None,
+                    token=token if token_valid else None,
                     project_ref=ref,
                 )
                 if fetched is not None and _project_matches_filters(fetched, project_filters):
@@ -1999,7 +2119,7 @@ def collect_gitlab_data(ctx: Any, source_record: Any, options: dict[str, Any]) -
                 host,
                 port,
                 use_https=use_https,
-                token=token if state.token_valid else None,
+                token=token if token_valid else None,
                 clone_dir=str(options["clone_dir"]),
             )
 
@@ -2017,10 +2137,12 @@ def collect_gitlab_data(ctx: Any, source_record: Any, options: dict[str, Any]) -
     record.update(
         {
             "open_endpoints": open_endpoints,
-            "public_projects": None if count_only else public_projects,
+            "public_projects": None if count_only or public_all is None else public_projects,
             "public_projects_error": public_error,
             "project_filters": project_filters,
-            "token_projects": None if count_only else token_projects,
+            "token_projects": None
+            if count_only or (((token_valid is True and token) or custom_context is not None) and token_all is None)
+            else token_projects,
             "token_projects_error": token_projects_error,
             "token_access": token_access,
             "clone_requested": bool(options["clone"]),
@@ -2032,6 +2154,20 @@ def collect_gitlab_data(ctx: Any, source_record: Any, options: dict[str, Any]) -
     if count_only:
         record["public_projects_count"] = public_count
         record["token_projects_count"] = token_count
+    debug_emit = getattr(ctx, "debug_emit", None)
+    if callable(debug_emit):
+        for scope in ("public", "token"):
+            reason = record.get(f"{scope}_projects_error")
+            if reason:
+                debug_emit(f"gitlab {scope} project catalogue reason={reason}")
+        for access in token_access:
+            for field in ("repo_error", "issues_error", "members_error", "feature_errors"):
+                reason = access.get(field)
+                if reason:
+                    debug_emit(
+                        f"gitlab project id={access.get('id')} {field}=" + json.dumps(reason, ensure_ascii=False)
+                    )
+    record = _scope_gitlab_header_record(record, token, catalogue_read=True)
     state.deep_record = record
     return record
 

@@ -15,7 +15,7 @@ _PAGE_SIZE = 100
 
 
 def discover(ctx: Any, record: dict[str, Any]) -> dict[str, Any]:
-    from .actions import _grafana_request_headers
+    from .actions import _grafana_header_context, _grafana_request_headers, _grafana_selected_request_header
 
     collector = DiscoveryCollector("grafana", ctx, record)
     collector.declare_sources("dashboard_catalog", "dashboards", "datasources", "contact_points", "alert_rules")
@@ -28,13 +28,20 @@ def discover(ctx: Any, record: dict[str, Any]) -> dict[str, Any]:
             record.get("auth_required") is False
             or record.get("provided_credentials_ok") is True
             or record.get("default_credentials")
+            or _grafana_header_context() is not None
+            or record.get("datasource_source") == "supplied_token_unverified"
         )
     ):
         collector.partial("grafana", "access_unverified")
         return collector.result()
     headers = {"Accept": "application/json"}
-    if state.auth_header:
-        headers["Authorization"] = state.auth_header
+    auth_header = (
+        _grafana_selected_request_header(ctx)
+        if _grafana_header_context() is not None or record.get("datasource_source") == "supplied_token_unverified"
+        else state.auth_header
+    )
+    if auth_header:
+        headers["Authorization"] = auth_header
 
     def read(
         path: str, source_class: str, *, root: str = "object", scan: bool = True, required: tuple[str, ...] = ()

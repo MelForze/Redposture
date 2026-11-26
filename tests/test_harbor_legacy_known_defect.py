@@ -15,6 +15,8 @@ def test_harbor_18_uses_legacy_identity_endpoint_after_v2_404(monkeypatch: pytes
         if path == "/api/v2.0/users/current":
             return 404, b"not found", {}, None
         if path == "/api/users/current":
+            if _kwargs.get("headers") != actions._auth_headers("admin", "Harbor12345", None):
+                return 401, b"", {}, None
             return 200, b'{"user_id":1,"username":"admin"}', {}, None
         pytest.fail(f"unexpected endpoint: {path}")
 
@@ -23,7 +25,7 @@ def test_harbor_18_uses_legacy_identity_endpoint_after_v2_404(monkeypatch: pytes
         "harbor", "127.0.0.1", 18280, 5.0, "admin", "Harbor12345", None, anonymous_probe=None
     )
     assert verified is True and reason is None
-    assert requests == ["/api/v2.0/users/current", "/api/users/current"]
+    assert requests == ["/api/v2.0/users/current", "/api/users/current", "/api/users/current", "/api/users/current"]
 
 
 @pytest.mark.parametrize(

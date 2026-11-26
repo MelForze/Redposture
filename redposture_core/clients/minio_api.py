@@ -12,12 +12,14 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlencode, urlsplit
 from xml.etree import ElementTree
 
 from ..detection_io import DetectCall, HttpRead, run_sync
+from ..http_headers import http_auth_header_context, merge_custom_http_headers
 from . import s3_sigv4
 
 if TYPE_CHECKING:
@@ -330,6 +332,79 @@ class MinioClient:
 
     def admin_info(self, *, signed: bool = True) -> MinioResponse:
         return run_sync(MinioClient._detect_admin_info_steps(self, signed=signed))
+
+    def admin_config_stream(
+        self,
+        *,
+        on_chunk: Callable[[bytes], Any],
+        on_response: Callable[[int, Mapping[str, str]], Any],
+        timeout: float | None = None,
+        deadline: float | None = None,
+    ) -> MinioResponse:
+        """Read one authorized v3 export with this exact signing secret/origin."""
+        if not isinstance(self.access_key, str) or not isinstance(self.secret_key, str):
+            return MinioResponse(0, {}, b"", transport_error="selected_secret_unavailable")
+        # A fixed authentication header is a distinct actor. Export decryption
+        # must never guess that the selected SigV4 secret belongs to that actor.
+        if http_auth_header_context().custom_header_names or any(
+            key.lower()
+            in {"authorization", "cookie", "host", "x-amz-date", "x-amz-security-token", "x-amz-content-sha256"}
+            for key in merge_custom_http_headers({})
+        ):
+            return MinioResponse(0, {}, b"", transport_error="selected_actor_unavailable")
+        url = self.base_url + "/minio/admin/v3/config"
+        parsed = urlsplit(url)
+        host = str(parsed.hostname or "")
+        authority = f"[{host}]" if ":" in host else host
+        if self.port != (443 if self.scheme == "https" else 80):
+            authority += f":{self.port}"
+        headers = merge_custom_http_headers({"Accept": "application/json", "Accept-Encoding": "identity"})
+        headers = {
+            key: value
+            for key, value in headers.items()
+            if key.lower()
+            not in {"authorization", "host", "x-amz-date", "x-amz-content-sha256", "x-amz-security-token"}
+        }
+        headers.update(
+            {
+                "Host": authority,
+                **s3_sigv4.sign_request(
+                    method="GET",
+                    host=authority,
+                    path=parsed.path,
+                    query="",
+                    headers=headers,
+                    payload_hash=s3_sigv4.EMPTY_PAYLOAD_HASH,
+                    access_key=self.access_key,
+                    secret_key=self.secret_key,
+                    session_token=self.session_token,
+                ),
+            }
+        )
+        response = self._pool.request_stream(
+            "GET",
+            url,
+            headers=headers,
+            on_chunk=on_chunk,
+            on_response=on_response,
+            timeout=timeout,
+            deadline=deadline,
+            chunk_size=65536,
+            allow_cross_origin_redirects=False,
+            preserve_authorization_on_cross_origin=False,
+            follow_redirects_enabled=False,
+            stream_response_body=True,
+        )
+        return MinioResponse(
+            http_status=int(response.status),
+            headers=dict(response.headers or {}),
+            body=b"",
+            transport_error=response.error,
+            request_url=response.request_url,
+            final_url=response.final_url,
+            redirect_history=tuple(response.redirect_history or ()),
+            truncated=bool(response.truncated),
+        )
 
     def _detect_admin_info_steps(self, *, signed: bool = True) -> Any:
         return (yield DetectCall(self._request, ("GET", "/minio/admin/v3/info", ""), {"signed": signed}))

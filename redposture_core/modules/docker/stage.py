@@ -8,6 +8,7 @@ from typing import Any
 from ...audit_config import AuditConfig
 from ...audit_models import AuditRecord
 from ...console import Console
+from ...scheduler import NestedSchedulerCancelled
 from ...stage_runtime import (
     AuditCommandPlan,
     ModuleAuditSpec,
@@ -15,6 +16,7 @@ from ...stage_runtime import (
     build_basic_audit_plan,
     run_basic_host_audit,
 )
+from ...storage_discovery import DiscoveryCollector
 from . import actions, policy, render
 
 _DEFAULT_PORT = 2375
@@ -37,7 +39,21 @@ def build_docker_spec(args: Any) -> ModuleAuditSpec:
             ready(payload)
         from .discover import discover
 
-        payload["content_discovery"] = discover(ctx, payload)
+        collector = DiscoveryCollector("docker", ctx, payload)
+        try:
+            payload["content_discovery"] = discover(ctx, payload, collector=collector)
+        except NestedSchedulerCancelled as exc:
+            collector.partial("docker/discovery", "cancelled")
+            completed = collector.result()
+            content_sources = {"docker.cached_system_info", "docker.container_configs", "docker.image_configs"}
+            if not completed["findings"] and not any(
+                source["id"] in content_sources and source["read"] > 0 for source in completed.get("sources", [])
+            ):
+                raise
+            payload["content_discovery"] = completed
+            payload["cancelled"] = True
+            payload["partial"] = True
+            payload["error"] = str(exc) or "Docker discovery cancelled"
         return AuditRecord.from_mapping(payload, module="docker", service="docker")
 
     spec = ModuleAuditSpec(

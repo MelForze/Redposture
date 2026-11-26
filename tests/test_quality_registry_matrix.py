@@ -46,7 +46,11 @@ def test_registry_credential_requires_product_specific_protected_identity(
     def request(_host: str, _port: int, _method: str, path: str, _timeout: float, **kwargs: object):
         authorized = bool(kwargs.get("headers", {}).get("Authorization"))
         requested.append((path, authorized))
+        if authorized and kwargs.get("headers") != actions._auth_headers("alice", "secret", None):
+            return 401, b"", {"docker-distribution-api-version": "registry/2.0"}, None
         if product == "harbor":
+            if not authorized and identity == "valid":
+                return 401, b"", {}, None
             if identity == "invalid":
                 return 401, b"", {}, None
             if identity == "anonymous":

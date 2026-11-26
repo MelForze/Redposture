@@ -308,7 +308,13 @@ def etcd_inventory_errors(record: dict[str, Any], *, limited: bool, selected: st
     ):
         return ["etcd inventory has no accepted product/account"]
     if selected:
-        expected = {"key": selected, "value": VALUES.get(selected), "error": None, "api": "v3"}
+        expected: dict[str, Any] = {
+            "key": selected,
+            "value": VALUES.get(selected),
+            "error": None,
+            "api": "v3",
+            "found": selected in VALUES,
+        }
         if limited and selected != "/services/billing/config":
             return (
                 []

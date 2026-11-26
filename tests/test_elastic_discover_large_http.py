@@ -38,6 +38,8 @@ def test_large_single_hit_preserves_late_token_after_transport_portion() -> None
                 return b'{"large":{"mappings":{"properties":{"message":{"type":"text"}}}}}'
             if "/_settings" in path and not path.startswith(("/_cluster", "/_nodes")):
                 return b'{"large":{"settings":{}}}'
+            if "/_alias" in path:
+                return b'{"large":{"aliases":{}}}'
             if path.endswith("/_pit") and method == "POST":
                 return b'{"id":"pit-qa"}'
             if method == "DELETE":

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import re
 import sys
@@ -16,6 +17,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from dataclasses import field as dc_field
+from datetime import datetime
 from typing import Any
 
 from ...clients.http_api import (
@@ -59,11 +61,10 @@ _STAGE_AUTH_INFERENCE = "auth_inference_credentials"
 _STAGE_ACCESS_CAPABILITIES = "access_capabilities"
 _STAGE_DATA = "data"
 _THREAD_LOCAL_DEBUG_EMIT = threading.local()
-_BEARER_TOKEN_CACHE: dict[tuple[str, str, str, str], str] = {}
-_BEARER_TOKEN_CACHE_LOCK = threading.Lock()
-
 _RegistryProbe = tuple[int, bytes, dict[str, str], str | None]
 _RegistryCredentialKey = tuple[str | None, str | None, str | None, str]
+_RegistryBearerKey = tuple[str, str, str, str, str, str, int, str]
+_REGISTRY_TOKEN_CACHE_ENTRIES = 256
 
 
 @dataclass
@@ -71,10 +72,13 @@ class RegistryLifecycleState:
     anonymous_probe: _RegistryProbe | None = None
     anonymous_nexus: tuple[dict[str, Any] | None, str | None] | None = None
     anonymous_nexus_repositories: list[dict[str, Any]] | None = None
+    anonymous_nexus_repository_error: str | None = None
     credential_probes: dict[_RegistryCredentialKey, _RegistryProbe] = dc_field(default_factory=dict)
     credential_nexus: dict[_RegistryCredentialKey, tuple[dict[str, Any] | None, str | None]] = dc_field(
         default_factory=dict
     )
+    bearer_tokens: dict[_RegistryBearerKey, tuple[str, float]] = dc_field(default_factory=dict)
+    bearer_lock: Any = dc_field(default_factory=threading.Lock, repr=False)
     http: HttpSessionPool | None = None
     scheme: str | None = None
     host: str | None = None
@@ -82,11 +86,19 @@ class RegistryLifecycleState:
     base_path: str = ""
     origin_resolved: bool = False
     download_client: HttpApiClient | None = None
+    closed: bool = False
 
     def close(self) -> None:
+        self.closed = True
+        with self.bearer_lock:
+            self.bearer_tokens.clear()
+        self.download_client = None
+        if getattr(_THREAD_LOCAL_HTTP, "state", None) is self:
+            _THREAD_LOCAL_HTTP.state = None
         if self.http is not None:
-            self.http.close()
+            pool = self.http
             self.http = None
+            pool.close()
 
 
 _THREAD_LOCAL_HTTP = threading.local()
@@ -112,7 +124,42 @@ def registry_lifecycle_state_factory(ctx: Any) -> RegistryLifecycleState:
 
 
 def _activate_registry_transport(state: RegistryLifecycleState) -> None:
+    if state.closed:
+        raise ValueError("cannot activate a closed Registry lifecycle")
     _THREAD_LOCAL_HTTP.state = state
+
+
+def _current_registry_transport() -> RegistryLifecycleState | None:
+    state = getattr(_THREAD_LOCAL_HTTP, "state", None)
+    return state if isinstance(state, RegistryLifecycleState) and not state.closed else None
+
+
+def _registry_inventory_issue(evidence: dict[str, Any], field: str, rows: object, error: str | None) -> None:
+    """Keep incomplete reads separate from a successful empty catalogue."""
+    if error is not None or rows is None:
+        evidence[field] = {
+            "complete": False,
+            "observed": len(rows) if isinstance(rows, list) else None,
+            "error": error or f"{field}: catalogue response unavailable",
+        }
+
+
+def _registry_inventory_partial(record: Mapping[str, Any], field: str) -> bool:
+    evidence = record.get("inventory_evidence")
+    item = evidence.get(field) if isinstance(evidence, Mapping) else None
+    return isinstance(item, Mapping) and item.get("complete") is False
+
+
+def _registry_inventory_error(record: Mapping[str, Any], field: str) -> str | None:
+    evidence = record.get("inventory_evidence")
+    item = evidence.get(field) if isinstance(evidence, Mapping) else None
+    return str(item.get("error") or "incomplete inventory") if isinstance(item, Mapping) else None
+
+
+def _registry_inventory_count(rows: object, *, incomplete: bool = False) -> int | None:
+    if isinstance(rows, list) and (rows or not incomplete):
+        return len(rows)
+    return None
 
 
 def _clip(text: str, width: int = 72) -> str:
@@ -210,6 +257,44 @@ def _fetch_registry_bearer_token(
     return run_sync(_fetch_registry_bearer_token_steps(challenge, timeout, request_headers=request_headers))
 
 
+def _registry_token_cache_lifetime(payload: Mapping[str, Any]) -> float:
+    """Use issuer lifetime metadata without interpreting an opaque token."""
+    duration = payload.get("expires_in", 60)
+    if isinstance(duration, bool) or not isinstance(duration, (int, float)):
+        return 0.0
+    try:
+        remaining = float(duration)
+    except OverflowError:
+        return 0.0
+    if not math.isfinite(remaining) or remaining <= 0:
+        return 0.0
+    if "issued_at" in payload:
+        issued = payload["issued_at"]
+        if not isinstance(issued, str):
+            return 0.0
+        try:
+            parsed = datetime.fromisoformat(issued)
+            if parsed.tzinfo is None:
+                return 0.0
+            remaining = min(remaining, parsed.timestamp() + remaining - time.time())
+        except (ValueError, OverflowError, OSError):
+            return 0.0
+    return max(0.0, remaining)
+
+
+def _discard_registry_bearer_token(token: str, request_headers: Mapping[str, str]) -> None:
+    state = _current_registry_transport()
+    if state is None:
+        return
+    authorization = next(
+        (str(value) for key, value in request_headers.items() if str(key).lower() == "authorization"), ""
+    )
+    with state.bearer_lock:
+        for key, cached in tuple(state.bearer_tokens.items()):
+            if cached[0] == token and key[3] == authorization:
+                state.bearer_tokens.pop(key, None)
+
+
 def _fetch_registry_bearer_token_steps(challenge: str, timeout: float, *, request_headers: Mapping[str, str]) -> Any:
     scheme, params = _parse_www_authenticate(challenge)
     if scheme != "bearer":
@@ -230,12 +315,28 @@ def _fetch_registry_bearer_token_steps(challenge: str, timeout: float, *, reques
         (str(value) for key, value in request_headers.items() if str(key).lower() == "authorization"),
         "",
     )
+    if authorization and not authorization.lower().startswith("basic "):
+        # In particular, a rejected supplied Bearer must not become accepted
+        # by silently replacing it with an anonymous issuer credential.
+        return None, "registry bearer exchange cannot replace the supplied authorization"
     basic_authorization = authorization if authorization.lower().startswith("basic ") else ""
-    cache_key = (realm, service, scope, basic_authorization)
-    with _BEARER_TOKEN_CACHE_LOCK:
-        cached = _BEARER_TOKEN_CACHE.get(cache_key)
-    if cached:
-        return cached, None
+    state = _current_registry_transport()
+    cache_key: _RegistryBearerKey = (
+        realm,
+        service,
+        scope,
+        basic_authorization,
+        str(state.scheme or "") if state else "",
+        str(state.host or "") if state else "",
+        int(state.port or 0) if state else 0,
+        state.base_path if state else "",
+    )
+    if state is not None:
+        with state.bearer_lock:
+            cached = state.bearer_tokens.get(cache_key)
+            if cached is not None and cached[1] > time.monotonic():
+                return cached[0], None
+            state.bearer_tokens.pop(cache_key, None)
 
     query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
     if service and "service" not in query:
@@ -248,7 +349,6 @@ def _fetch_registry_bearer_token_steps(challenge: str, timeout: float, *, reques
     token_headers = {"User-Agent": "RedPosture/1.0", "Accept": "application/json"}
     if basic_authorization:
         token_headers["Authorization"] = basic_authorization
-    state = getattr(_THREAD_LOCAL_HTTP, "state", None)
     if isinstance(state, RegistryLifecycleState) and state.http is not None:
         response = yield HttpRead(
             state.http,
@@ -274,11 +374,21 @@ def _fetch_registry_bearer_token_steps(challenge: str, timeout: float, *, reques
         payload = response.json()
     except (json.JSONDecodeError, UnicodeDecodeError):
         return None, "registry bearer realm returned invalid JSON"
-    token = str(payload.get("token") or payload.get("access_token") or "").strip() if isinstance(payload, dict) else ""
+    raw_token = payload.get("token") or payload.get("access_token") if isinstance(payload, dict) else None
+    token = raw_token.strip() if isinstance(raw_token, str) else ""
     if not token:
         return None, "registry bearer realm did not return a token"
-    with _BEARER_TOKEN_CACHE_LOCK:
-        _BEARER_TOKEN_CACHE[cache_key] = token
+    lifetime = _registry_token_cache_lifetime(payload)
+    if state is not None and lifetime > 0:
+        with state.bearer_lock:
+            if not state.closed:
+                now = time.monotonic()
+                for key, cached in tuple(state.bearer_tokens.items()):
+                    if cached[1] <= now:
+                        state.bearer_tokens.pop(key, None)
+                if cache_key not in state.bearer_tokens and len(state.bearer_tokens) >= _REGISTRY_TOKEN_CACHE_ENTRIES:
+                    state.bearer_tokens.pop(next(iter(state.bearer_tokens)))
+                state.bearer_tokens[cache_key] = (token, now + lifetime)
     return token, None
 
 
@@ -314,7 +424,7 @@ def _http_request_steps(
     req_headers = {"User-Agent": "RedPosture/1.0"}
     if headers:
         req_headers.update(headers)
-    state = getattr(_THREAD_LOCAL_HTTP, "state", None)
+    state = _current_registry_transport()
     cap = _DETECT_RESPONSE_CAP if _normalize_path(path).partition("?")[0] == "/v2/" else 10 * 1024 * 1024
     if response_size_cap is not None:
         cap = max(1, int(response_size_cap))
@@ -407,6 +517,8 @@ def _http_request_steps(
                 )
                 if retry_response.error:
                     return 0, b"", {}, _friendly_error_text(retry_response.error)
+                if retry_response.status == 401:
+                    _discard_registry_bearer_token(bearer_token, req_headers)
                 retry_response_headers = {str(key).lower(): str(value) for key, value in retry_response.headers.items()}
                 if getattr(retry_response, "truncated", False):
                     retry_response_headers["x-redposture-truncated"] = "true"
@@ -431,7 +543,7 @@ def _http_request_url(
     req_headers = {"User-Agent": "RedPosture/1.0"}
     if headers:
         req_headers.update(headers)
-    state = getattr(_THREAD_LOCAL_HTTP, "state", None)
+    state = _current_registry_transport()
     response = (
         state.http.request(
             method,
@@ -456,7 +568,7 @@ def _http_request_url(
 
 
 def _registry_transfer_url(host: str, port: int, path: str, timeout: float, *, resolve: bool = True) -> str:
-    state = getattr(_THREAD_LOCAL_HTTP, "state", None)
+    state = _current_registry_transport()
     endpoint = urllib.parse.urlsplit(_normalize_path(path))
     if isinstance(state, RegistryLifecycleState):
         request_port = state.port or port
@@ -487,7 +599,7 @@ def _http_download(
     *,
     headers: dict[str, str] | None = None,
 ) -> tuple[int, int, str | None]:
-    state = getattr(_THREAD_LOCAL_HTTP, "state", None)
+    state = _current_registry_transport()
     url = _registry_transfer_url(host, port, path, timeout)
     scheme = urllib.parse.urlsplit(url).scheme
     req_headers = {"User-Agent": "RedPosture/1.0"}
@@ -534,6 +646,8 @@ def _http_download(
                     status, size, error = client.download_to_file(
                         url, temporary_path, headers=retry_headers, timeout=timeout
                     )
+                    if status == 401 and not error:
+                        _discard_registry_bearer_token(token, req_headers)
         if error:
             return status, size, _friendly_error_text(error)
         if status == 200:
@@ -1906,6 +2020,15 @@ def _registry_append_lifecycle_stage(
 
     raw_debug_events = record.get("debug_events")
     debug_events = list(raw_debug_events) if isinstance(raw_debug_events, list) else []
+    if record.get("debug"):
+        inventory = record.get("inventory_evidence")
+        for field, evidence in inventory.items() if isinstance(inventory, dict) else ():
+            event = (
+                f"registry inventory field={field} complete={evidence.get('complete')} "
+                f"observed={evidence.get('observed')} reason={evidence.get('error')}"
+            )
+            if event not in debug_events:
+                debug_events.append(event)
     record.update(
         {
             "attempts": max(int(record.get("attempts", 0) or 0), stage_attempt),
@@ -2149,16 +2272,24 @@ def _detect_registry_steps(ctx: Any, options: Mapping[str, Any]) -> Any:
                 "legacy": bool(re.match(r"v?1\.", str((payload.get("harbor_info") or {}).get("harbor_version") or ""))),
             },
         )
-        if harbor_projects is not None:
-            payload["harbor_project_count"] = len(harbor_projects)
+        inventory: dict[str, Any] = {}
+        _registry_inventory_issue(inventory, "harbor_projects", harbor_projects, _projects_error)
+        payload["harbor_project_count"] = _registry_inventory_count(harbor_projects, incomplete=bool(inventory))
+        if inventory:
+            payload.setdefault("inventory_evidence", {}).update(inventory)
     if payload.get("is_gitlab") is True and payload.get("auth_required") is False:
         registry_repositories, _catalog_error = yield DetectCall(
             _fetch_registry_catalog,
             (str(ctx.host), int(ctx.port), float(getattr(ctx.args, "timeout", 5.0))),
             {"headers": {}},
         )
-        if registry_repositories is not None:
-            payload["gitlab_repository_count"] = len(registry_repositories)
+        inventory = {}
+        _registry_inventory_issue(inventory, "gitlab_repositories", registry_repositories, _catalog_error)
+        payload["gitlab_repository_count"] = _registry_inventory_count(
+            registry_repositories, incomplete=bool(inventory)
+        )
+        if inventory:
+            payload.setdefault("inventory_evidence", {}).update(inventory)
     if payload.get("is_nexus") is True and payload.get("auth_required") is False:
         repository_records, _repository_error = yield DetectCall(
             _fetch_nexus_repository_records,
@@ -2167,7 +2298,12 @@ def _detect_registry_steps(ctx: Any, options: Mapping[str, Any]) -> Any:
         )
         if repository_records is not None:
             state.anonymous_nexus_repositories = repository_records
-            payload["nexus_repository_count"] = len(repository_records)
+            state.anonymous_nexus_repository_error = _repository_error
+        inventory = {}
+        _registry_inventory_issue(inventory, "nexus_repository_details", repository_records, _repository_error)
+        payload["nexus_repository_count"] = _registry_inventory_count(repository_records, incomplete=bool(inventory))
+        if inventory:
+            payload.setdefault("inventory_evidence", {}).update(inventory)
     if product != "registry":
         payload["credential_verification_status"] = (
             "available"
@@ -2199,8 +2335,52 @@ def _registry_jwt_subject(token: str) -> str | None:
         return None
     if not isinstance(payload, dict):
         return None
-    subject = str(payload.get("sub") or "").strip()
+    raw_subject = payload.get("sub")
+    if not isinstance(raw_subject, str):
+        return None
+    subject = raw_subject.strip()
     return subject or None
+
+
+def _registry_bearer_verification_unavailable(
+    response_headers: Mapping[str, str], *, direct_bearer: bool = False
+) -> str | None:
+    reason = str(response_headers.get("x-redposture-bearer-error") or "").strip()
+    if direct_bearer or not reason or reason == "registry bearer realm returned status 401":
+        return None
+    # The registry's initial 401 was an exchange challenge, not a verdict on
+    # the Basic password. Only an explicit issuer 401 can reject that pair.
+    return reason
+
+
+def _registry_rejected_secret_control(
+    product: str,
+    host: str,
+    port: int,
+    timeout: float,
+    path: str,
+    username: str | None,
+    password: str | None,
+    token: str | None,
+) -> tuple[bool | None, str | None]:
+    """Require a separate wrong secret to fail before accepting an identity."""
+    invalid_secret = "rp-verification-" + os.urandom(16).hex()
+    if token is not None:
+        headers = _auth_headers(None, None, invalid_secret)
+    elif username is not None and password is not None:
+        headers = _auth_headers(username, invalid_secret, None)
+    else:
+        return None, f"{product} identity secret control unavailable"
+    status, body, response_headers, error = _http_request(host, port, "GET", path, timeout, headers=headers)
+    error = error or _registry_bearer_verification_unavailable(response_headers, direct_bearer=token is not None)
+    if error:
+        return None, f"{product} identity secret control unavailable: {error}"
+    if status == 401:
+        if product not in {"registry", "docker-registry"} or _registry_probe_has_fingerprint(
+            status, body, response_headers
+        ):
+            return True, None
+    return None, f"{product} identity secret control inconclusive status={status}"
 
 
 def _verify_registry_credential(
@@ -2218,19 +2398,24 @@ def _verify_registry_credential(
     """Check identity, never treating an anonymously available endpoint as proof."""
     headers = _auth_headers(username, password, token)
     if product == "harbor":
-        status, body, _headers, error = _http_request(
-            host, port, "GET", "/api/v2.0/users/current", timeout, headers=headers
+        identity_path = "/api/v2.0/users/current"
+        status, body, response_headers, error = _http_request(
+            host, port, "GET", identity_path, timeout, headers=headers
         )
         if error:
             return None, error
         if status == 404:
             # Harbor 1.x exposes the same authenticated identity under the
             # legacy API path. Only a confirmed Harbor product reaches here.
-            status, body, _headers, error = _http_request(
-                host, port, "GET", "/api/users/current", timeout, headers=headers
+            identity_path = "/api/users/current"
+            status, body, response_headers, error = _http_request(
+                host, port, "GET", identity_path, timeout, headers=headers
             )
             if error:
                 return None, error
+        exchange_error = _registry_bearer_verification_unavailable(response_headers, direct_bearer=token is not None)
+        if exchange_error:
+            return None, exchange_error
         if status == 401:
             return False, "authentication rejected"
         if status != 200:
@@ -2239,17 +2424,40 @@ def _verify_registry_credential(
             payload = _json_loads_bytes(body)
         except json.JSONDecodeError:
             return None, "invalid Harbor identity response"
-        actual = str(payload.get("username") or "") if isinstance(payload, dict) else ""
+        actual = payload.get("username") if isinstance(payload, dict) else None
         user_id = payload.get("user_id") if isinstance(payload, dict) else None
-        if not actual or not isinstance(user_id, int) or isinstance(user_id, bool) or user_id <= 0:
+        if (
+            not isinstance(actual, str)
+            or not actual
+            or not isinstance(user_id, int)
+            or isinstance(user_id, bool)
+            or user_id <= 0
+        ):
             return None, "invalid Harbor identity response"
-        return (True, None) if username is None or actual == username else (None, "Harbor identity mismatch")
+        if username is not None and actual != username:
+            return None, "Harbor identity mismatch"
+        anonymous_status, _body, anonymous_headers, anonymous_error = _http_request(
+            host, port, "GET", identity_path, timeout, headers={}
+        )
+        anonymous_error = anonymous_error or _registry_bearer_verification_unavailable(anonymous_headers)
+        if anonymous_error:
+            return None, f"anonymous Harbor identity comparison unavailable: {anonymous_error}"
+        if anonymous_status in {401, 403}:
+            return _registry_rejected_secret_control(
+                product, host, port, timeout, identity_path, username, password, token
+            )
+        if anonymous_status == 200:
+            return None, "Harbor identity endpoint is anonymously accessible"
+        return None, f"anonymous Harbor identity comparison unavailable status={anonymous_status}"
     if product == "nexus":
-        status, body, _headers, error = _http_request(
+        status, body, response_headers, error = _http_request(
             host, port, "GET", "/service/rest/v1/security/users", timeout, headers=headers
         )
         if error:
             return None, error
+        exchange_error = _registry_bearer_verification_unavailable(response_headers, direct_bearer=token is not None)
+        if exchange_error:
+            return None, exchange_error
         if status == 401:
             return False, "authentication rejected"
         if status == 403 and username is not None and password is not None and token is None:
@@ -2262,6 +2470,9 @@ def _verify_registry_credential(
             )
             if probe_error:
                 return None, probe_error
+            exchange_error = _registry_bearer_verification_unavailable(_probe_headers)
+            if exchange_error:
+                return None, exchange_error
             if probe_status == 401:
                 return False, "authentication rejected"
             if probe_status != 200:
@@ -2272,6 +2483,9 @@ def _verify_registry_credential(
             )
             if control_error:
                 return None, control_error
+            exchange_error = _registry_bearer_verification_unavailable(_control_headers)
+            if exchange_error:
+                return None, exchange_error
             if control_status == 401:
                 return True, None
             return None, f"Nexus restricted identity control inconclusive status={control_status}"
@@ -2281,20 +2495,29 @@ def _verify_registry_credential(
             payload = _json_loads_bytes(body)
         except json.JSONDecodeError:
             return None, "invalid Nexus identity response"
-        if not isinstance(payload, list) or not any(
-            isinstance(item, dict) and item.get("userId") == username for item in payload
+        if (
+            not isinstance(username, str)
+            or not username
+            or not isinstance(payload, list)
+            or not any(
+                isinstance(item, dict) and isinstance(item.get("userId"), str) and item["userId"] == username
+                for item in payload
+            )
         ):
             return None, "Nexus identity not confirmed"
         anonymous_status, _anonymous_body, _anonymous_headers, anonymous_error = _http_request(
             host, port, "GET", "/service/rest/v1/security/users", timeout
         )
+        anonymous_error = anonymous_error or _registry_bearer_verification_unavailable(_anonymous_headers)
         if anonymous_error:
             return None, f"anonymous Nexus identity comparison unavailable: {anonymous_error}"
         if anonymous_status == 200:
             return None, "Nexus user listing is anonymously accessible"
         if anonymous_status not in {401, 403}:
             return None, f"anonymous Nexus identity comparison unavailable status={anonymous_status}"
-        return True, None
+        return _registry_rejected_secret_control(
+            product, host, port, timeout, "/service/rest/v1/security/users", username, password, token
+        )
     if product == "gitlab":
         info = _gitlab_registry_challenge_info(anonymous_probe[2]) if anonymous_probe is not None else None
         if info is None:
@@ -2342,7 +2565,15 @@ def _verify_registry_credential(
     status, body, response_headers, error = probe
     if error:
         return None, error
+    exchange_error = _registry_bearer_verification_unavailable(response_headers, direct_bearer=token is not None)
+    if exchange_error:
+        return None, exchange_error
     if status == 200 and _registry_probe_has_fingerprint(status, body, response_headers):
+        verified, reason = _registry_rejected_secret_control(
+            product, host, port, timeout, "/v2/", username, password, token
+        )
+        if verified is not True:
+            return verified, reason
         if on_verified_probe is not None:
             on_verified_probe(probe)
         return True, None
@@ -2372,7 +2603,45 @@ def authenticate_registry(ctx: Any, detect_record: Any, options: Mapping[str, An
         )
 
     product = str(options.get("product") or "registry")
+    authorization = _auth_headers(credential.username, credential.password, credential.token).get("Authorization", "")
+    with state.bearer_lock:
+        # Cached data tokens may survive password revocation. Each explicit
+        # identity check must prove this attempt, rather than an old session.
+        for cached_key in tuple(state.bearer_tokens):
+            if cached_key[3] == authorization:
+                state.bearer_tokens.pop(cached_key, None)
     if product != "registry":
+        # Detection catalogues belong to the anonymous context. Once a pair
+        # or token is checked, only its own data reader may populate these
+        # fields, including when authentication is rejected or unavailable.
+        for field in (
+            "image_count",
+            "images",
+            "images_error",
+            "harbor_project_count",
+            "harbor_projects",
+            "harbor_repositories",
+            "harbor_artifacts",
+            "gitlab_repository_count",
+            "gitlab_repositories",
+            "gitlab_repository_details",
+            "nexus_repository_count",
+            "nexus_repositories",
+            "nexus_repository_details",
+            "nexus_assets",
+            "selected_repository_tags",
+            "repository_tags",
+            "repository_tag_errors",
+            "metadata_result",
+            "inspections",
+            "inspection_error",
+            "download_result",
+            "asset_error",
+        ):
+            if field in payload:
+                payload[field] = None
+        payload.pop("inventory_evidence", None)
+        payload.pop("inventory_partial", None)
         # Invocation-local handoff: only the protected V2 response that
         # verified this exact identity may seed its subsequent data phase.
         # Harbor/Nexus identities and GitLab Basic token exchange use other
@@ -2617,6 +2886,7 @@ def collect_registry_data(ctx: Any, record: Any, options: Mapping[str, Any]) -> 
             initial_probe=probe,
             initial_nexus=nexus_result,
             initial_nexus_repositories=state.anonymous_nexus_repositories if use_anonymous else None,
+            initial_nexus_repository_error=state.anonymous_nexus_repository_error if use_anonymous else None,
             anonymous_probe_status=state.anonymous_probe[0] if state.anonymous_probe is not None else None,
             anonymous_probe_headers=state.anonymous_probe[2] if state.anonymous_probe is not None else None,
         )
@@ -2634,6 +2904,24 @@ def collect_registry_data(ctx: Any, record: Any, options: Mapping[str, Any]) -> 
         time.sleep(_retry_delay(attempt))
     deep_status = str(result.get("status") or "fail")
     deep_error = str(result.get("error") or "").strip() or None
+    preserved_vendor_errors: list[str] = []
+    for vendor in ("harbor", "gitlab", "nexus"):
+        flag = f"is_{vendor}"
+        if prior.get(flag) is True and result.get(flag) is not True:
+            # The same lifecycle already obtained a positive fingerprint.
+            # Failure of a later data API cannot undo that completed proof;
+            # it also cannot grant catalogue access or new capabilities.
+            result[flag] = True
+            result["detection_preserved"] = True
+            result["detected_status"] = str(prior.get("status") or "")
+            info = prior.get(f"{vendor}_info")
+            if result.get(f"{vendor}_info") is None and isinstance(info, dict):
+                result[f"{vendor}_info"] = dict(info)
+            reason = str(result.get(f"{vendor}_error") or deep_error or "").strip()
+            if not reason:
+                reason = f"{vendor} data API did not reconfirm the completed product fingerprint"
+                result[f"{vendor}_error"] = reason
+            preserved_vendor_errors.append(reason)
     if (
         bool(getattr(ctx.args, "enum_cve", False))
         and result.get("is_gitlab") is True
@@ -2674,9 +2962,19 @@ def collect_registry_data(ctx: Any, record: Any, options: Mapping[str, Any]) -> 
     ):
         if name in prior:
             result[name] = prior[name]
-    for name in ("nexus_repository_count", "harbor_project_count", "gitlab_repository_count"):
-        if result.get(name) is None and prior.get(name) is not None:
-            result[name] = prior[name]
+    for name, rows_name in (
+        ("nexus_repository_count", "nexus_repository_details"),
+        ("harbor_project_count", "harbor_projects"),
+        ("gitlab_repository_count", "gitlab_repositories"),
+    ):
+        items = result.get(rows_name)
+        if isinstance(items, list):
+            result[name] = _registry_inventory_count(items, incomplete=_registry_inventory_partial(result, rows_name))
+        elif use_anonymous and result.get(name) is None and not _registry_inventory_partial(result, rows_name):
+            if prior.get(name) is not None:
+                result[name] = prior[name]
+            if _registry_inventory_partial(prior, rows_name):
+                result.setdefault("inventory_evidence", {})[rows_name] = dict(prior["inventory_evidence"][rows_name])
     for name in (
         "attempts",
         "max_attempts",
@@ -2689,13 +2987,24 @@ def collect_registry_data(ctx: Any, record: Any, options: Mapping[str, Any]) -> 
     ):
         if name in prior:
             result[name] = prior[name]
+    incomplete = result.get("inventory_evidence")
+    reasons = (
+        [str(item.get("error") or "incomplete inventory") for item in incomplete.values()]
+        if isinstance(incomplete, dict)
+        else []
+    )
+    reasons.extend(preserved_vendor_errors)
+    if reasons:
+        if incomplete:
+            result["inventory_partial"] = True
+        deep_error = deep_error or "; ".join(dict.fromkeys(reasons))
     return _registry_append_lifecycle_stage(
         result,
         stage_name=_STAGE_DATA,
         attempt=data_attempts,
         duration_ms=int((time.monotonic() - data_started_at) * 1000),
-        result="fail" if deep_status == "fail" else "ok",
-        error=deep_error if deep_status == "fail" else None,
+        result="fail" if deep_status == "fail" else "partial" if reasons else "ok",
+        error=deep_error if deep_status == "fail" or reasons else None,
         max_attempts=attempts,
     )
 
@@ -2729,6 +3038,7 @@ def _audit_registry_host_core(
     initial_probe: _RegistryProbe | None = None,
     initial_nexus: tuple[dict[str, Any] | None, str | None] | None = None,
     initial_nexus_repositories: list[dict[str, Any]] | None = None,
+    initial_nexus_repository_error: str | None = None,
     anonymous_probe_status: int | None = None,
     anonymous_probe_headers: Mapping[str, str] | None = None,
     show_repositories: bool = False,
@@ -2744,6 +3054,7 @@ def _audit_registry_host_core(
 
     for attempt in range(attempts):
         started = time.monotonic()
+        inventory_evidence: dict[str, Any] = {}
         try:
             if attempt == 0 and initial_probe is not None:
                 status, body, resp_headers, error = initial_probe
@@ -2828,7 +3139,7 @@ def _audit_registry_host_core(
             ):
                 if attempt == 0 and initial_nexus_repositories is not None:
                     nexus_repository_details = [dict(item) for item in initial_nexus_repositories]
-                    nexus_error_repositories = None
+                    nexus_error_repositories = initial_nexus_repository_error
                 else:
                     nexus_repository_details, nexus_error_repositories = _fetch_nexus_repository_records(
                         host,
@@ -2838,9 +3149,11 @@ def _audit_registry_host_core(
                     )
                 if nexus_error_repositories and nexus_error is None:
                     nexus_error = nexus_error_repositories
-                nexus_repository_details = nexus_repository_details or []
-                nexus_repositories = []
-                for item in nexus_repository_details:
+                _registry_inventory_issue(
+                    inventory_evidence, "nexus_repository_details", nexus_repository_details, nexus_error_repositories
+                )
+                nexus_repositories = [] if nexus_repository_details is not None else None
+                for item in nexus_repository_details or []:
                     name = str(item.get("name") or "").strip()
                     if not name:
                         continue
@@ -2854,7 +3167,11 @@ def _audit_registry_host_core(
                         extra.append(f"type={repo_type}")
                     if url:
                         extra.append(f"url={url}")
+                    assert nexus_repositories is not None
                     nexus_repositories.append(f"{name} ({', '.join(extra)})" if extra else name)
+                _registry_inventory_issue(
+                    inventory_evidence, "nexus_repositories", nexus_repositories, nexus_error_repositories
+                )
 
             gitlab_repository_details: list[dict[str, Any]] | None = None
             selected_repository_tags: list[str] | None = None
@@ -2868,7 +3185,8 @@ def _audit_registry_host_core(
                 and is_nexus is True
                 and nexus_repository_details
             ):
-                component_counts: dict[str, int] = {}
+                component_counts: dict[str, int | None] = {}
+                component_errors: dict[str, str] = {}
                 assets_accum: list[dict[str, Any]] = []
                 repo_names = [str(item.get("name") or "").strip() for item in nexus_repository_details]
                 repo_names = [name for name in repo_names if name]
@@ -2890,11 +3208,15 @@ def _audit_registry_host_core(
                     )
                     if components_error and nexus_error is None:
                         nexus_error = components_error
+                    if components_error:
+                        component_errors[repo_name] = components_error
                     if components_error and repository_tag_errors is not None:
                         repository_tag_errors[repo_name] = components_error
                     if components is None:
                         continue
-                    component_counts[repo_name] = len(components)
+                    component_counts[repo_name] = _registry_inventory_count(
+                        components, incomplete=bool(components_error)
+                    )
                     if show_images or repository_tags is not None or (inspect and not image_raw):
                         repo_format = next(
                             (
@@ -2923,8 +3245,12 @@ def _audit_registry_host_core(
                     repo_name = str(repo_item.get("name") or "").strip()
                     if repo_name:
                         repo_item["components"] = component_counts.get(repo_name)
+                        if repo_name in component_errors:
+                            repo_item["components_partial"] = True
+                            repo_item["components_error"] = component_errors[repo_name]
                 if assets:
                     nexus_assets_list = assets_accum
+                    _registry_inventory_issue(inventory_evidence, "nexus_assets", nexus_assets_list, nexus_error)
                 if repository_tags is not None:
                     repository_tags = {name: sorted(set(tags)) for name, tags in sorted(repository_tags.items())}
 
@@ -3050,13 +3376,16 @@ def _audit_registry_host_core(
             )
             if need_catalog:
                 repos, images_error = _fetch_registry_catalog(host, port, timeout, headers=auth_headers)
-                repos = sorted(set(repos or []))
+                repos = sorted(set(repos)) if repos is not None else None
+                _registry_inventory_issue(inventory_evidence, "registry_repositories", repos, images_error)
 
             if can_access_registry_data:
-                image_refs = []
+                image_refs = None if need_catalog and repos is None else []
                 if repos:
+                    assert image_refs is not None
                     for repo in repos:
                         tags_list, tag_error = _fetch_repository_tags(host, port, repo, timeout, headers=auth_headers)
+                        _registry_inventory_issue(inventory_evidence, f"tags:{repo}", tags_list, tag_error)
                         if tags_list is None:
                             if images_error is None and tag_error:
                                 images_error = f"{repo}: {tag_error}"
@@ -3071,16 +3400,19 @@ def _audit_registry_host_core(
                         if repository_tags is not None:
                             repository_tags[repo] = sorted(set(tags_list))
                         if not tags_list:
-                            image_refs.append(f"{repo}:<untagged>")
+                            if not tag_error:
+                                image_refs.append(f"{repo}:<untagged>")
                             continue
                         for repo_tag in tags_list:
                             image_refs.append(_display_image(repo, repo_tag))
-                image_refs = sorted(set(image_refs or []))
+                image_refs = sorted(set(image_refs)) if image_refs is not None else None
                 if is_gitlab is True and need_catalog:
-                    gitlab_repositories = sorted(set(repos or []))
+                    gitlab_repositories = list(repos) if repos is not None else None
+                    if "registry_repositories" in inventory_evidence:
+                        inventory_evidence["gitlab_repositories"] = dict(inventory_evidence["registry_repositories"])
                     last_pushed_by_repo: dict[str, str] = {}
                     if gitlab:
-                        for repo_name in gitlab_repositories:
+                        for repo_name in gitlab_repositories or []:
                             latest_tag = _pick_latest_tag(repo_tags_map.get(repo_name) or [])
                             if not latest_tag:
                                 continue
@@ -3090,19 +3422,28 @@ def _audit_registry_host_core(
                             created_raw = str(inspected_latest.get("created") or "").strip()
                             if created_raw:
                                 last_pushed_by_repo[repo_name] = created_raw
-                    gitlab_repository_details = _build_gitlab_repository_summaries(
-                        gitlab_repositories,
-                        repo_tags_map,
-                        last_pushed_by_repo,
+                    gitlab_repository_details = (
+                        _build_gitlab_repository_summaries(
+                            gitlab_repositories,
+                            repo_tags_map,
+                            last_pushed_by_repo,
+                        )
+                        if gitlab_repositories is not None
+                        else None
                     )
 
                 if repository_raw:
                     if repository_raw in repo_tags_map:
                         selected_repository_tags = sorted(set(repo_tags_map.get(repository_raw) or []))
+                        if f"tags:{repository_raw}" in inventory_evidence:
+                            inventory_evidence["selected_repository_tags"] = dict(
+                                inventory_evidence[f"tags:{repository_raw}"]
+                            )
                     else:
                         tags_list, tag_error = _fetch_repository_tags(
                             host, port, repository_raw, timeout, headers=auth_headers
                         )
+                        _registry_inventory_issue(inventory_evidence, "selected_repository_tags", tags_list, tag_error)
                         if tags_list is None:
                             if images_error is None and tag_error:
                                 images_error = f"{repository_raw}: {tag_error}"
@@ -3116,7 +3457,7 @@ def _audit_registry_host_core(
             elif show_tags and repository_raw:
                 selected_repository_tags = None
             if nexus_detected_service and not can_access_registry_data and show_images:
-                image_refs = sorted(set(nexus_image_refs))
+                image_refs = sorted(set(nexus_image_refs)) if nexus_repository_details is not None else None
                 images_error = nexus_error
             if metadata and repository_raw and tag_raw and not can_access_registry_data:
                 if nexus_detected_service:
@@ -3141,11 +3482,13 @@ def _audit_registry_host_core(
                 )
                 if harbor_error_projects and harbor_error is None:
                     harbor_error = harbor_error_projects
-                harbor_projects = harbor_projects or []
+                _registry_inventory_issue(inventory_evidence, "harbor_projects", harbor_projects, harbor_error_projects)
 
                 repos_accum: list[str] = []
                 artifacts_accum: list[str] = []
-                for project_name in harbor_projects:
+                repository_errors: list[str] = []
+                artifact_errors: list[str] = []
+                for project_name in harbor_projects or []:
                     project_repos, project_error = _fetch_harbor_repositories(
                         host,
                         port,
@@ -3156,6 +3499,8 @@ def _audit_registry_host_core(
                     )
                     if project_error and harbor_error is None:
                         harbor_error = project_error
+                    if project_error:
+                        repository_errors.append(f"{project_name}: {project_error}")
                     for repo_name in project_repos or []:
                         repos_accum.append(repo_name)
                         artifacts, artifacts_error = _fetch_harbor_artifacts(
@@ -3169,6 +3514,8 @@ def _audit_registry_host_core(
                         )
                         if artifacts_error and harbor_error is None:
                             harbor_error = artifacts_error
+                        if artifacts_error:
+                            artifact_errors.append(f"{project_name}/{repo_name}: {artifacts_error}")
                         artifacts_accum.extend(artifacts or [])
                         if repository_tags is not None:
                             tags = [
@@ -3179,8 +3526,18 @@ def _audit_registry_host_core(
                             repository_tags[repo_name] = sorted(set(repository_tags.get(repo_name, []) + tags))
                             if artifacts_error and repository_tag_errors is not None:
                                 repository_tag_errors[repo_name] = artifacts_error
-                harbor_repositories = sorted(set(repos_accum))
-                harbor_artifacts = sorted(set(artifacts_accum))
+                harbor_repositories = sorted(set(repos_accum)) if harbor_projects is not None else None
+                harbor_artifacts = sorted(set(artifacts_accum)) if harbor_projects is not None else None
+                upstream_errors = ([harbor_error_projects] if harbor_error_projects else []) + repository_errors
+                _registry_inventory_issue(
+                    inventory_evidence, "harbor_repositories", harbor_repositories, "; ".join(upstream_errors) or None
+                )
+                _registry_inventory_issue(
+                    inventory_evidence,
+                    "harbor_artifacts",
+                    harbor_artifacts,
+                    "; ".join(upstream_errors + artifact_errors) or None,
+                )
                 if repository_tags is not None and repository_tags and harbor_error is None:
                     images_error = None
 
@@ -3251,6 +3608,15 @@ def _audit_registry_host_core(
                             console=console,
                         )
 
+            if need_catalog or nexus_detected_service and show_images:
+                _registry_inventory_issue(inventory_evidence, "images", image_refs, images_error)
+            if nexus and assets and is_nexus is True and nexus_assets_list is None:
+                if nexus_repository_details == [] and "nexus_repository_details" not in inventory_evidence:
+                    nexus_assets_list = []
+                else:
+                    _registry_inventory_issue(
+                        inventory_evidence, "nexus_assets", None, nexus_error or "asset catalogue not reached"
+                    )
             return {
                 "timestamp": utc_now_iso(),
                 "host": host,
@@ -3280,18 +3646,24 @@ def _audit_registry_host_core(
                 "inspect": inspect,
                 "image": image_raw,
                 "download": download,
-                "image_count": len(image_refs or [])
+                "image_count": _registry_inventory_count(image_refs, incomplete="images" in inventory_evidence)
                 if (need_catalog or nexus_detected_service and show_images)
                 else None,
                 # Keep full list only when it may be rendered/used directly.
                 "images": image_refs if (show_images or inspect or (download and image_raw is None)) else None,
                 "images_error": images_error,
                 "harbor_info": harbor_info,
+                "harbor_project_count": _registry_inventory_count(
+                    harbor_projects, incomplete="harbor_projects" in inventory_evidence
+                ),
                 "harbor_projects": harbor_projects,
                 "harbor_repositories": harbor_repositories,
                 "harbor_artifacts": harbor_artifacts,
                 "harbor_error": harbor_error,
                 "gitlab_info": gitlab_info,
+                "gitlab_repository_count": _registry_inventory_count(
+                    gitlab_repositories, incomplete="gitlab_repositories" in inventory_evidence
+                ),
                 "gitlab_error": gitlab_error,
                 "gitlab_repositories": gitlab_repositories,
                 "gitlab_repository_details": gitlab_repository_details,
@@ -3300,9 +3672,9 @@ def _audit_registry_host_core(
                 "repository_tag_errors": repository_tag_errors,
                 "metadata_result": metadata_result,
                 "nexus_info": nexus_info,
-                "nexus_repository_count": len(nexus_repository_details)
-                if nexus_repository_details is not None
-                else None,
+                "nexus_repository_count": _registry_inventory_count(
+                    nexus_repository_details, incomplete="nexus_repository_details" in inventory_evidence
+                ),
                 "nexus_repositories": nexus_repositories if show_repositories else None,
                 "nexus_repository_details": nexus_repository_details if show_repositories else None,
                 "nexus_assets": nexus_assets_list,
@@ -3315,6 +3687,7 @@ def _audit_registry_host_core(
                 "error": None
                 if state in {"open_no_auth", "valid_credentials"}
                 else ("authentication required" if state == "auth_required" else None),
+                **({"inventory_evidence": inventory_evidence} if inventory_evidence else {}),
             }
         except (OSError, TimeoutError, ValueError) as exc:
             last_error = _friendly_error_from_exception(exc)
@@ -4202,8 +4575,12 @@ def _format_detail_records(record: dict[str, Any], output_format: str) -> list[s
         if images:
             for item in images:
                 lines.append(f"{prefix} {item}")
+            if images_error:
+                lines.append(f"{prefix} [-] {images_error}")
         elif images_error:
             lines.append(f"{prefix} [-] {images_error}")
+        elif _registry_inventory_partial(record, "images"):
+            lines.append(f"{prefix} [-] {_registry_inventory_error(record, 'images')}")
         else:
             lines.append(f"{prefix} <no images>")
 
@@ -4369,8 +4746,12 @@ def _format_detail_records(record: dict[str, Any], output_format: str) -> list[s
                     online_text = "True" if online_raw is True else "False" if online_raw is False else "unknown"
                     components_raw = nexus_repo.get("components")
                     detail = f"{repo_name} (format:{repo_format}) (type:{repo_type}) (online:{online_text})"
-                    if isinstance(components_raw, int) and not isinstance(components_raw, bool):
-                        detail += f" (components:{components_raw})"
+                    if (
+                        isinstance(components_raw, int)
+                        and not isinstance(components_raw, bool)
+                        or nexus_repo.get("components_partial") is True
+                    ):
+                        detail += f" (components:{format_count_value(components_raw, state='partial' if nexus_repo.get('components_partial') is True else None)})"
                     lines.append(f"{prefix} {detail}")
             elif show_repositories and not suppress_vendor_inventory and nexus_repositories:
                 lines.append(f"{prefix} [*] Nexus Repositories Enumeration")
@@ -4395,6 +4776,8 @@ def _format_detail_records(record: dict[str, Any], output_format: str) -> list[s
                         lines.append(f"{prefix} downloadUrl={url} checksum={checksum_text}")
                 elif asset_error:
                     lines.append(f"{prefix} [-] {asset_error}")
+                elif _registry_inventory_partial(record, "nexus_assets"):
+                    lines.append(f"{prefix} [-] {_registry_inventory_error(record, 'nexus_assets')}")
                 else:
                     lines.append(f"{prefix} <no assets>")
             if nexus_error:

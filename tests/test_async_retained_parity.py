@@ -108,7 +108,14 @@ def test_full_record_and_wire_request_parity(module, builder, ddl_access, recove
                         parts.append(stream.read(size))
                         assert stream.read(2) == b"\r\n"
                     self.log(tuple(parts))
-                    self.request.sendall(b"+PONG\r\n" if parts == [b"PING"] else b"$21\r\nredis_version:7.4.0\r\n\r\n")
+                    if parts == [b"PING"]:
+                        reply = b"+PONG\r\n"
+                    elif parts == [b"DBSIZE"]:
+                        reply = b":7\r\n"
+                    else:
+                        assert parts == [b"INFO", b"SERVER"]
+                        reply = b"$21\r\nredis_version:7.4.0\r\n\r\n"
+                    self.request.sendall(reply)
                 return
             if module == "kafka":
                 while True:
@@ -211,6 +218,9 @@ def test_full_record_and_wire_request_parity(module, builder, ddl_access, recove
             stable_request(value) for value in sync_requests
         ]
         assert not markers, "Keeper probe marker was not cleaned up"
+        if module == "redis":
+            assert actual["key_count"] == sync["key_count"] == 7
+            assert (b"DBSIZE",) in native_requests
         if module == "keeper":
             assert actual["ddl_access"] == {"absent": "Absent", "write": "Write", "denied": "Read"}[ddl_access]
     finally:

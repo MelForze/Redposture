@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import socket
 import time
 from types import SimpleNamespace
@@ -113,6 +114,25 @@ BULK_INFO = b"$" + str(len(INFO)).encode() + b"\r\n" + INFO + b"\r\n"
 def test_redis_detection_review_known_answers(monkeypatch, route, wire, expected):
     record, _transport = detect(wire, route, monkeypatch)
     assert record["is_redis"] is expected
+
+
+@pytest.mark.parametrize("route", ["sync", "native", "legacy"])
+def test_noperm_ping_with_anonymous_dbsize_is_not_password_required(monkeypatch, route):
+    record, wire = detect(
+        b"-NOPERM this user has no permissions to run the 'ping' command\r\n:2\r\n",
+        route,
+        monkeypatch,
+    )
+    assert record["is_redis"] is True
+    assert record["auth_required"] is False
+    assert record["status"] == "open_no_auth"
+    assert record["key_count"] == 2
+    assert len(wire.sent) >= 2 and b"DBSIZE" in wire.sent[1]
+    text = actions._format_detect_record(record, "txt")
+    payload = json.loads(actions._format_detect_record(record, "json"))
+    assert "(auth required:False) (keys:2)" in text
+    assert payload["auth_required"] is False and payload["key_count"] == 2
+    assert "\x1b" not in text + json.dumps(payload)
 
 
 @pytest.mark.parametrize("route", ["sync", "native", "legacy"])

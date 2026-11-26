@@ -683,6 +683,29 @@ def _detect_ui_detect_steps(ctx: Any, state: Any):
     }
 
 
+def selected_session(ctx: Any, state: Any) -> Any:
+    """Keep one selected actor's session private to its exact UI endpoint."""
+    sessions = getattr(state, "ui_sessions", None)
+    if not isinstance(sessions, dict):
+        return state
+    credential = ctx.credential
+    key = (str(state.ui_base or ""), str(credential.username or ""), str(credential.password or ""))
+    lock = getattr(state, "ui_session_lock", None)
+    with lock if lock is not None else nullcontext():
+        if getattr(state, "ui_closed", False):
+            state.ui_cookie, state.ui_csrf = "", ""
+            state.ui_execution = None
+            return state
+        executions = state.ui_executions
+        active = state.ui_active_session_key
+        if active is not None and state.ui_execution is not None:
+            executions[active] = state.ui_execution
+        state.ui_cookie, state.ui_csrf = sessions.get(key, ("", ""))
+        state.ui_execution = executions.get(key)
+        state.ui_active_session_key = key
+    return state
+
+
 def authenticate_ui(ctx: Any, record: dict[str, Any], state: Any) -> dict[str, Any]:
     """Verify a login-form identity; redirects and public 200s are never success."""
     payload = dict(record)
@@ -698,7 +721,34 @@ def authenticate_ui(ctx: Any, record: dict[str, Any], state: Any) -> dict[str, A
     if not isinstance(login_path, str) or login_path not in {"/login", "/auth"}:
         payload.update(status="unknown_auth", provided_credentials_ok=None, error="unsupported UI login endpoint")
         return payload
+
+    def unverified(phase: str, response: HttpResponse, reason: str) -> dict[str, Any]:
+        error = f"{phase}: {reason}; HTTP {response.status}; error={response.error}; truncated={response.truncated}; body={response.text}"
+        payload.update(
+            timestamp=utc_now_iso(),
+            status="rate_limited" if response.status == 429 else "unknown_auth",
+            provided_username=user,
+            provided_password=password,
+            provided_credentials=ctx.credential.source != "default",
+            provided_credentials_ok=None,
+            defcreds_enabled=ctx.credential.source == "default",
+            effective_username=None,
+            credential_attempts=[
+                {
+                    "username": user,
+                    "password": password,
+                    "default": ctx.credential.source == "default",
+                    "ok": None,
+                    "error": error,
+                }
+            ],
+            error=error,
+        )
+        return payload
+
     login = pool.request_once("GET", base + login_path, response_size_cap=64 * 1024)
+    if login.error or login.truncated or login.status != 200:
+        return unverified("login page", login, "form unavailable")
     cookie = _cookie(login)
     csrf_match = _CSRF.search(login.text)
     fields = {"username": user, "password": password}
@@ -709,19 +759,55 @@ def authenticate_ui(ctx: Any, record: dict[str, Any], state: Any) -> dict[str, A
     if cookie:
         headers["Cookie"] = cookie
     response = pool.request_once("POST", base + login_path, headers=headers, body=body, response_size_cap=64 * 1024)
+    if response.error or response.truncated:
+        return unverified("login response", response, "credential verdict unavailable")
     updated_cookie = _cookie(response) or cookie
     location = _header(response, "location").lower()
     limited = response.status == 429
     captcha = "captcha" in response.text[:4096].lower()
-    rejected = response.status == 401 or "error" in location or "login" in location
+    rejected = response.status == 401 or (
+        response.status in {302, 303} and ("error" in location or "login" in location)
+    )
+    if not limited and not captcha and response.status not in {200, 302, 303, 401}:
+        return unverified("login response", response, "credential verdict unavailable")
     verified = False
     if not limited and not captcha and not rejected and response.status in {200, 302, 303}:
-        identity = _json(_get(pool, base, "/api/authorization", cookie=updated_cookie))
+        identity_response = _get(pool, base, "/api/authorization", cookie=updated_cookie)
+        identity = _json(identity_response)
         user_info = identity.get("userInfo") if isinstance(identity, dict) else None
         verified = isinstance(user_info, dict) and user_info.get("username") == user
+        if not verified:
+            return unverified("session identity", identity_response, "candidate identity unconfirmed")
+        anonymous_response = _get(pool, base, "/api/authorization")
+        anonymous = _json(anonymous_response)
+        anonymous_user = anonymous.get("userInfo") if isinstance(anonymous, dict) else None
+        anonymous_name = anonymous_user.get("username") if isinstance(anonymous_user, dict) else None
+        protected = (
+            anonymous_response.status in {401, 403}
+            and not anonymous_response.error
+            and not anonymous_response.truncated
+        )
+        changed_identity = (
+            _authorization(anonymous)
+            and "userInfo" in anonymous
+            and (
+                anonymous_user is None
+                or isinstance(anonymous_name, str)
+                and bool(anonymous_name)
+                and anonymous_name != user
+            )
+        )
+        if not protected and not changed_identity:
+            return unverified("session comparison", anonymous_response, "independent identity boundary unconfirmed")
     if verified:
-        state.ui_cookie = updated_cookie
-        state.ui_csrf = html.unescape(csrf_match.group(1)) if csrf_match else ""
+        lock = getattr(state, "ui_session_lock", None)
+        with lock if lock is not None else nullcontext():
+            if not getattr(state, "ui_closed", False):
+                state.ui_cookie = updated_cookie
+                state.ui_csrf = html.unescape(csrf_match.group(1)) if csrf_match else ""
+                sessions = getattr(state, "ui_sessions", None)
+                if isinstance(sessions, dict):
+                    sessions[(base, user, password)] = (state.ui_cookie, state.ui_csrf)
         info_ok, version, brand = _info(_json(_get(pool, base, "/api/info", cookie=updated_cookie)))
         if info_ok:
             payload["version"] = version

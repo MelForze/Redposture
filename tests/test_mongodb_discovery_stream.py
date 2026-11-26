@@ -39,6 +39,11 @@ def _client(cursor):
         def __getitem__(self, name):
             return collection
 
+        def command(self, command):
+            from pymongo.errors import OperationFailure
+
+            raise OperationFailure("not authorized to read server options", code=13)
+
     class Raw:
         def __getitem__(self, name):
             return Database()
@@ -224,7 +229,10 @@ def test_mongodb_all_documents_denied_is_unavailable():
     collector = DiscoveryCollector("mongodb", SimpleNamespace(args=SimpleNamespace()), {"status": "auth_valid"})
     result = _collect(_client(cursor), collector)
     assert result["content_discovery"]["status"] == "unavailable"
-    assert result["content_discovery"]["partial_reasons"] == ["qa.docs: access_denied"]
+    assert result["content_discovery"]["partial_reasons"] == [
+        "mongodb.returned_server_options: access_denied",
+        "qa.docs: access_denied",
+    ]
     assert cursor.closed
 
 

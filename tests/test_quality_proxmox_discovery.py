@@ -89,8 +89,11 @@ def test_proxmox_users_dump_matches_json_and_txt_scope(users: list[str] | None) 
     record = {"host": "127.0.0.1", "port": 8006, "show_users": True, "users": users}
     txt = actions._format_users_detail_records(record, "txt")
     data = json.loads(actions._format_users_detail_records(record, "json")[0])
-    assert data["users"] == (users or [])
+    assert data["users"] == users
     if users:
         assert all(any(user in line for line in txt) for user in users)
+    elif users is None:
+        assert "(Count:unknown)" in txt[0]
+        assert any("<users unavailable>" in line for line in txt)
     else:
         assert any("<no users>" in line for line in txt)

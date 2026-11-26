@@ -348,7 +348,8 @@ def collect(ctx: Any, record: dict[str, Any], state: Any) -> dict[str, Any]:
             if not isinstance(created, dict) or not isinstance(created.get("Id"), str) or not created["Id"]:
                 if create.status in {401, 403} and not create.error and not create.truncated:
                     return _fail(payload, output, f"Portainer Docker exec create denied: HTTP {create.status}")
-                return _fail(payload, output, "Portainer Docker exec create returned no exec ID")
+                detail = create.error or ("response truncated" if create.truncated else "returned no exec ID")
+                return _fail(payload, output, f"Portainer Docker exec create failed: HTTP {create.status}; {detail}")
             exec_id = quote(created["Id"], safe="")
             output["cleanup"] = "unknown"
             started = pool.request_once(

@@ -6,8 +6,9 @@ from copy import copy
 from typing import Any
 
 from ... import web_panels
-from ...storage_discovery import DiscoveryCollector, _portainer_discovery_view, discover_portainer_sources
+from ...storage_discovery import _portainer_discovery_view, discover_portainer_sources
 from ...utils import utc_now_iso
+from . import completed_discovery, service_specs
 from .types import PortainerLifecycleState
 
 host_stage = None
@@ -108,7 +109,7 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
     args._ui_standard_export = False
     data_ctx = copy(ctx)
     object.__setattr__(data_ctx, "args", args)
-    collector = DiscoveryCollector("portainer", ctx, prior) if discover else None
+    collector = completed_discovery.build_collector(ctx, prior, panel) if discover else None
     result = web_panels.enumerate_panel(data_ctx, panel)
     inventory_bytes_read = int(result.pop("_portainer_inventory_bytes_read", 0) or 0)
     if collector is not None and inventory_bytes_read:
@@ -140,6 +141,7 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
                 if not isinstance(items, dict) or items.get("partial") or items.get("status"):
                     collector.partial(f"portainer/inventory/{name}", "inventory_incomplete")
             discover_portainer_sources(ctx, panel, inventory, collector)
+            service_specs.discover_service_specs(ctx, panel, inventory, collector)
             result["content_discovery"] = collector.result()
         ui["inventory"] = {
             name: value

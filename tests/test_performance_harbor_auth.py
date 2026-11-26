@@ -87,6 +87,17 @@ def record_and_wire():
             b"",
             status,
         )
+        if status == 200:
+            control_pair = (pair[0], "rp-verification-" + "a" * 32)
+            ledger.record(
+                0,
+                "harbor",
+                "GET",
+                "/api/v2.0/users/current",
+                {b"authorization": b"Basic " + base64.b64encode(":".join(control_pair).encode())},
+                b"",
+                401,
+            )
         rows.append(
             {
                 "username": pair[0],
@@ -109,11 +120,32 @@ def test_wire_identity_is_actual_full_pair_and_does_not_mutate_product_output():
     original = deepcopy(record)
     assert wire_http_pair_record(record, wire, module="harbor") == (record, None)
     assert record == original
-    assert [(v["username"], v["password"]) for v in wire["calls"]] == [PAIR, ("other", "invalid:opaque")]
+    assert [(v["username"], v["password"]) for v in wire["calls"]] == [
+        PAIR,
+        (PAIR[0], "rp-verification-" + "a" * 32),
+        ("other", "invalid:opaque"),
+    ]
 
 
 @pytest.mark.parametrize(
-    "fault", ["password", "verdict", "count", "product", "unavailable", "missing", "route", "order"]
+    "fault",
+    [
+        "password",
+        "verdict",
+        "count",
+        "product",
+        "unavailable",
+        "missing",
+        "route",
+        "order",
+        "control-status",
+        "control-missing",
+        "control-user",
+        "control-route",
+        "control-method",
+        "control-secret",
+        "control-duplicate",
+    ],
 )
 def test_corrupted_observations_never_pass_as_verified(fault):
     record, wire = record_and_wire()
@@ -133,6 +165,20 @@ def test_corrupted_observations_never_pass_as_verified(fault):
         wire["calls"][0]["path"] = "/api/v2.0/projects"
     elif fault == "order":
         wire["calls"].reverse()
+    elif fault == "control-status":
+        wire["calls"][1]["status"] = 200
+    elif fault == "control-missing":
+        wire["calls"].pop(1)
+    elif fault == "control-user":
+        wire["calls"][1]["username"] = "another-reader"
+    elif fault == "control-route":
+        wire["calls"][1]["path"] = "/api/v2.0/projects"
+    elif fault == "control-method":
+        wire["calls"][1]["method"] = "POST"
+    elif fault == "control-secret":
+        wire["calls"][1]["password"] = "unrelated-secret"
+    elif fault == "control-duplicate":
+        wire["calls"].append(dict(wire["calls"][1]))
     assert wire_http_pair_record(record, wire, module="harbor")[1]
 
 
@@ -140,7 +186,7 @@ def test_corrupted_observations_never_pass_as_verified(fault):
 def test_single_provided_pair_requires_explicit_received_identity(valid):
     record, wire = record_and_wire()
     row = record.pop("attempted_credentials")[0 if valid else 1]
-    wire["calls"] = [wire["calls"][0 if valid else 1]]
+    wire["calls"] = wire["calls"][:2] if valid else wire["calls"][2:]
     record.update(
         status=row["status"],
         provided_username=row["username"],

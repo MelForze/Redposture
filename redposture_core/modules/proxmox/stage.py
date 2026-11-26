@@ -213,7 +213,8 @@ def _detect_proxmox_detect_steps(ctx: AuditHookContext) -> Any:
     compatible_signal = error is None and (
         status in {401, 403} or status == 200 and actions._proxmox_access_hint(payload)
     )
-    if not detected and compatible_signal:
+    version_only = error is None and status == 404
+    if not detected and (compatible_signal or version_only):
         version_status, version_payload, version_headers, version_error = yield DetectCall(
             actions._proxmox_request,
             (ctx.host, ctx.port, "/version", cfg.timeout, cfg.retries),
@@ -226,9 +227,10 @@ def _detect_proxmox_detect_steps(ctx: AuditHookContext) -> Any:
             },
         )
         endpoint_results.append({"path": "/version", "status": version_status, "error": version_error, "method": "GET"})
-        detected = version_error is None and actions._looks_like_proxmox_response(
-            version_status, version_payload, version_headers
+        version_identity = (
+            actions._looks_like_proxmox_version_response if version_only else actions._looks_like_proxmox_response
         )
+        detected = version_error is None and version_identity(version_status, version_payload, version_headers)
     if error:
         record_status = "fail"
         detected = False
@@ -238,6 +240,9 @@ def _detect_proxmox_detect_steps(ctx: AuditHookContext) -> Any:
         error_text = (
             "Proxmox-compatible API; product identity unverified" if compatible_signal else "service is not proxmox"
         )
+    elif version_only:
+        record_status = "auth_unknown"
+        error_text = None
     elif status == 200:
         record_status = "open_no_auth"
         error_text = None
@@ -256,7 +261,7 @@ def _detect_proxmox_detect_steps(ctx: AuditHookContext) -> Any:
             "module": "proxmox",
             "is_proxmox": detected,
             "status": record_status,
-            "auth_required": detected and status in {401, 403},
+            "auth_required": None if version_only else detected and status in {401, 403},
             "auth_method": "anonymous",
             "auth_attempts": [],
             "use_https": use_https,
@@ -583,6 +588,7 @@ def _proxmox_data(ctx: AuditHookContext, record: AuditRecord) -> AuditRecord:
     started = time.monotonic()
     live_emit = getattr(ctx, "live_emit", None) if options["discover_creds"] else None
     finding_callback = options["on_credential_finding"]
+    checkpoint: Any = None
 
     def emit_finding(finding: dict[str, str]) -> None:
         if finding_callback is not None:
@@ -594,16 +600,23 @@ def _proxmox_data(ctx: AuditHookContext, record: AuditRecord) -> AuditRecord:
 
                 disk_emit = getattr(ctx, "live_discovery_value", None)
                 if callable(disk_emit):
-                    disk_emit(
-                        "PROXMOX",
-                        ctx.host,
-                        ctx.port,
-                        finding_type=finding_type(str(finding.get("reason") or "")),
-                        value=value,
-                        place=concat_discovery_text(str(finding.get("endpoint") or ""), finding.get("path") or ""),
-                    )
+                    arguments = {
+                        "finding_type": finding_type(str(finding.get("reason") or "")),
+                        "value": value,
+                        "place": concat_discovery_text(str(finding.get("endpoint") or ""), finding.get("path") or ""),
+                    }
+                    ack = getattr(ctx, "live_discovery_value_ack", None)
+                    if checkpoint is not None and callable(ack):
+                        checkpoint.emit(value, lambda: ack("PROXMOX", ctx.host, ctx.port, **arguments))
+                    else:
+                        disk_emit("PROXMOX", ctx.host, ctx.port, **arguments)
             else:
-                live_emit([actions._format_single_finding_detail_line({"host": ctx.host, "port": ctx.port}, finding)])
+                lines = [actions._format_single_finding_detail_line({"host": ctx.host, "port": ctx.port}, finding)]
+                ack = getattr(ctx, "live_emit_ack", None)
+                if checkpoint is not None and callable(ack):
+                    checkpoint.emit(value, lambda: ack(lines))
+                else:
+                    live_emit(lines)
 
     if actions._audit_proxmox_host is not _PROXMOX_AUDIT_HOST_IMPL:
         raw_record = _resolved_proxmox_host_stage()(
@@ -619,6 +632,8 @@ def _proxmox_data(ctx: AuditHookContext, record: AuditRecord) -> AuditRecord:
             password=ctx.credential.password,
             defcreds=False,
             discover_creds=bool(options["discover_creds"]),
+            _global_config_node_selected=options["_global_config_node_selected"],
+            _global_config_vm_selected=options["_global_config_vm_selected"],
             show_nodes=bool(options["show_nodes"]),
             show_users=bool(options["show_users"]),
             add_user=options["add_user"],
@@ -639,6 +654,10 @@ def _proxmox_data(ctx: AuditHookContext, record: AuditRecord) -> AuditRecord:
             payload["version"] = version
             enriched = _proxmox_record(payload)
         return enriched
+    if options["discover_creds"]:
+        from .completed_discovery import open_checkpoint
+
+        checkpoint = open_checkpoint(ctx, record, state)
     raw_record = actions._audit_proxmox_host(
         ctx.host,
         ctx.port,
@@ -652,6 +671,8 @@ def _proxmox_data(ctx: AuditHookContext, record: AuditRecord) -> AuditRecord:
         password=ctx.credential.password,
         defcreds=False,
         discover_creds=bool(options["discover_creds"]),
+        _global_config_node_selected=options["_global_config_node_selected"],
+        _global_config_vm_selected=options["_global_config_vm_selected"],
         show_nodes=bool(options["show_nodes"]),
         show_users=bool(options["show_users"]),
         add_user=options["add_user"],
@@ -671,6 +692,7 @@ def _proxmox_data(ctx: AuditHookContext, record: AuditRecord) -> AuditRecord:
         else None,
         _discover_max_bytes=None,
         _discovery_started_at=getattr(ctx, "discovery_started_at", None),
+        _completed_checkpoint=checkpoint,
     )
     if live_emit is not None:
         raw_record["_discover_findings_streamed"] = True
@@ -700,6 +722,13 @@ def _proxmox_data(ctx: AuditHookContext, record: AuditRecord) -> AuditRecord:
 
 
 def _proxmox_guest_data(ctx: Any, record: AuditRecord) -> AuditRecord:
+    cancelled = getattr(ctx, "cancelled", None)
+    if (
+        (callable(cancelled) and cancelled())
+        or bool(getattr(getattr(ctx, "nested_scheduler", None), "cancelled", False))
+        or record.extra.get("cancelled") is True
+    ):
+        return record
     state = ctx.lifecycle_state
     if state is None or state.resolved_auth is None:
         return record
@@ -732,6 +761,8 @@ def _build_proxmox_host_stage_options(args: Any) -> dict[str, Any]:
     return {
         **{key: value for key, value in _proxmox_requested_action_fields(args).items() if key != "show_vms"},
         **callbacks,
+        "_global_config_node_selected": getattr(args, "node", None) is not None,
+        "_global_config_vm_selected": getattr(args, "vm", None) is not None,
     }
 
 
@@ -776,6 +807,20 @@ def build_proxmox_spec(args: Any) -> ModuleAuditSpec:
         is_detected=lambda record: record.extra.get("is_proxmox") is True,
         keep_anonymous_open_no_auth=False,
     )
+
+    if bool(getattr(args, "discover", False)):
+        from . import completed_discovery
+
+        spec = replace(
+            spec,
+            preserve_completed_frontier=True,
+            materialize_completed_data_checkpoint=completed_discovery.materialize_checkpoint,
+            close_completed_data_checkpoint=completed_discovery.close_checkpoint,
+            structured_output_redact_fields=(
+                *spec.structured_output_redact_fields,
+                completed_discovery.PRIVATE_CONTEXT,
+            ),
+        )
 
     from ...clients.async_http_detect import AsyncHttpFallback
     from ...detection_io import detection_thread_locals, run_async

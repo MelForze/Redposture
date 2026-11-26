@@ -63,7 +63,7 @@ def test_grafana_owned_datasource_cleaned_after_failed_proxy(
         if method == "POST":
             data = json.loads(kwargs["data"])
             assert data["url"] == "https://upstream:9443" and data["isDefault"] is False
-            return 201, json.dumps(identity), {}
+            return 201, json.dumps({**identity, "name": data["name"]}), {}
         if method == "DELETE":
             return (403, "cleanup forbidden", {}) if failure == "cleanup" else (202, "", {})
         if failure == "timeout":

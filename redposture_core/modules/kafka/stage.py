@@ -138,6 +138,20 @@ def _kafka_credential_gate(credential: AuditCredentialRun, record: AuditRecord) 
 def build_kafka_spec(args: Any) -> ModuleAuditSpec:
     full_credential_sweep = bool(getattr(args, "defcreds", False))
     options = _build_kafka_lifecycle_options(args)
+    anonymous_configuration_only = (
+        bool(getattr(args, "discover", False))
+        and bool(options["query_topic"])
+        and getattr(args, "username", None) is None
+        and getattr(args, "password", None) is None
+        and not full_credential_sweep
+        and not bool(getattr(args, "os_shell", False))
+        and getattr(args, "execute", None) is None
+        and not options["probe_topic"]
+        and not options["probe_write"]
+        and getattr(args, "write_message", None) is None
+        and getattr(args, "write_file", None) is None
+        and options["write_payload"] is None
+    )
 
     def _ui_record(payload: dict[str, Any]) -> AuditRecord:
         # These request fields must survive even when auth prevents the data hook.
@@ -234,11 +248,20 @@ def build_kafka_spec(args: Any) -> ModuleAuditSpec:
         )
 
     def _data(ctx: AuditHookContext, record: AuditRecord) -> AuditRecord:
+        if anonymous_configuration_only and record.status == "auth_required":
+            if record.extra.get("is_kafka_ui") or record.extra.get("kafka_interface") == "http_surface":
+                return record
+            return AuditRecord.from_mapping(
+                actions.collect_kafka_configuration_only(ctx, record, options), module="kafka", service="kafka"
+            )
+        state = (
+            ui.selected_session(ctx, ctx.lifecycle_state) if record.extra.get("is_kafka_ui") else ctx.lifecycle_state
+        )
         if bool(getattr(ctx.args, "os_shell", False)):
             run_os_shell(
                 ctx,
                 record,
-                ctx.lifecycle_state,
+                state,
                 module="kafka",
                 surface="Provectus Kafka UI",
                 execute_once=execution.collect,
@@ -256,7 +279,7 @@ def build_kafka_spec(args: Any) -> ModuleAuditSpec:
             )
             return record
         if getattr(args, "execute", None) is not None:
-            result = execution.collect(ctx, record.to_dict(), ctx.lifecycle_state)
+            result = execution.collect(ctx, record.to_dict(), state)
             record = AuditRecord.from_mapping(result, module="kafka", service="kafka")
             inventory = any(
                 options.get(key)
@@ -273,7 +296,7 @@ def build_kafka_spec(args: Any) -> ModuleAuditSpec:
                 return record
         if record.extra.get("is_kafka_ui"):
             return AuditRecord.from_mapping(
-                ui.collect_ui(ctx, record.to_dict(), ctx.lifecycle_state, options), module="kafka", service="kafka"
+                ui.collect_ui(ctx, record.to_dict(), state, options), module="kafka", service="kafka"
             )
         result = actions.collect_kafka_data(ctx, record, options)
         if (
@@ -289,7 +312,12 @@ def build_kafka_spec(args: Any) -> ModuleAuditSpec:
         return AuditRecord.from_mapping(result, module="kafka", service="kafka")
 
     def _rce_probe(ctx: AuditHookContext, record: AuditRecord) -> AuditRecord:
-        return probe_execution(ctx, record, ctx.lifecycle_state, execution.collect)
+        if anonymous_configuration_only and record.status == "auth_required":
+            return record
+        state = (
+            ui.selected_session(ctx, ctx.lifecycle_state) if record.extra.get("is_kafka_ui") else ctx.lifecycle_state
+        )
+        return probe_execution(ctx, record, state, execution.collect)
 
     spec = ModuleAuditSpec(
         module="kafka",
@@ -306,6 +334,7 @@ def build_kafka_spec(args: Any) -> ModuleAuditSpec:
         continue_after_credential_success=full_credential_sweep,
         continue_after_credential_error=full_credential_sweep,
         credential_gate=_kafka_credential_gate,
+        discover_public_on_auth_required=anonymous_configuration_only,
         deep_gate=(lambda rec: (rec.extra.get("is_kafka") is True, "explicit UI execution request"))
         if getattr(args, "execute", None) is not None
         else None,

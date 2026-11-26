@@ -37,7 +37,12 @@ def route(monkeypatch, *, initial=None, open_api=False):
     def get(_client, base, path, basic=None):
         calls.append((base, path, basic))
         if path == "/whoAmI/api/json":
-            response = HttpResponse(200, IDENTITY if basic else ANONYMOUS, {})
+            valid = basic in {actions._basic("admin", "pass"), actions._basic("admin", "second-pass")}
+            response = HttpResponse(
+                401 if basic and not valid else 200,
+                IDENTITY if valid else ANONYMOUS,
+                {"WWW-Authenticate": 'Basic realm="Jenkins"'} if basic and not valid else {},
+            )
             if basic is None and initial is not None and sum(x[1:] == (path, None) for x in calls) == 1:
                 response = initial
         elif path == "/login":
@@ -84,7 +89,9 @@ def test_detect_anonymous_identity_is_reused_but_every_pair_is_verified(monkeypa
             assert result["credential_jobs_count"] == 1
         assert sum(path == "/whoAmI/api/json" and basic is None for _, path, basic in calls) == 1
         candidates = [basic for _, path, basic in calls if path == "/whoAmI/api/json" and basic]
-        assert candidates == [actions._basic("admin", "pass"), actions._basic("admin", "second-pass")]
+        planned = [actions._basic("admin", "pass"), actions._basic("admin", "second-pass")]
+        assert [candidate for candidate in candidates if candidate in planned] == planned
+        assert len(candidates) == 4 and len(set(candidates) - set(planned)) == 2
     finally:
         ctx.lifecycle_state.close()
 
@@ -182,7 +189,7 @@ def test_cached_anonymous_proof_cannot_accept_a_rejected_or_unavailable_candidat
 
         def candidate(_client, base, path, basic=None):
             if basic and path == "/whoAmI/api/json":
-                return HttpResponse(status, b"unavailable", {})
+                return HttpResponse(status, b"unavailable", {"WWW-Authenticate": 'Basic realm="Jenkins"'})
             return get(_client, base, path, basic)
 
         monkeypatch.setattr(actions, "_get", candidate)

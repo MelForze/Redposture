@@ -264,6 +264,8 @@ def test_gitlab_registry_bearer_token_requires_protected_v2_access(monkeypatch: 
 def test_harbor_current_user_proves_basic_identity(monkeypatch: pytest.MonkeyPatch) -> None:
     def response(_host: str, _port: int, _method: str, path: str, _timeout: float, **_kwargs: object):
         assert path == "/api/v2.0/users/current"
+        if _kwargs.get("headers") != oci_actions._auth_headers("admin", "Harbor12345", None):
+            return 401, b"", {}, None
         return 200, b'{"user_id":1,"username":"admin"}', {}, None
 
     monkeypatch.setattr(oci_actions, "_http_request", response)

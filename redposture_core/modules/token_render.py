@@ -9,15 +9,30 @@ from ..auth_detection import auth_required_text
 from ..discovery_rendering import discovery_color_spans
 from ..rendering import (
     BooleanColorRule,
+    CountColorRule,
     RegexColorRule,
+    format_count_value,
     format_report_line_for_console,
     render_colored_marker_line,
     render_tagged_detail_line,
 )
 
+_INVENTORY_FIELDS = {
+    "nomad": ("jobs", "nodes", "members"),
+    "jupyter": ("contents", "sessions", "kernels", "terminals"),
+}
+
 
 def prefix(module: str, record: dict[str, Any]) -> str:
     return f"{module.upper()}\t{record.get('host') or '?'}\t{record.get('port') or 0}\t"
+
+
+def inventory_count(rows: list[Any] | dict[str, Any] | None, *, allowed: bool, partial: bool) -> str:
+    """Use a count only when the requested inventory produced evidence."""
+    if not allowed:
+        return "unknown"
+    count = len(rows) if rows is not None and (rows or not partial) else None
+    return format_count_value(count, state="partial" if partial else None)
 
 
 def detect(module: str, title: str, record: dict[str, Any], fmt: str) -> str:
@@ -59,13 +74,16 @@ def inventory(module: str, record: dict[str, Any], fmt: str) -> list[str]:
         return []
     pre = prefix(module, record)
     lines: list[str] = []
-    order = ("jobs", "nodes", "members") if module == "nomad" else ("contents", "sessions", "kernels", "terminals")
-    for name in order:
+    for name in _INVENTORY_FIELDS[module]:
         if name not in (record.get("inventory_requested") or []):
             continue
         rows = record.get(name)
         state = record.get(name + "_access", "unknown")
-        count = len(rows) if isinstance(rows, list) else "unknown"
+        count = inventory_count(
+            rows if isinstance(rows, list) else None,
+            allowed=state == "allowed",
+            partial=bool(record.get(name + "_partial")),
+        )
         lines.append(f"{pre} [*] {name.title()} Enumeration (access:{state}) ({name}:{count})")
         if isinstance(rows, list):
             for row in rows:
@@ -108,13 +126,13 @@ def colorize(console: Any, line: str, module: str) -> bool:
             BooleanColorRule("rce", true_color="true_red", false_color="bright_green"),
             BooleanColorRule("executed", true_color="true_red", false_color="orange"),
         ),
+        counts=tuple(
+            CountColorRule(name, "true_red", unknown_color="orange", zero_color="bright_green")
+            for name in _INVENTORY_FIELDS[module]
+        ),
         regexes=(
-            RegexColorRule(
-                r"\((?:jobs|nodes|members|contents|sessions|kernels|terminals|findings):0\)", "bright_green"
-            ),
-            RegexColorRule(
-                r"\((?:jobs|nodes|members|contents|sessions|kernels|terminals|findings):[1-9]\d*\)", "true_red"
-            ),
+            RegexColorRule(r"\(findings:0\)", "bright_green"),
+            RegexColorRule(r"\(findings:[1-9]\d*\)", "true_red"),
             RegexColorRule(r"\(access:allowed\)", "true_red"),
             RegexColorRule(r"\(access:denied\)", "bright_green"),
             RegexColorRule(r"\(access:unverified\)", "orange"),

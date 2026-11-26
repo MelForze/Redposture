@@ -58,7 +58,16 @@ from redposture_core.stage_proxmox import (
     run_proxmox_stage,
 )
 from redposture_core.stage_runtime import AuditCommandPlan, AuditCommandRunner, AuditCredentialRun
+from tests.proxmox_configuration_helpers import EmptyGlobalConfigurationPool
 from tests.stage_runtime_helpers import patch_module_host_stage_for_test, run_module_targets_for_test
+
+
+@pytest.fixture(autouse=True)
+def explicit_empty_new_global_sources(monkeypatch: pytest.MonkeyPatch) -> None:
+    # This file predates global configuration discovery and mocks legacy raw
+    # requests. Supply its new sources explicitly rather than reaching a real
+    # localhost service. Full transport/schema cases live in dedicated files.
+    monkeypatch.setattr(proxmox_actions, "HttpSessionPool", EmptyGlobalConfigurationPool)
 
 
 def test_discovery_keeps_findings_beyond_previous_200_item_cap() -> None:
@@ -307,6 +316,8 @@ def test_proxmox_lifecycle_direct_credentials_classify_login_and_data_once(
         ("/access/ticket", False),
         ("/access", True),
         ("/access/permissions?path=/", True),
+        ("/access/permissions?path=%2Faccess%2Frealm%2Fpve", True),
+        ("/access/permissions?path=%2Faccess%2Fgroups", True),
         ("/nodes", True),
     ]
     assert records[0]["status"] == "token_ok"
@@ -348,6 +359,8 @@ def test_proxmox_lifecycle_anonymous_access_runs_data_once_without_auth_failure(
         ("/access", False),
         ("/access", False),
         ("/access/permissions?path=/", False),
+        ("/access/permissions?path=%2Faccess%2Frealm%2Fpve", False),
+        ("/access/permissions?path=%2Faccess%2Fgroups", False),
         ("/nodes", False),
     ]
     assert [call["path"] for call in calls].count("/nodes") == 1
@@ -851,7 +864,7 @@ def test_proxmox_collection_and_secret_helpers_cover_common_paths() -> None:
     )
     assert permission_tokens == {"Sys.Audit", "User.Modify", "VM.Backup", "Permissions.Modify"}
     assert _derive_permission_caps(permission_tokens) == {
-        "adduser": True,
+        "adduser": False,
         "read": True,
         "modify": False,
         "backup": True,
@@ -887,6 +900,9 @@ def test_audit_proxmox_collects_credential_hits(monkeypatch) -> None:
         assert insecure is True
         assert proxy is None
 
+        if path.startswith("/access/permissions?path=%2Faccess"):
+            return 200, _json_payload({}), {}, None
+
         if path == "/access":
             return 200, _json_payload({"clustername": "lab"}), {}, None
         if path == "/nodes":
@@ -894,7 +910,7 @@ def test_audit_proxmox_collects_credential_hits(monkeypatch) -> None:
         if path == "/access/permissions?path=/":
             return (
                 200,
-                _json_payload({"permissions": {"/": {"Sys.Audit": 1, "User.Modify": 0, "VM.Backup": 1}}}),
+                _json_payload({"permissions": {"/": {"Sys.Audit": 1, "VM.Backup": 1}}}),
                 {},
                 None,
             )
@@ -984,7 +1000,7 @@ def test_audit_proxmox_add_user_success(monkeypatch) -> None:
         if path == "/access/permissions?path=/":
             return (
                 200,
-                _json_payload({"permissions": {"/": {"Sys.Audit": 1, "User.Modify": 1, "VM.Backup": 0}}}),
+                _json_payload({"permissions": {"/": {"Sys.Audit": 1, "User.Modify": 1}}}),
                 {},
                 None,
             )
@@ -1051,7 +1067,7 @@ def test_audit_proxmox_add_user_shows_error_when_creation_fails(monkeypatch) -> 
         if path == "/access":
             return 200, _json_payload({"clustername": "lab"}), {}, None
         if path == "/access/permissions?path=/":
-            return 200, _json_payload({"permissions": {"/": {"Sys.Audit": 1, "User.Modify": 0}}}), {}, None
+            return 200, _json_payload({"permissions": {"/": {"Sys.Audit": 1}}}), {}, None
         if path == "/access/users" and method == "POST":
             return 403, b'{"errors":"permission check failed"}', {}, None
         return 404, b"{}", {}, None
@@ -1215,8 +1231,10 @@ def test_audit_proxmox_marks_insufficient_privileges_on_403(monkeypatch) -> None
         _ = (pve_api_token, use_https, insecure, proxy)
         if path == "/access":
             return 403, b'{"errors":"permission check failed"}', {"Server": "pve-api-daemon"}, None
+        if path.startswith("/access/permissions?path=%2Faccess"):
+            return 200, _json_payload({}), {}, None
         if path == "/access/permissions?path=/":
-            return 200, _json_payload({"permissions": {"/": {"Sys.Audit": 1, "User.Modify": 0}}}), {}, None
+            return 200, _json_payload({"permissions": {"/": {"Sys.Audit": 1}}}), {}, None
         if path == "/access/users":
             return 403, b'{"errors":"permission check failed"}', {}, None
         return 404, b"{}", {}, None
@@ -1321,10 +1339,12 @@ def test_audit_proxmox_skips_credential_discovery_by_default(monkeypatch) -> Non
     ):
         _ = (pve_api_token, use_https, insecure, proxy)
         requested_paths.append(path)
+        if path.startswith("/access/permissions?path=%2Faccess"):
+            return 200, _json_payload({}), {}, None
         if path == "/access":
             return 200, _json_payload({"clustername": "lab"}), {}, None
         if path == "/access/permissions?path=/":
-            return 200, _json_payload({"permissions": {"/": {"Sys.Audit": 1, "User.Modify": 0}}}), {}, None
+            return 200, _json_payload({"permissions": {"/": {"Sys.Audit": 1}}}), {}, None
         raise AssertionError(f"unexpected endpoint when discover creds disabled: {path}")
 
     monkeypatch.setattr("redposture_core.stage_proxmox._proxmox_request", fake_request)
@@ -1344,8 +1364,13 @@ def test_audit_proxmox_skips_credential_discovery_by_default(monkeypatch) -> Non
     )
 
     assert record["status"] == "token_ok"
-    assert requested_paths == ["/access", "/access/permissions?path=/"]
-    assert int(record.get("checked_endpoints") or 0) == 2
+    assert requested_paths == [
+        "/access",
+        "/access/permissions?path=/",
+        "/access/permissions?path=%2Faccess%2Frealm%2Fpve",
+        "/access/permissions?path=%2Faccess%2Fgroups",
+    ]
+    assert int(record.get("checked_endpoints") or 0) == 4
     assert int(record.get("credential_hits") or 0) == 0
 
 
@@ -1371,7 +1396,7 @@ def test_audit_proxmox_crawls_nested_acl_when_root_caps_are_false(monkeypatch) -
         if path == "/access/permissions?path=/":
             return (
                 200,
-                _json_payload({"permissions": {"/": {"User.Modify": 0, "Sys.Audit": 0, "VM.Backup": 0}}}),
+                _json_payload({"permissions": {"/": {"Sys.Audit": 0}}}),
                 {},
                 None,
             )

@@ -73,6 +73,8 @@ def test_nomad_discovery_never_follows_unsafe_inventory_names(
 
     def get(*args: Any, **kwargs: Any) -> HttpResponse:
         calls.append(args[2])
+        if urlsplit(args[2]).path == "/v1/vars":
+            return reply([])
         return (
             reply([bad_row, {"ID": "safe job", "Namespace": "team a"}])
             if len(calls) == 1
@@ -81,7 +83,11 @@ def test_nomad_discovery_never_follows_unsafe_inventory_names(
 
     monkeypatch.setattr(nomad, "_get", get)
     result = nomad.data_record(context(discover=True), {"api_endpoint": "http://qa"})
-    assert calls == ["/v1/jobs?namespace=default&per_page=100", "/v1/job/safe%20job?namespace=team+a"]
+    assert calls == [
+        "/v1/jobs?namespace=default&per_page=100",
+        "/v1/job/safe%20job?namespace=team+a",
+        "/v1/vars?namespace=default&per_page=100",
+    ]
     assert result["job_specs"] == [
         {"namespace": "team a", "job": "safe job", "spec": {"ID": "safe job", "TaskGroups": []}}
     ]

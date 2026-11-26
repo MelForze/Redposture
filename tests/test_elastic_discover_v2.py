@@ -1661,12 +1661,19 @@ def test_opensearch_run_uses_vendor_pit_search_after_and_cleanup_shapes() -> Non
             )
         if item.path.startswith("/logs/_settings"):
             return _response({"logs": {"settings": {}}})
+        if item.path.startswith("/logs/_alias"):
+            return _response({"logs": {"aliases": {}}})
         if item.path in {
             "/_cluster/settings?flat_settings=false&include_defaults=false",
             "/_index_template",
             "/_component_template",
             "/_template",
             "/_ingest/pipeline",
+            "/_snapshot",
+            "/_cluster/state/metadata?filter_path=metadata.stored_scripts",
+            "/_plugins/_security/api/internalusers",
+            "/_plugins/_security/api/roles",
+            "/_plugins/_security/api/rolesmapping",
         } or item.path.startswith("/_nodes/settings?"):
             return _response({})
         if item.method == "POST" and item.path.startswith("/logs/_search/point_in_time?"):

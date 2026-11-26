@@ -2128,14 +2128,23 @@ def _fetch_security_users(
             return None, "invalid users payload"
 
         users: list[dict[str, Any]] = []
+        invalid_entries = 0
         for username, meta in body.items():
-            if not isinstance(meta, dict):
+            if not isinstance(meta, dict) or not username.strip():
+                invalid_entries += 1
                 continue
             role_keys = (
                 ("backend_roles", "opendistro_security_roles", "roles")
                 if path.endswith("/internalusers")
                 else ("roles",)
             )
+            if not any(isinstance(meta.get(key), list) for key in role_keys) or any(
+                key in meta
+                and (not isinstance(meta[key], list) or any(not isinstance(role, str) for role in meta[key]))
+                for key in role_keys
+            ):
+                invalid_entries += 1
+                continue
             roles: list[str] = []
             for role_key in role_keys:
                 role_values = meta.get(role_key)
@@ -2145,17 +2154,19 @@ def _fetch_security_users(
                     if isinstance(role, str) and role not in roles:
                         roles.append(role)
             enabled_value = meta.get("enabled")
-            if enabled_value is None and meta.get("disabled") is not None:
-                enabled_value = not bool(meta.get("disabled"))
+            if enabled_value is None and isinstance(meta.get("disabled"), bool):
+                enabled_value = not meta["disabled"]
             users.append(
                 {
                     "username": str(username),
                     "roles": roles,
-                    "enabled": bool(enabled_value) if enabled_value is not None else None,
+                    "enabled": enabled_value if isinstance(enabled_value, bool) else None,
                     "full_name": str(meta.get("full_name") or meta.get("description") or ""),
                 }
             )
         users.sort(key=lambda item: str(item.get("username") or ""))
+        if invalid_entries:
+            return users or None, f"invalid users payload entries: {invalid_entries}"
         return users, None
     return None, f"status={last_status}" if last_status is not None else "users endpoint unavailable"
 
@@ -2226,23 +2237,25 @@ def _check_privileges(
 
     index_map = parsed.get("index")
     if isinstance(index_map, dict):
-        read_values: list[bool] = []
-        write_values: list[bool] = []
+        read_values: list[bool | None] = []
+        write_values: list[bool | None] = []
         for _index_name, permissions in index_map.items():
             if not isinstance(permissions, dict):
+                read_values.append(None)
+                write_values.append(None)
                 continue
             read_hit = permissions.get("read")
-            view_hit = permissions.get("view_index_metadata")
             write_hit = permissions.get("write")
-            create_hit = permissions.get("create_index")
-            if isinstance(read_hit, bool) or isinstance(view_hit, bool):
-                read_values.append(bool(read_hit) or bool(view_hit))
-            if isinstance(write_hit, bool) or isinstance(create_hit, bool):
-                write_values.append(bool(write_hit) or bool(create_hit))
+            # Metadata visibility and index creation are separate privileges;
+            # neither proves access to read or write documents.
+            read_values.append(read_hit if isinstance(read_hit, bool) else None)
+            write_values.append(write_hit if isinstance(write_hit, bool) else None)
         if read_values:
-            can_read = any(read_values)
+            can_read = True if any(value is True for value in read_values) else None if None in read_values else False
         if write_values:
-            can_write = any(write_values)
+            can_write = (
+                True if any(value is True for value in write_values) else None if None in write_values else False
+            )
 
     return can_read, can_write, can_manage, can_manage_security, None
 
@@ -2274,10 +2287,12 @@ def _parse_visible_indices(payload: bytes, *, cat: bool) -> list[str] | None:
             return None
         for row in rows:
             if not isinstance(row, dict):
-                continue
+                return None
             value = row.get("index")
             if isinstance(value, str) and value.strip():
                 names.add(value.strip())
+            else:
+                return None
         return sorted(names)
 
     body = _load_json_dict(payload)
@@ -2288,10 +2303,12 @@ def _parse_visible_indices(payload: bytes, *, cat: bool) -> list[str] | None:
         return None
     for item in indices:
         if not isinstance(item, dict):
-            continue
+            return None
         value = item.get("name")
         if isinstance(value, str) and value.strip():
             names.add(value.strip())
+        else:
+            return None
     return sorted(names)
 
 
@@ -2324,9 +2341,20 @@ def _probe_credential_resource_access(
         "credential_users_access": "unknown",
         "credential_users_count": None,
     }
+    observations: dict[str, list[dict[str, Any]]] = {}
+
+    def observe(scope: str, path: str, status: int | None, error: str | None, parsed: bool) -> None:
+        observations.setdefault(scope, []).append(
+            {
+                "path": path,
+                "http_status": status,
+                "error": error,
+                "response_valid": parsed,
+            }
+        )
 
     visible_indices: list[str] | None = None
-    inventory_denied = False
+    inventory_denied = True
     for path, cat in (
         ("/_resolve/index/*?expand_wildcards=all", False),
         ("/_cat/indices?format=json&h=index,status&expand_wildcards=all", True),
@@ -2341,9 +2369,9 @@ def _probe_credential_resource_access(
             ca_file=ca_file,
             headers=auth_headers,
         )
-        if status in {401, 403}:
-            inventory_denied = True
+        inventory_denied = inventory_denied and not error and status in {401, 403}
         parsed_indices = _parse_visible_indices(payload, cat=cat) if status == 200 and not error else None
+        observe("indices", path, status, error, parsed_indices is not None)
         if parsed_indices is not None:
             visible_indices = parsed_indices
             result["credential_indices_access"] = "allowed"
@@ -2356,9 +2384,18 @@ def _probe_credential_resource_access(
         f"/{quote(index_name, safe='')}/_search?size=0&track_total_hits=false"
         for index_name in (visible_indices or [])[:8]
     ]
+    scope_known = bool(visible_indices)
+    exhaustive_visible = scope_known and len(visible_indices or []) <= len(document_paths)
+    result["credential_documents_scope"] = {
+        "kind": "visible_indices" if scope_known else "global_search",
+        "indices": (visible_indices or [])[:8],
+        "catalogue_known": visible_indices is not None,
+        "exhaustive_visible": exhaustive_visible,
+        "global_access_inferred": False,
+    }
     if not document_paths:
         document_paths = ["/_search?size=0&track_total_hits=false"]
-    document_denied = False
+    document_denied = True
     for path in document_paths:
         status, payload, _headers, error = _elastic_request(
             host,
@@ -2370,16 +2407,27 @@ def _probe_credential_resource_access(
             ca_file=ca_file,
             headers=auth_headers,
         )
-        if status in {401, 403}:
-            document_denied = True
-            continue
         parsed = _load_json_dict(payload) if status == 200 and not error else None
-        if parsed is not None:
+        hits = parsed.get("hits") if parsed is not None else None
+        valid_search = isinstance(hits, dict) and isinstance(hits.get("hits"), list)
+        observe("documents", path, status, error, valid_search)
+        if status in {401, 403} and not error:
+            continue
+        document_denied = False
+        if valid_search:
             result["credential_documents_access"] = "allowed"
             break
     else:
-        if document_denied:
+        if document_denied and exhaustive_visible:
             result["credential_documents_access"] = "denied"
+        elif document_denied:
+            observe(
+                "documents",
+                "document scope",
+                None,
+                "scoped document access unverified: global search denied or visible-index sample incomplete",
+                False,
+            )
 
     cluster_status, cluster_payload, _headers, cluster_error = _elastic_request(
         host,
@@ -2395,7 +2443,16 @@ def _probe_credential_resource_access(
     result["credential_cluster_access"] = _resource_access_from_response(
         cluster_status,
         cluster_error,
-        parsed=cluster_parsed is not None,
+        parsed=(
+            cluster_parsed is not None
+            and isinstance(cluster_parsed.get("cluster_name"), str)
+            and bool(cluster_parsed["cluster_name"].strip())
+            and isinstance(cluster_parsed.get("status"), str)
+            and cluster_parsed["status"] in {"green", "yellow", "red"}
+        ),
+    )
+    observe(
+        "cluster", "/_cluster/health", cluster_status, cluster_error, result["credential_cluster_access"] == "allowed"
     )
 
     nodes_status, nodes_payload, _headers, nodes_error = _elastic_request(
@@ -2414,6 +2471,13 @@ def _probe_credential_resource_access(
         nodes_error,
         parsed=nodes_parsed is not None and isinstance(nodes_parsed.get("nodes"), dict),
     )
+    observe(
+        "nodes",
+        "/_nodes?filter_path=nodes.*.name",
+        nodes_status,
+        nodes_error,
+        result["credential_nodes_access"] == "allowed",
+    )
     if result["credential_nodes_access"] == "allowed" and nodes_parsed is not None:
         result["credential_nodes_count"] = len(nodes_parsed["nodes"])
 
@@ -2429,9 +2493,25 @@ def _probe_credential_resource_access(
     )
     if users is not None:
         result["credential_users_access"] = "allowed"
-        result["credential_users_count"] = len(users)
+        if users_error is None:
+            result["credential_users_count"] = len(users)
+        else:
+            result["credential_users_partial"] = True
     elif users_error == "Access Denied":
         result["credential_users_access"] = "denied"
+
+    if result["credential_users_access"] == "unknown" or users_error and users_error != "Access Denied":
+        observe("users", "security users API", None, users_error or "no users response", False)
+    diagnostics = {
+        scope: rows
+        for scope, rows in observations.items()
+        if result[f"credential_{scope}_access"] == "unknown"
+        or scope == "users"
+        and users_error
+        and users_error != "Access Denied"
+    }
+    if diagnostics:
+        result["credential_resource_diagnostics"] = diagnostics
 
     return result
 
@@ -2495,10 +2575,30 @@ def _probe_credential_write_delete_access(
         if not isinstance(username, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,254}", username):
             return own_result
         own_path = f"/{username}"
+        owner_marker = uuid.uuid4().hex
 
         def cleanup_own_index() -> None:
             own_result["credential_probe_index"] = username
             try:
+                owner_status, owner_body, _headers, owner_error = probe_request(own_path + "/_mapping", "GET")
+                owner_response = _load_json_dict(owner_body) if not owner_error else None
+                if owner_status == 404 and not owner_error:
+                    own_result["credential_probe_cleanup"] = "complete"
+                    return
+                index_metadata = owner_response.get(username) if isinstance(owner_response, dict) else None
+                mappings = index_metadata.get("mappings") if isinstance(index_metadata, dict) else None
+                metadata = mappings.get("_meta") if isinstance(mappings, dict) else None
+                if (
+                    owner_status != 200
+                    or owner_error
+                    or not isinstance(metadata, dict)
+                    or metadata.get("redposture_probe_owner") != owner_marker
+                ):
+                    own_result["credential_probe_cleanup"] = "failed"
+                    own_result["credential_probe_cleanup_error"] = "index ownership unverified before cleanup: " + (
+                        owner_error or f"mapping status={owner_status}; ownership marker missing or different"
+                    )
+                    return
                 cleanup_status, cleanup_body, _headers, cleanup_error = probe_request(own_path, "DELETE")
                 cleanup_parsed = _load_json_dict(cleanup_body) if not cleanup_error else None
                 own_result["credential_probe_cleanup"] = (
@@ -2512,8 +2612,9 @@ def _probe_credential_write_delete_access(
                     )
                     else "failed"
                 )
-            except Exception:
+            except Exception as exc:
                 own_result["credential_probe_cleanup"] = "failed"
+                own_result["credential_probe_cleanup_error"] = f"index ownership/cleanup failed: {exc}"
 
         status, _body, _headers, error = probe_request(own_path, "HEAD")
         if error or status not in {200, 404}:
@@ -2521,16 +2622,13 @@ def _probe_credential_write_delete_access(
         existed = status == 200
         document_path = f"{own_path}/_doc/redposture-probe-{uuid.uuid4().hex}"
         if existed:
-            status, body, _headers, error = probe_request(document_path, "DELETE")
-            parsed = _load_json_dict(body) if not error else None
-            if status in {401, 403} and not error:
-                own_result["credential_delete_access"] = "denied"
-                return own_result
-            if status != 404 or parsed is None or parsed.get("result") != "not_found":
+            status, _body, _headers, error = probe_request(document_path, "HEAD")
+            if error or status != 404:
                 return own_result
         else:
             try:
-                status, body, _headers, error = probe_request(own_path, "PUT", b"{}")
+                creation_body = json.dumps({"mappings": {"_meta": {"redposture_probe_owner": owner_marker}}}).encode()
+                status, body, _headers, error = probe_request(own_path, "PUT", creation_body)
             except Exception:
                 status, body, error = 0, b"", "index creation response unavailable"
             parsed = _load_json_dict(body) if not error else None
@@ -2543,47 +2641,76 @@ def _probe_credential_write_delete_access(
 
         document_may_exist = False
         document_deleted = False
+        document_cleanup_attempted = False
+
+        def delete_own_document() -> bool:
+            nonlocal document_cleanup_attempted
+            document_cleanup_attempted = True
+            own_result["credential_probe_index"] = username
+            status, body, _headers, error = probe_request(document_path, "GET")
+            parsed = _load_json_dict(body) if not error else None
+            if status == 404 and not error:
+                own_result["credential_probe_cleanup"] = "complete"
+                return True
+            source = parsed.get("_source") if isinstance(parsed, dict) else None
+            seq_no = parsed.get("_seq_no") if isinstance(parsed, dict) else None
+            primary_term = parsed.get("_primary_term") if isinstance(parsed, dict) else None
+            if (
+                status != 200
+                or error
+                or not isinstance(source, dict)
+                or source.get("redposture_probe_owner") != owner_marker
+                or type(seq_no) is not int
+                or seq_no < 0
+                or type(primary_term) is not int
+                or primary_term < 1
+            ):
+                own_result["credential_probe_cleanup"] = "failed"
+                own_result["credential_probe_cleanup_error"] = (
+                    "document ownership/version unverified before cleanup: " + (error or f"status={status}")
+                )
+                return False
+            status, body, _headers, error = probe_request(
+                f"{document_path}?if_seq_no={seq_no}&if_primary_term={primary_term}", "DELETE"
+            )
+            parsed = _load_json_dict(body) if not error else None
+            deleted = not error and status == 200 and parsed is not None and parsed.get("result") == "deleted"
+            if deleted:
+                own_result["credential_delete_access"] = "allowed"
+                own_result["credential_probe_cleanup"] = "complete"
+            else:
+                if status in {401, 403} and not error:
+                    own_result["credential_delete_access"] = "denied"
+                own_result["credential_probe_cleanup"] = "failed"
+                own_result["credential_probe_cleanup_error"] = error or f"conditional document cleanup status={status}"
+            return deleted
+
         try:
             document_may_exist = True
-            status, body, _headers, error = probe_request(document_path, "PUT", b'{"redposture_probe":true}')
+            document_body = json.dumps({"redposture_probe": True, "redposture_probe_owner": owner_marker}).encode()
+            status, body, _headers, error = probe_request(document_path + "?op_type=create", "PUT", document_body)
             parsed = _load_json_dict(body) if not error else None
-            if status in {200, 201} and parsed is not None and parsed.get("result") in {"created", "updated"}:
+            if status in {200, 201} and parsed is not None and parsed.get("result") == "created":
                 own_result["credential_write_access"] = "allowed"
-                status, body, _headers, error = probe_request(document_path, "DELETE")
-                parsed = _load_json_dict(body) if not error else None
-                if status == 200 and parsed is not None and parsed.get("result") == "deleted":
-                    document_deleted = True
-                    own_result["credential_delete_access"] = "allowed"
-                elif status in {401, 403} and not error:
-                    own_result["credential_delete_access"] = "denied"
+                document_deleted = delete_own_document()
             elif status in {401, 403} and not error:
                 document_may_exist = False
                 own_result["credential_write_access"] = "denied"
-        except Exception:
-            pass
+            elif status == 409 and not error:
+                document_may_exist = False
+        except Exception as exc:
+            if document_cleanup_attempted:
+                own_result["credential_probe_cleanup"] = "failed"
+                own_result["credential_probe_cleanup_error"] = f"document ownership/cleanup failed: {exc}"
         finally:
             if not existed:
                 cleanup_own_index()
-            elif document_may_exist and not document_deleted:
-                own_result["credential_probe_index"] = username
+            elif document_may_exist and not document_deleted and not document_cleanup_attempted:
                 try:
-                    status, body, _headers, error = probe_request(document_path, "DELETE")
-                    parsed = _load_json_dict(body) if not error else None
-                    own_result["credential_probe_cleanup"] = (
-                        "complete"
-                        if not error
-                        and (
-                            status == 200
-                            and parsed is not None
-                            and parsed.get("result") == "deleted"
-                            or status == 404
-                            and parsed is not None
-                            and parsed.get("result") == "not_found"
-                        )
-                        else "failed"
-                    )
-                except Exception:
+                    delete_own_document()
+                except Exception as exc:
                     own_result["credential_probe_cleanup"] = "failed"
+                    own_result["credential_probe_cleanup_error"] = f"document ownership/cleanup failed: {exc}"
             elif document_deleted:
                 own_result["credential_probe_cleanup"] = "complete"
         return own_result
@@ -2595,7 +2722,7 @@ def _probe_credential_write_delete_access(
         if not created:
             if status in {401, 403} and not error and auth_headers.get("Authorization"):
                 return probe_own_index()
-            if error or status not in {401, 403}:
+            if error or status in {200, 201} or status >= 500:
                 result["credential_probe_index"] = index
                 result["credential_probe_cleanup"] = "pending"
             return result
@@ -3131,7 +3258,54 @@ def _auth_username_from_body(body: dict[str, Any] | None) -> str | None:
     return None
 
 
-def _forbidden_auth_is_backend_authorization(payload: bytes) -> bool:
+def _native_auth_rejected(
+    status: int,
+    payload: bytes,
+    headers: dict[str, str],
+    vendor: str | None,
+    *,
+    allow_missing: bool = False,
+    expected_username: str | None = None,
+    auth_scheme: str = "basic",
+) -> bool:
+    """Recognize a native credential rejection, rather than a gateway's status."""
+    if status != 401 or _header_lookup(headers, _RESPONSE_TRUNCATED_HEADER):
+        return False
+    body = _load_json_dict_loose(payload)
+    error = body.get("error") if isinstance(body, dict) else None
+    if isinstance(error, dict) and error.get("type") == "security_exception":
+        reason = error.get("reason")
+        if isinstance(reason, str) and expected_username is not None:
+            named_user = re.search(r"authenticate user \[([^\]]+)\]", reason, re.IGNORECASE)
+            if named_user is not None and named_user.group(1) != expected_username:
+                return False
+        if (
+            allow_missing
+            and isinstance(reason, str)
+            and re.search(r"missing authentication credentials", reason, re.IGNORECASE)
+        ):
+            return True
+        return (
+            isinstance(reason, str)
+            and re.search(
+                r"unable to authenticate|failed to authenticate|invalid credentials|"
+                r"unable to find apikey|"
+                r"(?:api[ -]?key|provided credentials).*(?:expired|invalid|not found)",
+                reason,
+                re.IGNORECASE,
+            )
+            is not None
+        )
+    # OpenSearch Security's unauthenticated response is deliberately plain text.
+    return (
+        _normalize_vendor(vendor) == "opensearch"
+        and (allow_missing or auth_scheme == "basic")
+        and "opensearch security" in str(_header_lookup(headers, "WWW-Authenticate") or "").lower()
+        and payload.strip().lower() == b"unauthorized"
+    )
+
+
+def _forbidden_auth_is_backend_authorization(payload: bytes, expected_username: str | None = None) -> bool:
     """A generic proxy 403 says nothing about credential acceptance."""
     body = _load_json_dict(payload)
     error = body.get("error") if isinstance(body, dict) else None
@@ -3140,15 +3314,84 @@ def _forbidden_auth_is_backend_authorization(payload: bytes) -> bool:
     reason = error.get("reason")
     if not isinstance(reason, str) or not reason.strip():
         return False
-    return (
-        re.search(
-            r"missing authentication|unable to authenticate|failed to authenticate|"
-            r"invalid credentials|authentication (?:required|failed)",
-            reason,
-            re.IGNORECASE,
-        )
-        is None
+    match = re.search(
+        r"action \[.+?\] is unauthorized for (?:API key id \[[^\]]+\] of )?user \[([^\]]+)\]",
+        reason,
     )
+    return match is not None and (expected_username is None or match.group(1) == expected_username)
+
+
+def _native_auth_controls(
+    host: str,
+    port: int,
+    timeout: float,
+    *,
+    endpoint: str,
+    scheme: str,
+    insecure: bool,
+    ca_file: str | None,
+    auth_headers: dict[str, str],
+    username: str | None,
+    vendor: str | None,
+) -> dict[str, Any] | None:
+    """Disprove public/reflected identity with anonymous and invalid-secret GETs."""
+    authorization = str(_header_lookup(auth_headers, "Authorization") or "")
+    control_user = None
+    if authorization.lower().startswith("basic "):
+        try:
+            user, _password = base64.b64decode(authorization[6:], validate=True).decode().split(":", 1)
+        except (ValueError, UnicodeError):
+            return {"reason": "credential control unavailable: invalid Basic authorization encoding"}
+        control_user = user
+        invalid_headers = _elastic_headers(username=user, password=uuid.uuid4().hex, api_token=None)
+    elif authorization.lower().startswith("apikey "):
+        invalid_key = base64.b64encode(f"{uuid.uuid4().hex}:{uuid.uuid4().hex}".encode()).decode()
+        invalid_headers = _elastic_headers(username=None, password=None, api_token=invalid_key)
+    else:
+        return {"reason": "credential control unavailable: no supported native authentication carrier"}
+    for label, headers in (
+        ("anonymous", _elastic_headers(username=None, password=None, api_token=None)),
+        ("invalid-secret", invalid_headers),
+    ):
+        status, payload, response_headers, error = _elastic_request(
+            host,
+            port,
+            endpoint,
+            timeout,
+            use_https=scheme == "https",
+            insecure=insecure,
+            ca_file=ca_file,
+            headers=headers,
+        )
+        if not error and _native_auth_rejected(
+            status,
+            payload,
+            response_headers,
+            vendor,
+            allow_missing=label == "anonymous",
+            expected_username=control_user if label == "invalid-secret" else None,
+            auth_scheme=str(_header_lookup(headers, "Authorization") or "").partition(" ")[0].lower(),
+        ):
+            continue
+        control_username = _auth_username_from_body(_load_json_dict_loose(payload))
+        if (
+            label == "anonymous"
+            and not error
+            and status == 200
+            and control_username is not None
+            and control_username != username
+        ):
+            continue
+        return {
+            "reason": f"{label} control did not establish secret-specific authentication",
+            "control": label,
+            "control_status": status,
+            "control_username": control_username,
+            "control_error": error,
+            "control_detail": _parse_elastic_error(status, payload),
+            "control_response_body": payload.decode("utf-8", errors="replace"),
+        }
+    return None
 
 
 def _unverified_forbidden_auth(endpoint: str, detail: dict[str, Any]) -> ElasticAuthProbeResult:
@@ -3227,11 +3470,20 @@ def _probe_authenticate(
                 detail={"status": 0, "type": "transport_error", "reason": error, "root_cause": []},
                 verification_capability="transport_error",
             )
+        if _header_lookup(_headers, _RESPONSE_TRUNCATED_HEADER):
+            return ElasticAuthProbeResult(
+                valid=None,
+                error="authentication response truncated",
+                username=None,
+                status=status,
+                endpoint=endpoint,
+                detail={
+                    "status": status,
+                    "type": "truncated_auth_response",
+                    "reason": "authentication response truncated",
+                },
+            )
         if status == 200:
-            if capability_state is not None:
-                capability_state.supported_auth_endpoint = endpoint
-                capability_state.unsupported_auth_endpoints.discard(endpoint)
-                capability_state.unsupported_auth_details.pop(endpoint, None)
             body = _load_json_dict_loose(payload)
             authenticated_username = _auth_username_from_body(body)
             if expected_username is not None and authenticated_username != expected_username:
@@ -3268,47 +3520,38 @@ def _probe_authenticate(
                     detail=detail,
                     verification_capability="identity_endpoint_supported",
                 )
-            authorization = str(_header_lookup(auth_headers, "Authorization") or "")
-            if expected_username is None and authorization.lower().startswith("apikey "):
-                anonymous_status_code, anonymous_payload, _anonymous_headers, anonymous_error = _elastic_request(
-                    host,
-                    port,
-                    endpoint,
-                    timeout,
-                    use_https=scheme == "https",
-                    insecure=insecure,
-                    ca_file=ca_file,
-                    headers=_elastic_headers(username=None, password=None, api_token=None),
-                )
-                anonymous_body = _load_json_dict_loose(anonymous_payload)
-                anonymous_username = _auth_username_from_body(anonymous_body)
-                token_changed_identity = (
-                    anonymous_status_code == 200
-                    and anonymous_username is not None
-                    and anonymous_username != authenticated_username
-                )
-                if anonymous_error or (anonymous_status_code not in {401, 403} and not token_changed_identity):
-                    detail = {
+            if capability_state is not None:
+                capability_state.supported_auth_endpoint = endpoint
+                capability_state.unsupported_auth_endpoints.discard(endpoint)
+                capability_state.unsupported_auth_details.pop(endpoint, None)
+            control_detail = _native_auth_controls(
+                host,
+                port,
+                timeout,
+                endpoint=endpoint,
+                scheme=scheme,
+                insecure=insecure,
+                ca_file=ca_file,
+                auth_headers=auth_headers,
+                username=authenticated_username,
+                vendor=vendor,
+            )
+            if control_detail is not None:
+                return ElasticAuthProbeResult(
+                    valid=None,
+                    error=str(control_detail["reason"]),
+                    username=authenticated_username,
+                    status=status,
+                    endpoint=endpoint,
+                    detail={
                         "status": status,
-                        "type": "token_identity_unverified",
-                        "reason": (
-                            f"anonymous control failed: {anonymous_error}"
-                            if anonymous_error
-                            else "auth endpoint is anonymously accessible with the same identity"
-                        ),
-                        "root_cause": [],
-                        "anonymous_control_status": anonymous_status_code,
-                        "anonymous_control_username": anonymous_username,
-                    }
-                    return ElasticAuthProbeResult(
-                        valid=None,
-                        error=str(detail["reason"]),
-                        username=authenticated_username,
-                        status=status,
-                        endpoint=endpoint,
-                        detail=detail,
-                        verification_capability="identity_endpoint_supported",
-                    )
+                        "type": "token_identity_unverified"
+                        if str(_header_lookup(auth_headers, "Authorization") or "").lower().startswith("apikey ")
+                        else "credential_specificity_unverified",
+                        **control_detail,
+                    },
+                    verification_capability="identity_endpoint_supported",
+                )
             return ElasticAuthProbeResult(
                 valid=True,
                 error=None,
@@ -3319,7 +3562,31 @@ def _probe_authenticate(
                 verification_capability="identity_endpoint_supported",
             )
         if status in {401, 403}:
-            if status == 403 and not _forbidden_auth_is_backend_authorization(payload):
+            if status == 401 and not _native_auth_rejected(
+                status,
+                payload,
+                _headers,
+                vendor,
+                expected_username=expected_username,
+                auth_scheme=str(_header_lookup(auth_headers, "Authorization") or "").partition(" ")[0].lower(),
+            ):
+                detail = _parse_elastic_error(status, payload)
+                last_result = ElasticAuthProbeResult(
+                    valid=None,
+                    error="unauthorized response does not establish credential rejection",
+                    username=None,
+                    status=status,
+                    endpoint=endpoint,
+                    detail={
+                        **detail,
+                        "type": "credential_rejection_unverified",
+                        "response_body": payload.decode("utf-8", errors="replace"),
+                    },
+                )
+                if endpoint != endpoints[-1]:
+                    continue
+                return last_result
+            if status == 403 and not _forbidden_auth_is_backend_authorization(payload, expected_username):
                 last_result = _unverified_forbidden_auth(endpoint, _parse_elastic_error(status, payload))
                 # A proxy may block one supported API without blocking another.
                 # Do not cache a generic 403 as supported or absent.
@@ -3332,6 +3599,27 @@ def _probe_authenticate(
                 capability_state.unsupported_auth_details.pop(endpoint, None)
             detail = _parse_elastic_error(status, payload)
             if status == 403:
+                control_detail = _native_auth_controls(
+                    host,
+                    port,
+                    timeout,
+                    endpoint=endpoint,
+                    scheme=scheme,
+                    insecure=insecure,
+                    ca_file=ca_file,
+                    auth_headers=auth_headers,
+                    username=expected_username,
+                    vendor=vendor,
+                )
+                if control_detail is not None:
+                    return ElasticAuthProbeResult(
+                        valid=None,
+                        error=str(control_detail["reason"]),
+                        username=None,
+                        status=status,
+                        endpoint=endpoint,
+                        detail={**detail, **control_detail},
+                    )
                 detail.update(
                     {
                         "type": "credential_accepted_identity_forbidden",
@@ -3405,13 +3693,68 @@ def _probe_authenticate(
             detail=fallback_detail,
             verification_capability="transport_error",
         )
+    if _header_lookup(root_headers, _RESPONSE_TRUNCATED_HEADER):
+        return ElasticAuthProbeResult(
+            valid=None,
+            error="authentication response truncated",
+            username=None,
+            status=root_status,
+            endpoint="/",
+            detail={
+                "status": root_status,
+                "type": "truncated_auth_response",
+                "reason": "authentication response truncated",
+                "fallback": True,
+            },
+        )
     if root_status in {401, 403}:
         fallback_detail = _parse_elastic_error(root_status, root_payload)
         fallback_detail["fallback"] = True
         fallback_detail["fallback_endpoint"] = "/"
+        if root_status == 401 and not _native_auth_rejected(
+            root_status,
+            root_payload,
+            root_headers,
+            vendor,
+            expected_username=expected_username,
+            auth_scheme=str(_header_lookup(auth_headers, "Authorization") or "").partition(" ")[0].lower(),
+        ):
+            return ElasticAuthProbeResult(
+                valid=None,
+                error="unauthorized response does not establish credential rejection",
+                username=None,
+                status=root_status,
+                endpoint="/",
+                detail={
+                    **fallback_detail,
+                    "type": "credential_rejection_unverified",
+                    "response_body": root_payload.decode("utf-8", errors="replace"),
+                },
+            )
         if root_status == 403:
-            if not _forbidden_auth_is_backend_authorization(root_payload):
+            if not _forbidden_auth_is_backend_authorization(root_payload, expected_username):
                 return _unverified_forbidden_auth("/", fallback_detail)
+            control_detail = _native_auth_controls(
+                host,
+                port,
+                timeout,
+                endpoint="/",
+                scheme=scheme,
+                insecure=insecure,
+                ca_file=ca_file,
+                auth_headers=auth_headers,
+                username=expected_username,
+                vendor=vendor,
+            )
+            if control_detail is not None:
+                return ElasticAuthProbeResult(
+                    valid=None,
+                    error=str(control_detail["reason"]),
+                    username=None,
+                    status=root_status,
+                    endpoint="/",
+                    detail={**fallback_detail, **control_detail},
+                )
             fallback_detail.update(
                 {
                     "type": "credential_accepted_access_forbidden",
@@ -5412,6 +5755,10 @@ def _format_record(record: dict[str, Any], output_format: str) -> str:
     if status == "auth_required":
         if has_attempt_history:
             return ""
+        if record.get("auth_probe_status") in {"unverified", "error"} or (
+            "auth_valid" in record and record["auth_valid"] is None
+        ):
+            return ""
         if bool(record.get("provided_credentials") or record.get("provided_token")):
             return f"{prefix} [-] authentication required (credentials invalid){counts}{caps}"
         # The primary detection line already carries auth required:True.  With
@@ -5480,7 +5827,7 @@ def _format_credential_attempts_records(
                 password_text = str(password)
             credential_text = f"{username_text}:{password_text}"
         probe_status = str(attempt.get("auth_probe_status") or "")
-        if probe_status == "verified" or (not probe_status and status in accepted_statuses):
+        if probe_status in {"verified", "accepted"} or (not probe_status and status in accepted_statuses):
             marker = "[+]"
         elif probe_status == "rejected" or (not probe_status and status in rejected_statuses):
             marker = "[-]"
@@ -5676,6 +6023,11 @@ def _format_detail_records(record: dict[str, Any], output_format: str, *, debug:
 
     lines = []
 
+    if debug:
+        for key in ("credential_documents_scope", "credential_resource_diagnostics", "credential_probe_cleanup_error"):
+            if record.get(key) is not None:
+                lines.append(f"{prefix} [debug] {key}={json.dumps(record[key], ensure_ascii=False, sort_keys=True)}")
+
     if bool(record.get("show_endpoints")):
         endpoints = record.get("cat_endpoints")
         endpoint_count = len(endpoints) if isinstance(endpoints, list) else 0
@@ -5757,9 +6109,13 @@ def _format_detail_records(record: dict[str, Any], output_format: str, *, debug:
 
     if bool(record.get("show_users")):
         users = record.get("users")
-        user_count = len(users) if isinstance(users, list) else 0
-        lines.append(f"{prefix} [*] {user_count} Users")
         users_error = str(record.get("users_error") or "").strip()
+        user_count = (
+            (f"{len(users)}+" if users_error and users else str(len(users)))
+            if isinstance(users, list) and (not users_error or users)
+            else "unknown"
+        )
+        lines.append(f"{prefix} [*] {user_count} Users")
         if isinstance(users, list) and users:
             for item in users:
                 if not isinstance(item, dict):
@@ -5772,10 +6128,11 @@ def _format_detail_records(record: dict[str, Any], output_format: str, *, debug:
                 full_name = str(item.get("full_name") or "")
                 suffix = f" full_name={full_name}" if full_name else ""
                 lines.append(f"{prefix} user={username} roles={roles_text} enabled={enabled_text}{suffix}")
-        elif users_error:
-            lines.append(f"{prefix} [-] users unavailable: {_clip(users_error, 120)}")
-        else:
+        elif not users_error:
             lines.append(f"{prefix} <no users>")
+        if users_error:
+            label = "users incomplete" if users else "users unavailable"
+            lines.append(f"{prefix} [!] {label}: {_clip(users_error, 120)}")
 
     if bool(record.get("discover")):
         discover_results = record.get("discover_results")
@@ -5977,6 +6334,20 @@ def _format_detail_records(record: dict[str, Any], output_format: str, *, debug:
 def _elastic_finding_color_spans(_marker: str, payload: str) -> list[tuple[int, int, str]]:
     """Apply the common discovery finding colors."""
 
+    if payload.startswith(("Request Capabilities ", "API Response ", "Probe Cleanup ")):
+        spans = []
+        for match in re.finditer(r"\((context|surface|path|status):([^)]*)\)", payload):
+            color = "orange"
+            if payload.startswith("Probe Cleanup "):
+                color = (
+                    "bright_green"
+                    if match.group(2) in {"complete", "not_needed", "deleted"}
+                    else "true_red"
+                    if match.group(2) == "failed"
+                    else "orange"
+                )
+            spans.append((match.start(), match.end(), color))
+        return spans
     return discovery_color_spans(_marker, payload)
 
 
@@ -6002,11 +6373,17 @@ def _render_colored_elastic_line(console: Console, line: str) -> bool:
             BooleanColorRule("manage"),
             BooleanColorRule("manage_security"),
         ),
-        regexes=tuple(
+        regexes=(
+            RegexColorRule(r"^unknown(?= Users)", "orange"),
+            RegexColorRule(r"^0(?= Users)", "bright_green"),
+            RegexColorRule(r"^[1-9]\d*\+?(?= Users)", "true_red"),
+        )
+        + tuple(
             rule
             for resource in ("Indices", "Documents", "Cluster", "Nodes", "Users", "Write", "Delete")
             for rule in (
-                RegexColorRule(rf"\({resource}:(?:\d+|Read|Allowed)\)", "true_red"),
+                RegexColorRule(rf"\({resource}:(?:[1-9]\d*|Read|Allowed)\)", "true_red"),
+                RegexColorRule(rf"\({resource}:0\)", "bright_green"),
                 RegexColorRule(rf"\({resource}:Access Denied\)", "bright_green"),
                 RegexColorRule(rf"\({resource}:Unknown\)", "orange"),
             )
@@ -6015,6 +6392,12 @@ def _render_colored_elastic_line(console: Console, line: str) -> bool:
     ):
         return True
     if line.startswith(_ELASTIC_TAG) and "\t" in line:
+        detail = line.rsplit("\t", 1)[1]
+        if detail.lstrip().startswith("Response="):
+            start = detail.index("Response=") + len("Response=")
+            return render_tagged_detail_line(
+                console, line, tag=_ELASTIC_TAG, spans=((start, len(detail), "orange"),), default_color="white"
+            )
         return render_tagged_detail_line(console, line, tag=_ELASTIC_TAG, default_color="orange")
     return False
 

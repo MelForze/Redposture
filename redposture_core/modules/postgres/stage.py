@@ -289,7 +289,7 @@ def _postgres_detect(ctx: AuditHookContext) -> AuditRecord:
         return record
 
     cfg = AuditConfig.from_namespace(ctx.args)
-    target_database = str(getattr(ctx.args, "database", "") or "").strip() or "postgres"
+    target_database = actions._pg_selected_database(getattr(ctx.args, "database", None)) or "postgres"
     attempts = max(1, cfg.retries + 1)
     started = time.monotonic()
     last_error: str | None = None
@@ -427,7 +427,7 @@ def _postgres_run_host_stage(
         username=username,
         password=password,
         defcreds=source == "default",
-        database=str(getattr(ctx.args, "database", "") or "").strip() or None,
+        database=actions._pg_selected_database(getattr(ctx.args, "database", None)),
         show_databases=run_deep_checks and show_flag_enabled(getattr(ctx.args, "show_databases", False)),
         show_tables=run_deep_checks and show_flag_enabled(getattr(ctx.args, "show_tables", False)),
         show_row_counts=run_deep_checks and bool(getattr(ctx.args, "show_row_counts", False)),
@@ -521,8 +521,8 @@ def _postgres_probe_credential(ctx: AuditHookContext) -> AuditRecord:
     """Verify one identity and collect its read-only capability summary."""
 
     cfg = AuditConfig.from_namespace(ctx.args)
-    target_database = str(getattr(ctx.args, "database", "") or "").strip() or "postgres"
-    username = str(ctx.credential.username or "postgres").strip() or "postgres"
+    target_database = actions._pg_selected_database(getattr(ctx.args, "database", None)) or "postgres"
+    username = ctx.credential.username or "postgres"
     password = ctx.credential.password
     is_default = ctx.credential.source == "default"
     provided_credentials = not is_default
@@ -565,7 +565,7 @@ def _postgres_probe_credential(ctx: AuditHookContext) -> AuditRecord:
                             }
                         )
                         databases, database_error = actions._pg_query_databases(sock)
-                        capability_fields["database_count"] = len(databases) if isinstance(databases, list) else None
+                        capability_fields.update(actions._pg_database_catalogue_fields(databases, database_error))
                         capability_fields["query_error"] = (
                             "; ".join(error for error in (query_error, database_error) if error) or None
                         )

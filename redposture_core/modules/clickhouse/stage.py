@@ -21,7 +21,7 @@ from ...stage_runtime import (
     merge_audit_credential_runs,
     sort_default_audit_credential_runs,
 )
-from . import actions, async_detect, policy, render
+from . import actions, async_detect, completed_discovery, policy, render
 
 _DEFAULT_PORT = 9000
 _DEFAULT_PORTS: tuple[int, ...] = (9000, 19000, 29000)
@@ -205,6 +205,14 @@ def build_clickhouse_spec(args: Any) -> ModuleAuditSpec:
         continue_after_credential_error=bool(getattr(args, "defcreds", False)),
         continue_after_credential_success=bool(getattr(args, "defcreds", False)),
         credential_attempt_detail_fields=("credential_capabilities",),
+        preserve_completed_frontier=bool(getattr(args, "discover", False)),
+        materialize_completed_data_checkpoint=(
+            completed_discovery.materialize_checkpoint if bool(getattr(args, "discover", False)) else None
+        ),
+        close_completed_data_checkpoint=(
+            completed_discovery.close_checkpoint if bool(getattr(args, "discover", False)) else None
+        ),
+        structured_output_redact_fields=("_clickhouse_checkpoint_actor",),
     )
 
 

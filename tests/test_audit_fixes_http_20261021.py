@@ -99,6 +99,7 @@ def test_http21_03_jupyter_truncation_visible_in_txt(monkeypatch, resource):
     )
     assert result["inventory_status"] == "partial"
     lines = token_render.inventory("jupyter", result, "txt")
+    assert f"({resource}:5000+)" in lines[0]
     assert any("coverage (status:partial)" in line for line in lines)
     assert "\x1b" not in "\n".join(lines) and "\\u001b" not in json.dumps(result)
 

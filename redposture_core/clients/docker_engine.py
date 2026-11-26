@@ -318,7 +318,11 @@ class DockerEngineClient:
         return run_sync(DockerEngineClient._detect_info_steps(self))
 
     def _detect_info_steps(self) -> Any:
-        result = (yield DetectCall(self.request, ("GET", "/info"), {"response_size_cap": 256 * 1024})).json()
+        response = yield DetectCall(self.request, ("GET", "/info"), {"response_size_cap": 256 * 1024})
+        try:
+            result = response.json()
+        except ValueError as exc:
+            raise DockerEngineError(f"invalid /info response: {exc}") from exc
         return result if isinstance(result, dict) else {}
 
     def _inventory_json(self, path: str) -> Any:

@@ -83,6 +83,7 @@ class CredentialAttempt:
     error: str | None = None
     source: str | None = None
     credential_capabilities: dict[str, Any] | None = None
+    request_capabilities: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -96,10 +97,16 @@ class CredentialAttempt:
             payload["source"] = self.source
         if self.credential_capabilities is not None:
             payload["credential_capabilities"] = dict(self.credential_capabilities)
+        if self.request_capabilities is not None:
+            payload["request_capabilities"] = dict(self.request_capabilities)
         return payload
 
     @classmethod
     def from_mapping(cls, payload: dict[str, Any]) -> CredentialAttempt:
+        error = _optional_str(payload.get("error"))
+        validation_error = _boolean_validation_error(payload.get("ok"), "credential_attempt.ok")
+        if validation_error and validation_error not in (error or ""):
+            error = f"{error}; {validation_error}" if error else validation_error
         return cls(
             username=_optional_str(payload.get("username")),
             password=(
@@ -107,10 +114,13 @@ class CredentialAttempt:
             ),
             token=_optional_str(payload.get("token")),
             ok=_optional_bool(payload.get("ok")),
-            error=_optional_str(payload.get("error")),
+            error=error,
             source=_optional_str(payload.get("source")),
             credential_capabilities=dict(payload["credential_capabilities"])
             if isinstance(payload.get("credential_capabilities"), dict)
+            else None,
+            request_capabilities=dict(payload["request_capabilities"])
+            if isinstance(payload.get("request_capabilities"), dict)
             else None,
         )
 
@@ -221,6 +231,13 @@ class AuditRecord:
             "render_events",
         }
         extra = {key: value for key, value in payload.items() if key not in known_fields}
+        validation_error = _boolean_validation_error(payload.get("auth_required"), "auth_required")
+        if validation_error:
+            previous_errors = extra.get("state_validation_errors")
+            errors = list(previous_errors) if isinstance(previous_errors, list) else []
+            if validation_error not in errors:
+                errors.append(validation_error)
+            extra["state_validation_errors"] = errors
         # E4 fix: a module hook that forgets to populate `port` used to silently
         # coerce to 0 (rendering as "host:0" downstream). Convert legitimately
         # zero-or-missing values to a stub port so the render stays informative,
@@ -307,7 +324,16 @@ def _optional_bool(value: Any) -> bool | None:
             return True
         if lowered in {"false", "0", "no"}:
             return False
-    return bool(value)
+    return None
+
+
+def _boolean_validation_error(value: Any, field_name: str) -> str | None:
+    if value is None or _optional_bool(value) is not None:
+        return None
+    return (
+        f"{field_name}: unsupported boolean value type={type(value).__name__}; "
+        "expected bool or a recognized legacy boolean string"
+    )
 
 
 def _optional_int(value: Any) -> int | None:

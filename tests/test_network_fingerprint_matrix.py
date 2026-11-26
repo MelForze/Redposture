@@ -109,11 +109,20 @@ def _http_response(product: str, path: str, *, proxy_headers: bool = False, orig
         elif path.startswith("/api/v1/dags"):
             payload = {"dags": [], "total_entries": 0}
     elif product == "consul":
-        payload = {"Config": {"Version": "1.18.1", "Datacenter": "dc1", "NodeName": "lab"}, "Member": {"Name": "lab"}}
+        member = {
+            "Name": "lab",
+            "Addr": "127.0.0.1",
+            "Port": 8301,
+            "Status": 1,
+            "Tags": {"role": "consul", "dc": "dc1", "build": "1.18.1"},
+        }
+        payload = {"Config": {"Version": "1.18.1", "Datacenter": "dc1", "NodeName": "lab"}, "Member": member}
         if path.endswith("/leader"):
             payload = "127.0.0.1:8300"
         elif path.endswith("/peers"):
             payload = ["127.0.0.1:8300"]
+        elif path.endswith("/members"):
+            payload = [member]
     elif product == "docker":
         payload = {"Version": "27.5.1", "ApiVersion": "1.47", "GitCommit": "abc123", "Os": "linux"}
         if path == "/_ping":
@@ -899,11 +908,11 @@ def test_actual_detector_rejects_other_products_over_the_network(module: str, pr
     with _product_server(product) as (port, requests):
         detected, record = _detect(module, port, verify_foreign=module != product)
     assert requests
+    assert detected is (module == product), (module, product, record)
     if module != product:
         assert not record.get("attempted_credentials"), record
         assert record["cve_enumeration"]["findings"] == [], record
         assert record["cve_enumeration"]["reason"] == "service_not_confirmed", record
-    assert detected is (module == product), (module, product, record)
 
 
 @pytest.mark.parametrize("product", TOKEN_API_PRODUCTS)

@@ -458,10 +458,7 @@ def _count_v2_nodes(node: Any) -> int:
 
 def _count_v2_keys(body: str) -> int | None:
     payload = _load_json(body)
-    if payload is None:
-        return None
-    node = payload.get("node")
-    return _count_v2_nodes(node)
+    return _count_v2_payload(payload)
 
 
 def _looks_like_v2_keys_response(body: str) -> bool:
@@ -471,13 +468,23 @@ def _looks_like_v2_keys_response(body: str) -> bool:
     return isinstance(payload.get("action"), str) and isinstance(payload.get("node"), dict)
 
 
-def _parse_v3_key_count(body: str) -> tuple[int | None, str | None]:
-    payload = _load_json(body)
+def _parse_v3_key_count(
+    body: str | Mapping[str, Any], *, require_range_evidence: bool = False
+) -> tuple[int | None, str | None]:
+    payload = body if isinstance(body, Mapping) else _load_json(body)
     if payload is None:
         return None, "count response returned invalid JSON"
     if "count" not in payload:
-        # protobuf JSON omits scalar zero-values, so a successful count_only
-        # response with no count field represents an empty keyspace.
+        # A range reply can omit the scalar count when it is zero. Do not
+        # accept an unrelated JSON object as proof of anonymous access.
+        if require_range_evidence:
+            header = payload.get("header")
+            revision = header.get("revision") if isinstance(header, Mapping) else None
+            if not (
+                (type(revision) is int and revision > 0)
+                or (isinstance(revision, str) and revision.isascii() and revision.isdecimal() and revision.lstrip("0"))
+            ):
+                return None, "count response missing range evidence"
         return 0, None
     raw_count = payload.get("count")
     if isinstance(raw_count, int) and not isinstance(raw_count, bool) and raw_count >= 0:
@@ -517,8 +524,13 @@ def _normalize_etcd_key(value: str | None) -> str | None:
     return f"/{raw}"
 
 
-def _etcd_kv_entry(key: str, value: Any = None, *, error: str | None = None) -> dict[str, Any]:
-    return {"key": str(key), "value": value, "error": error}
+def _etcd_kv_entry(
+    key: str, value: Any = None, *, error: str | None = None, found: bool | None = None
+) -> dict[str, Any]:
+    entry = {"key": str(key), "value": value, "error": error}
+    if found is not None:
+        entry["found"] = found
+    return entry
 
 
 def _etcd_kv_entry_text(entry: Any) -> str:
@@ -556,7 +568,7 @@ def _b64_decode_text(value: Any) -> str:
 def _b64_decode_discovery_value(value: Any) -> str | DiskBackedText:
     """Decode a large JSON base64 scalar without materializing it in memory."""
     if not isinstance(value, DiskBackedText):
-        decoded = _b64_decode_text(value)
+        decoded = _strict_b64_decode_text(value)
         if len(decoded) <= 65_536:
             return decoded
         output = DiskBackedText()
@@ -585,6 +597,13 @@ def _b64_decode_discovery_value(value: Any) -> str | DiskBackedText:
     except (ValueError, binascii.Error, UnicodeError):
         output.close()
         raise
+
+
+def _strict_b64_decode_text(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError("base64 value is not a string")
+    padded = value + "=" * (-len(value) % 4)
+    return base64.b64decode(padded, validate=True).decode("utf-8", errors="replace")
 
 
 def _stream_v3_page(
@@ -793,7 +812,28 @@ def _iter_v2_leaves(root: Any):
 def _count_v2_payload(payload: Any) -> int | None:
     if not isinstance(payload, Mapping) or not isinstance(payload.get("node"), Mapping):
         return None
-    return sum(1 for _ in _iter_v2_leaves(payload["node"]))
+    # Validate every node before claiming a complete count. Keep only iterators
+    # for the current depth, including when the JSON tree is backed by disk.
+    pending = [iter((payload["node"],))]
+    count = 0
+    while pending:
+        try:
+            node = next(pending[-1])
+        except StopIteration:
+            pending.pop()
+            continue
+        if not isinstance(node, Mapping) or ("dir" in node and type(node["dir"]) is not bool):
+            return None
+        if node.get("dir") is True:
+            children = node.get("nodes", [])
+            if not isinstance(children, list):
+                return None
+            pending.append(iter(children))
+        elif isinstance(node.get("key"), str) and node["key"]:
+            count += 1
+        else:
+            return None
+    return count
 
 
 def _dump_v2_payload(payload: Any, collector: DiscoveryCollector | None) -> list[dict[str, Any]] | None:
@@ -974,7 +1014,10 @@ def _read_dump_v2_key(
             return None, stream_error
         body = ""
     if status == 404:
-        return _etcd_kv_entry(key, "<not found>"), None
+        missing = _load_json(body)
+        if isinstance(missing, dict) and type(missing.get("errorCode")) is int and missing["errorCode"] == 100:
+            return _etcd_kv_entry(key, "<not found>", found=False), None
+        return None, f"/v2/keys{key} returned unverified status 404"
     if status != 200:
         return None, f"/v2/keys{key} returned status {status}"
 
@@ -985,9 +1028,11 @@ def _read_dump_v2_key(
     node = payload.get("node")
     if not isinstance(node, Mapping):
         return None, f"/v2/keys{key} returned invalid node"
-    if bool(node.get("dir")):
-        return _etcd_kv_entry(key, "<dir>"), stream_error
     resolved_key = str(node.get("key") or key).strip() or key
+    if resolved_key != key:
+        return None, "selected_key_mismatch"
+    if bool(node.get("dir")):
+        return _etcd_kv_entry(key, "<dir>", found=True), stream_error
     value = node.get("value")
     if discovery_budget is not None and discovery_budget.collector is not None:
         collector = discovery_budget.collector
@@ -1000,7 +1045,7 @@ def _read_dump_v2_key(
         else:
             collector.add(source, {resolved_key.rsplit("/", 1)[-1]: value}, charge=False)
     return _etcd_kv_entry(
-        resolved_key, value if discovery_budget is not None else _format_etcd_text(value)
+        resolved_key, value if discovery_budget is not None else _format_etcd_text(value), found=True
     ), stream_error
 
 
@@ -1030,17 +1075,25 @@ def _dump_v3_all(
     if payload is None:
         return None, "/v3/kv/range returned invalid JSON"
     kvs = payload.get("kvs")
-    if not isinstance(kvs, list):
+    if "kvs" not in payload:
+        count, count_error = _parse_v3_key_count(body, require_range_evidence=True)
+        if count_error or count != 0:
+            return None, "/v3/kv/range missing key-value evidence"
         return [], None
+    if not isinstance(kvs, list):
+        return None, "/v3/kv/range returned invalid key-value array"
 
     result: list[dict[str, str | None]] = []
     for item in kvs:
         if not isinstance(item, dict):
-            continue
-        key = _b64_decode_text(item.get("key"))
-        if not key:
-            continue
-        value = _format_etcd_text(_b64_decode_text(item.get("value")))
+            return result or None, "/v3/kv/range returned invalid key-value entry"
+        try:
+            key = _strict_b64_decode_text(item.get("key"))
+            if not key:
+                raise ValueError("empty key")
+            value = _format_etcd_text(_strict_b64_decode_text(item.get("value", "")))
+        except (ValueError, binascii.Error, UnicodeError):
+            return result or None, "/v3/kv/range returned invalid base64 entry"
         result.append(_etcd_kv_entry(key, value))
     result.sort(key=lambda item: str(item.get("key") or ""))
     return result, None
@@ -1191,6 +1244,9 @@ def _read_stream_dump_v3_all(
         if not isinstance(kvs, list):
             if stream_error:
                 return entries, stream_error
+            count, count_error = _parse_v3_key_count(payload, require_range_evidence=True)
+            if "kvs" in payload or count_error or count != 0:
+                return entries, "/v3/kv/range missing key-value evidence"
             break
 
         if stream_error and not kvs:
@@ -1211,18 +1267,20 @@ def _read_stream_dump_v3_all(
         last_key_b64: str | None = None
         for item in kvs:
             if not isinstance(item, Mapping):
-                continue
+                return entries, "/v3/kv/range returned invalid key-value entry"
             raw_key_b64 = item.get("key")
-            if isinstance(raw_key_b64, str):
-                last_key_b64 = raw_key_b64  # advance past every returned key, even empty-decoding ones
-            key = _b64_decode_text(raw_key_b64)
-            if not key:
-                continue
+            try:
+                key = _strict_b64_decode_text(raw_key_b64)
+                if not key:
+                    raise ValueError("empty key")
+            except (ValueError, binascii.Error, UnicodeError):
+                return entries, "invalid_base64_key"
+            last_key_b64 = raw_key_b64
             try:
                 value = (
-                    _b64_decode_discovery_value(item.get("value"))
+                    _b64_decode_discovery_value(item.get("value", ""))
                     if discovery_budget is not None
-                    else _b64_decode_text(item.get("value"))
+                    else _strict_b64_decode_text(item.get("value", ""))
                 )
             except (ValueError, binascii.Error, UnicodeError):
                 return entries, "invalid_base64_value"
@@ -1328,25 +1386,33 @@ def _read_dump_v3_key(
     if payload is None:
         return None, "/v3/kv/range returned invalid JSON"
     kvs = payload.get("kvs")
-    if not isinstance(kvs, list) or not kvs:
+    if "kvs" not in payload or isinstance(kvs, list) and not kvs:
         if error:
             return None, error
+        count, count_error = _parse_v3_key_count(payload, require_range_evidence=True)
+        if count_error or count != 0:
+            return None, "/v3/kv/range missing selected-key evidence"
         if discovery_budget is not None and discovery_budget.collector is not None:
             discovery_budget.collector.mark_accessible_source()
-        return _etcd_kv_entry(key, "<not found>"), None
+        return _etcd_kv_entry(key, "<not found>", found=False), None
+    if not isinstance(kvs, list) or len(kvs) != 1:
+        return None, "/v3/kv/range returned invalid selected-key array"
     first = kvs[0]
     if not isinstance(first, Mapping):
         if error:
             return None, error
-        return _etcd_kv_entry(key, "<not found>"), None
-    resolved_key = _b64_decode_text(first.get("key")) or key
-    if discovery_budget is not None and resolved_key != key:
+        return None, "/v3/kv/range returned invalid selected-key entry"
+    try:
+        resolved_key = _strict_b64_decode_text(first.get("key"))
+    except (ValueError, binascii.Error, UnicodeError):
+        return None, "invalid_base64_key"
+    if resolved_key != key:
         return None, "selected_key_mismatch"
     try:
         value = (
-            _b64_decode_discovery_value(first.get("value"))
+            _b64_decode_discovery_value(first.get("value", ""))
             if discovery_budget is not None
-            else _format_etcd_text(_b64_decode_text(first.get("value")))
+            else _format_etcd_text(_strict_b64_decode_text(first.get("value", "")))
         )
     except (ValueError, binascii.Error, UnicodeError):
         return None, "invalid_base64_value"
@@ -1355,7 +1421,7 @@ def _read_dump_v3_key(
         discovery_budget.collector.scan_base64_payload(
             source, first.get("value") or "", field_name=key.rsplit("/", 1)[-1]
         )
-    return _etcd_kv_entry(resolved_key, value), error
+    return _etcd_kv_entry(resolved_key, value, found=True), error
 
 
 def _audit_etcd_host(
@@ -1534,6 +1600,7 @@ def _detect_audit_etcd_host_steps(
                 v2_error = f"/v2/keys returned status {v2_status}"
 
             v3_auth_required: bool | None = None
+            range_status: int | None = None
             key_count_v3: int | None = None
             key_count_v3_error: str | None = None
             v3_error: str | None = None
@@ -1561,8 +1628,11 @@ def _detect_audit_etcd_host_steps(
                         },
                     )
                     if range_status == 200:
-                        v3_auth_required = False
-                        key_count_v3, key_count_v3_error = _parse_v3_key_count(range_body)
+                        key_count_v3, key_count_v3_error = _parse_v3_key_count(range_body, require_range_evidence=True)
+                        if key_count_v3 is not None:
+                            v3_auth_required = False
+                        elif v3_auth_required is None:
+                            v3_error = f"/v3/kv/range: {key_count_v3_error}"
                     elif range_status in (401, 403) or _body_indicates_auth_required(range_body):
                         v3_auth_required = True
                     elif v3_auth_required is None:
@@ -1631,7 +1701,7 @@ def _detect_audit_etcd_host_steps(
                                 },
                             )
                             own_count, own_error = (
-                                _parse_v3_key_count(count_body)
+                                _parse_v3_key_count(count_body, require_range_evidence=True)
                                 if count_status == 200
                                 else (None, f"HTTP {count_status}")
                             )
@@ -1769,7 +1839,7 @@ def _detect_audit_etcd_host_steps(
                     )
                     if range_status == 200:
                         v3_auth_required = True  # confirmed auth-gated
-                        key_count_v3, key_count_v3_error = _parse_v3_key_count(range_body)
+                        key_count_v3, key_count_v3_error = _parse_v3_key_count(range_body, require_range_evidence=True)
                     else:
                         key_count_v3, key_count_v3_error = None, f"HTTP {range_status}"
                 except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
@@ -1792,8 +1862,8 @@ def _detect_audit_etcd_host_steps(
             key_value_entries: list[Mapping[str, Any]] | None = None
             key_value_entries_by_api: dict[str, list[dict[str, str | None]] | None] = {}
             query_key_value: str | None = None
-            query_key_entry: dict[str, str | None] | None = None
-            query_key_entries_by_api: dict[str, dict[str, str | None] | None] = {}
+            query_key_entry: dict[str, Any] | None = None
+            query_key_entries_by_api: dict[str, dict[str, Any] | None] = {}
             key_dump_error: str | None = (
                 v2_error
                 if v2_probe_error is not None
@@ -1804,7 +1874,26 @@ def _detect_audit_etcd_host_steps(
             key_count_error: str | None = None
             v2_has_access = bool(v2_supported and (v2_auth_required is False or v2_basic_auth is not None))
             v3_has_access = bool(v3_supported and (v3_auth_required is False or auth_token is not None))
-            api_has_access = {"v2": v2_has_access, "v3": v3_has_access}
+            # Eligibility to try a scoped read is distinct from evidence that
+            # this identity can read the root catalogue. A prefix-only reader
+            # must still get its selected-key request after root-range 403.
+            api_read_attemptable = {"v2": v2_has_access, "v3": v3_has_access}
+            api_has_access: dict[str, bool | None] = {
+                "v2": (
+                    True
+                    if key_count_v2 is not None
+                    else False
+                    if v2_supported and (v2_status in {401, 403} or v2_auth_required is True and v2_basic_auth is None)
+                    else None
+                ),
+                "v3": (
+                    True
+                    if key_count_v3 is not None
+                    else False
+                    if v3_supported and (range_status in {401, 403} or v3_auth_required is True and auth_token is None)
+                    else None
+                ),
+            }
             has_access = v2_has_access or v3_has_access
             collector = None
             if discovery_budget is not None and discover_ctx is not None:
@@ -1835,9 +1924,9 @@ def _detect_audit_etcd_host_steps(
                 known_counts = [
                     count
                     for api_name, count in key_count_by_api.items()
-                    if api_has_access[api_name] and isinstance(count, int)
+                    if api_read_attemptable[api_name] and isinstance(count, int)
                 ]
-                accessible_api_count = sum(api_has_access.values())
+                accessible_api_count = sum(api_read_attemptable.values())
                 if len(known_counts) == accessible_api_count:
                     key_count = sum(known_counts)
                 if key_count is None:
@@ -1905,8 +1994,6 @@ def _detect_audit_etcd_host_steps(
                                 auth_token=auth_token,
                             )
                         key_value_entries_by_api["v3"] = v3_entries
-                        if collector is not None:
-                            api_has_access["v3"] = v3_entries is not None
                         if collector is not None and v3_entries is not None:
                             collector.mark_accessible_source()
                         if v3_dump_error:
@@ -2002,7 +2089,13 @@ def _detect_audit_etcd_host_steps(
                         query_key_entries_by_api["v3"] = v3_entry
                         if one_key_error:
                             query_errors.append(f"v3: {one_key_error}")
-                    for api_name in ("v2", "v3"):
+                    # An absent v2 key is not a value. Prefer an actual value
+                    # from either API, including a literal '<not found>' value.
+                    api_order = sorted(
+                        ("v2", "v3"),
+                        key=lambda api: (query_key_entries_by_api.get(api) or {}).get("found") is not True,
+                    )
+                    for api_name in api_order:
                         key_entry = query_key_entries_by_api.get(api_name)
                         if key_entry:
                             query_key_entry = {**key_entry, "api": api_name}
@@ -2036,7 +2129,7 @@ def _detect_audit_etcd_host_steps(
                     "server_version": None,
                     "auth_required": None,
                     "api_auth_required": {"v2": None, "v3": None},
-                    "api_has_access": {"v2": False, "v3": False},
+                    "api_has_access": {"v2": None, "v3": None},
                     "key_count": None,
                     "key_count_by_api": {"v2": None, "v3": None},
                     "key_count_state": "unknown",
@@ -2133,7 +2226,7 @@ def _detect_audit_etcd_host_steps(
         "server_version": None,
         "auth_required": None,
         "api_auth_required": {"v2": None, "v3": None},
-        "api_has_access": {"v2": False, "v3": False},
+        "api_has_access": {"v2": None, "v3": None},
         "key_count": None,
         "key_count_by_api": {"v2": None, "v3": None},
         "key_count_state": "unknown",
@@ -2208,8 +2301,9 @@ def _format_record(record: dict[str, Any], output_format: str) -> str:
         key_count = record.get("key_count")
         if isinstance(key_count, int):
             return f"{prefix} [+] {user}:{password_text} (keys:{format_count_value(key_count)})"
-        count_error = _clip(str(record.get("key_count_error") or "unknown count"), 72)
-        return f"{prefix} [+] {user}:{password_text} (keys:unknown) err={count_error}"
+        # The complete count failure is retained in JSON and stage debug.
+        # Keep metadata separate from the credential pair in normal output.
+        return f"{prefix} [+] {user}:{password_text} (keys:unknown)"
 
     if status == "auth_required":
         attempts = record.get("credential_attempts")
@@ -2237,7 +2331,18 @@ def _format_credential_attempts_records(record: dict[str, Any], output_format: s
     attempts_raw = record.get("credential_attempts")
     if isinstance(runtime_attempts, list) and runtime_attempts:
         attempts_raw = [
-            {**attempt, "ok": str(attempt.get("status") or "") in {"valid_credentials", "weak_default_creds"}}
+            {
+                **attempt,
+                "ok": (
+                    attempt["provided_credentials_ok"]
+                    if "provided_credentials_ok" in attempt
+                    else True
+                    if str(attempt.get("status") or "") in {"valid_credentials", "weak_default_creds"}
+                    else False
+                    if str(attempt.get("status") or "") == "invalid_credentials"
+                    else None
+                ),
+            }
             for attempt in runtime_attempts
             if isinstance(attempt, dict)
         ]
@@ -2253,7 +2358,7 @@ def _format_credential_attempts_records(record: dict[str, Any], output_format: s
     prefix = _nxc_prefix(record)
     lines: list[str] = []
     for attempt in attempts:
-        if attempt.get("ok") is None:
+        if type(attempt.get("ok")) is not bool:
             continue
         raw_username = attempt.get("username")
         raw_password = attempt.get("password")
@@ -2274,8 +2379,7 @@ def _format_credential_attempts_records(record: dict[str, Any], output_format: s
         if isinstance(key_count, int):
             line = f"{line} (keys:{format_count_value(key_count)})"
         else:
-            count_error = _clip(str(capabilities.get("key_count_error") or "unknown count"), 72)
-            line = f"{line} (keys:unknown) err={count_error}"
+            line = f"{line} (keys:unknown)"
         lines.append(line)
     return lines
 
@@ -2696,14 +2800,21 @@ def _detect_call_audit_etcd_host_with_stage_debug_steps(
     telemetry.stage(_STAGE_DETECT_PROTOCOL, detect_result, detect_error, 0)
 
     auth_result = "ok" if is_etcd and status in _ETCD_DEEP_STATUSES.union({"auth_required"}) else detect_result
-    telemetry.stage(_STAGE_AUTH_INFERENCE, auth_result, detect_error if auth_result == "error" else None, 0)
+    unverified_errors = [
+        str(item.get("error") or "credential verification unavailable")
+        for item in result.get("credential_attempts") or []
+        if isinstance(item, dict) and item.get("ok") is None
+    ]
+    auth_error = detect_error if auth_result == "error" else None
+    if is_etcd and unverified_errors:
+        auth_result, auth_error = "partial", "; ".join(unverified_errors)
+    telemetry.stage(_STAGE_AUTH_INFERENCE, auth_result, auth_error, 0)
 
     if run_deep_checks and status in _ETCD_DEEP_STATUSES:
-        telemetry.stage(_STAGE_ACCESS_CAPABILITIES, "ok", None, 0)
-        data_result = "error" if status == "fail" and result.get("error") else "ok"
-        telemetry.stage(
-            _STAGE_DATA, data_result, str(result.get("error") or "") if data_result == "error" else None, elapsed_ms
-        )
+        capability_error = str(result.get("key_count_error") or "") or None
+        telemetry.stage(_STAGE_ACCESS_CAPABILITIES, "partial" if capability_error else "ok", capability_error, 0)
+        data_error = str(result.get("dump_error") or "") or None
+        telemetry.stage(_STAGE_DATA, "partial" if data_error else "ok", data_error, elapsed_ms)
     else:
         telemetry.stage(_STAGE_ACCESS_CAPABILITIES, "skip", "deep checks disabled", 0)
         telemetry.stage(_STAGE_DATA, "skip", "deep checks disabled", 0)

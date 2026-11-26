@@ -667,6 +667,7 @@ def test_oracle_service_list_is_used_for_auth_fallback(monkeypatch: pytest.Monke
 
     monkeypatch.setattr(oracle, "_open_client", fake_open)
     monkeypatch.setattr(oracle.socket, "create_connection", lambda *_args, **_kwargs: FakeSocket())
+    monkeypatch.setattr(oracle, "tns_service_fingerprint", lambda *_args, **_kwargs: True)
     record = oracle._audit_oracle_host(
         "127.0.0.1",
         1521,
@@ -818,6 +819,7 @@ def test_oracle_status_blocked_uses_confirmed_tcps_protocol_for_remaining_servic
         raise oracle.OracleAuthError("invalid credentials")
 
     monkeypatch.setattr(oracle, "_open_client", fake_open)
+    monkeypatch.setattr(oracle, "tns_service_fingerprint", lambda *_args, **kwargs: kwargs["protocol"] == "tcps")
     output = tmp_path / "oracle.jsonl"
     assert (
         oracle.run_oracle_stage(
@@ -936,6 +938,7 @@ def test_oracle_foreign_status_does_not_confirm_service(monkeypatch: pytest.Monk
         raise oracle.OracleClientError("network close")
 
     monkeypatch.setattr(oracle, "_open_client", fake_open)
+    monkeypatch.setattr(oracle, "tns_service_fingerprint", lambda *_args, **_kwargs: False)
     output = tmp_path / "foreign.jsonl"
     oracle.run_oracle_stage(
         _args(
@@ -950,7 +953,7 @@ def test_oracle_foreign_status_does_not_confirm_service(monkeypatch: pytest.Monk
     )
     record = json.loads(output.read_text(encoding="utf-8").splitlines()[0])
     assert record["is_oracle"] is False
-    assert usernames == ["REDPOSTURE_PROBE"]
+    assert usernames == []
     assert oracle._status_confirms_oracle({"ok": True, "text": "HTTP/1.1 200 OK"}) is False
 
 
@@ -997,6 +1000,7 @@ def test_oracle_reuses_discovered_descriptor_for_ordered_credential_batch(
         return attempt, [attempt], None
 
     monkeypatch.setattr(oracle.socket, "create_connection", lambda *_args, **_kwargs: FakeSocket())
+    monkeypatch.setattr(oracle, "tns_service_fingerprint", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(oracle, "_probe_listener_targets", fake_probe_listener_targets)
     monkeypatch.setattr(oracle, "_try_credentials", fake_try_credentials)
     monkeypatch.setattr(oracle, "_open_client", lambda *_args, **_kwargs: _FakeOracleClient())
@@ -1081,6 +1085,7 @@ def test_oracle_auth_error_statuses(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(oracle, "_open_client", fake_open)
     monkeypatch.setattr(oracle.socket, "create_connection", lambda *_args, **_kwargs: FakeSocket())
+    monkeypatch.setattr(oracle, "tns_service_fingerprint", lambda *_args, **_kwargs: True)
     base_kwargs = dict(
         protocol="tcp",
         service="FREEPDB1",

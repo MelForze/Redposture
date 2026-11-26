@@ -18,7 +18,7 @@ from ...stage_runtime import (
 from ...web_panels import default_pairs
 from ..execution_api import run_os_shell
 from ..rce_probe import probe_execution
-from . import actions, execution, policy, render
+from . import actions, completed_discovery, execution, policy, render
 
 
 def build_portainer_plan(args: Any) -> Any:
@@ -88,10 +88,22 @@ def build_portainer_spec(args: Any) -> ModuleAuditSpec:
             "Portainer identity verifier",
         ),
         record_all_credential_attempts=True,
+        preserve_completed_frontier=bool(getattr(args, "discover", False)),
+        materialize_completed_data_checkpoint=(
+            completed_discovery.materialize_checkpoint if bool(getattr(args, "discover", False)) else None
+        ),
+        close_completed_data_checkpoint=(
+            completed_discovery.close_checkpoint if bool(getattr(args, "discover", False)) else None
+        ),
         continue_after_credential_success=bool(getattr(args, "defcreds", False)),
         continue_after_credential_error=bool(getattr(args, "defcreds", False)),
         credential_attempt_detail_fields=("credential_state", "token_provided"),
-        structured_output_redact_fields=("session_token", "session_api_key", "portainer_metadata"),
+        structured_output_redact_fields=(
+            "session_token",
+            "session_api_key",
+            "portainer_metadata",
+            completed_discovery.PRIVATE_CONTEXT,
+        ),
     )
 
     if actions.detect_record is not actions._SYNC_DETECT_RECORD:

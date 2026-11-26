@@ -42,7 +42,7 @@ def _credential_gate(credential: Any, record: AuditRecord) -> tuple[bool, str]:
 
 
 def _deep_gate(record: AuditRecord) -> tuple[bool, str]:
-    allowed = record.extra.get("provided_credentials_ok") is True or record.auth_required is False
+    allowed = actions._can_read(record.to_dict())
     return allowed, "metadata accessible" if allowed else "no verified API access"
 
 
@@ -92,8 +92,13 @@ def build_rabbitmq_spec(args: Any) -> ModuleAuditSpec:
             "admin",
             "admin_status",
             "admin_evidence",
+            "http_auth_context",
+            "credential_error",
+            "credential_control",
+            "observed_username",
+            "request_capabilities",
+            "request_username",
         ),
-        structured_output_redact_fields=("attempted_credentials",),
         suppress_undetected_records_in_text=True,
         defer_phase_output_until_final=True,
     )

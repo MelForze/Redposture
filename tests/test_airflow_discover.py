@@ -1559,8 +1559,19 @@ def test_airflow_action_retains_full_spooled_findings_without_copy(monkeypatch: 
 
 def test_discover_flows_through_airflow_audit_lifecycle_and_json(monkeypatch: pytest.MonkeyPatch) -> None:
     dag_path, run_path, task_path = _paths("/api/v1")
-    client = _FakeClient(
+
+    class ConfigStreamClient(_FakeClient):
+        def get_stream(self, path, *, on_chunk, on_response=None, **kwargs):
+            self.calls.append((path, kwargs))
+            response = self.responses.get(path, _response({"detail": "missing"}, 404))
+            if on_response is not None:
+                on_response(response.http_status, response.headers)
+            on_chunk(response.body)
+            return AirflowResponse(response.http_status, response.headers, b"")
+
+    client = ConfigStreamClient(
         {
+            "/api/v1/config": _response({"sections": []}),
             "/api/v1/version": _response({"version": "2.10.5"}),
             "/api/v1/dags": _response({"dags": [{"dag_id": "example"}], "total_entries": 1}),
             "/api/v1/pools": _response({"detail": "forbidden"}, 403),
@@ -1604,6 +1615,9 @@ def test_discover_flows_through_airflow_audit_lifecycle_and_json(monkeypatch: py
     assert "masked_value" not in finding
     assert "secret123" in json.dumps(record)
     assert any("/logs/1" in path for path, _kwargs in client.calls)
+    config_source = next(row for row in record["discover_report"]["sources"] if row["id"] == "airflow.server_config")
+    assert config_source["requested"] == config_source["read"] == 1 and config_source["complete"]
+    assert sum(path == "/api/v1/config" for path, _kwargs in client.calls) == 1
 
 
 def test_discover_deadline_includes_time_spent_before_airflow_collector() -> None:

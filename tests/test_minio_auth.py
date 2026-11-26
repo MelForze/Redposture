@@ -23,6 +23,19 @@ class _StubClient:
         assert signed is True
         return self._response
 
+    def invalid_signature_client(self):
+        # Model the service's selective signature policy: a deliberately bad
+        # signature for the same known access key is rejected on each verifier.
+        def rejected(*, signed):
+            assert signed is True
+            return _resp(403, S3Error(403, "SignatureDoesNotMatch", ""))
+
+        return SimpleNamespace(
+            access_key=self.access_key,
+            get_service_root=rejected,
+            admin_info=rejected,
+        )
+
 
 def _resp(status, error=None, transport_error=None, body=b""):
     return MinioResponse(http_status=status, headers={}, body=body, error=error, transport_error=transport_error)

@@ -43,6 +43,11 @@ def normalize_scan_host(value: str) -> str | None:
     parsed = urlparse(raw if "://" in raw else f"//{raw}", scheme="")
     host = parsed.hostname or raw
     host = host.strip()
+    if ":" in host:
+        try:
+            host = str(ipaddress.IPv6Address(host))
+        except ValueError:
+            pass
     return host or None
 
 
@@ -596,7 +601,9 @@ def _make_normalized_key(
             netloc = f"{host}:{int(port)}"
             if ":" in host and not host.startswith("["):
                 netloc = f"[{host}]:{int(port)}"
-        return urlunsplit((scheme, netloc, path or "", query or "", fragment or ""))
+        # URL fragments never reach the server; an absent root and '/' have
+        # identical HTTP request targets. Keep meaningful paths and queries.
+        return urlunsplit((scheme, netloc, "" if path == "/" else path or "", query or "", ""))
     if port is not None:
         bare_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
         return f"{bare_host}:{int(port)}"
@@ -908,6 +915,11 @@ def _consume_target_tokens(
             if policy.url_mode == "reject":
                 raise ValueError(f"URL targets are not supported here: '{item}'")
             host = (parsed.hostname or "").strip()
+            if ":" in host:
+                try:
+                    host = str(ipaddress.IPv6Address(host))
+                except ValueError:
+                    pass
             if not host:
                 raise ValueError(f"invalid URL target '{item}': missing host")
             try:

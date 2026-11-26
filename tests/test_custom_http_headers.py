@@ -31,7 +31,7 @@ def test_user_headers_override_module_headers_case_insensitively() -> None:
     }
 
 
-def test_cli_header_scope_reaches_command_and_is_removed_afterward(monkeypatch) -> None:
+def test_cli_isolates_module_authentication_from_ambient_overrides(monkeypatch) -> None:
     seen: list[dict[str, str]] = []
 
     def fake_run(_args: Any, _logger: Any) -> int:
@@ -39,11 +39,11 @@ def test_cli_header_scope_reaches_command_and_is_removed_afterward(monkeypatch) 
         return 0
 
     monkeypatch.setattr(cli, "_run_command", fake_run)
-    assert cli.main(["elastic", "-t", "127.0.0.1:9200", "-H", "Authorization: Bearer custom"]) == 0
-    assert seen == [{"Authorization": "Bearer custom"}]
-    assert http_headers.merge_custom_http_headers({"Authorization": "Basic internal"}) == {
-        "Authorization": "Basic internal"
-    }
+    with http_headers.custom_http_headers([("Authorization", "Bearer outer")]):
+        assert cli.main(["elastic", "-t", "127.0.0.1:9200"]) == 0
+        assert http_headers.merge_custom_http_headers({}) == {"Authorization": "Bearer outer"}
+    assert seen == [{"Authorization": "Basic internal"}]
+    assert http_headers.merge_custom_http_headers({}) == {}
 
 
 def test_http_api_client_sends_custom_headers_on_requests(monkeypatch) -> None:
@@ -253,19 +253,19 @@ def test_clickhouse_http_driver_receives_custom_headers_at_initialization(monkey
     assert seen[0]["headers"] == {"Authorization": "Bearer custom", "X-Tenant": "qa"}
 
 
-def test_qdrant_cli_sends_header_during_detection_and_inventory(capsys) -> None:
+def test_qdrant_cli_uses_its_api_key_without_operator_overrides(capsys) -> None:
     seen: list[tuple[str, str | None, str | None]] = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
-            tenant = self.headers.get("X-Tenant")
+            tenant = self.headers.get("api-key")
             authorization = self.headers.get("Authorization")
             seen.append((self.path, tenant, authorization))
-            if tenant != "qa":
-                self.send_error(404)
-                return
             payload: dict[str, Any] = {"title": "qdrant - vector search engine", "version": "1.15.0"}
             if self.path.startswith("/collections"):
+                if tenant != "module-key":
+                    self.send_error(401)
+                    return
                 payload = {"status": "ok", "result": {"collections": []}}
             body = json.dumps(payload).encode()
             self.send_response(200)
@@ -288,10 +288,8 @@ def test_qdrant_cli_sends_header_during_detection_and_inventory(capsys) -> None:
                     "-t",
                     f"127.0.0.1:{server.server_port}",
                     "--collections",
-                    "-H",
-                    "X-Tenant: qa",
-                    "-H",
-                    "Authorization: Bearer custom",
+                    "--api-key",
+                    "module-key",
                 ]
             )
             == 0
@@ -303,5 +301,6 @@ def test_qdrant_cli_sends_header_during_detection_and_inventory(capsys) -> None:
     assert seen
     assert any(path == "/" for path, _, _ in seen)
     assert any(path.startswith("/collections") for path, _, _ in seen)
-    assert all(tenant == "qa" and authorization == "Bearer custom" for _, tenant, authorization in seen)
+    assert any(tenant == "module-key" for _, tenant, _ in seen)
+    assert all(authorization is None for _, _, authorization in seen)
     assert "Qdrant" in capsys.readouterr().out

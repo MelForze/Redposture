@@ -157,6 +157,9 @@ def http_target_context(
     base_path = infer_http_base_path(str(getattr(target, "path", "") or ""), api_prefixes)
     if route_state is not None:
         base_path = str(getattr(route_state, "_http_effective_base_path", base_path))
+        # Retain the module-specific mount interpretation for the confirmed
+        # target identity, including modules whose record has no endpoint URL.
+        route_state._http_target_base_path = base_path
     token = _HTTP_TARGET_BINDING.set(HttpTargetBinding(scheme=scheme, base_path=base_path, route_state=route_state))
     try:
         yield
@@ -278,6 +281,7 @@ def http_response_origin(
 
 
 _HTTPS_REQUIRED_RESPONSE = "client sent an http request to an https server"
+_NGINX_HTTPS_REQUIRED_RESPONSE = "the plain http request was sent to https port"
 
 
 def http_response_requires_https(status: int, body: bytes | str | None) -> bool:
@@ -290,7 +294,9 @@ def http_response_requires_https(status: int, body: bytes | str | None) -> bool:
     else:
         text = str(body or "")
     normalized = text.strip().removesuffix(".").strip().casefold()
-    return normalized == _HTTPS_REQUIRED_RESPONSE
+    return normalized in {_HTTPS_REQUIRED_RESPONSE, _NGINX_HTTPS_REQUIRED_RESPONSE} or (
+        f"<title>400 {_NGINX_HTTPS_REQUIRED_RESPONSE}</title>" in normalized
+    )
 
 
 def _url_origin(url: str) -> tuple[str, str, int | None]:

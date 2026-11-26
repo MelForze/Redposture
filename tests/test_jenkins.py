@@ -259,7 +259,9 @@ def test_auth_does_not_accept_public_200_or_ambiguous_403(monkeypatch: pytest.Mo
     monkeypatch.setattr(actions, "_get", lambda *_args: _response(403, ""))
     second = actions.auth_record(ctx, prior)
     assert second["credential_state"] == "unknown" and second["provided_credentials_ok"] is None
-    monkeypatch.setattr(actions, "_get", lambda *_args: _response(401, ""))
+    monkeypatch.setattr(
+        actions, "_get", lambda *_args: _response(401, "", {"WWW-Authenticate": 'Basic realm="Jenkins"'})
+    )
     rejected = actions.auth_record(ctx, prior)
     assert rejected["credential_state"] == "invalid" and rejected["provided_credentials_ok"] is False
     monkeypatch.setattr(actions, "_get", lambda *_args: _response(429, ""))
@@ -439,8 +441,9 @@ class _KeepAliveJenkinsHandler(BaseHTTPRequestHandler):
         if self.path.startswith("/api/json"):
             body = b'{"_class":"hudson.model.Hudson","jobs":[]}'
         elif self.path == "/whoAmI/api/json":
+            valid = auth == actions._basic("admin", "pass")
             body = json.dumps(
-                {"authenticated": bool(auth), "name": "admin" if auth else "anonymous", "authorities": []}
+                {"authenticated": valid, "name": "admin" if valid else "anonymous", "authorities": []}
             ).encode()
         elif self.path == "/login":
             body = b"<title>Jenkins</title><form action='j_spring_security_check'><input name='j_username'><input name='j_password'></form>"
@@ -603,7 +606,9 @@ def test_inventory_nodes_queue_and_artifact_metadata_are_read_only(tmp_path: Any
         assert "Queue Enumeration (queue:1)" in text
         assert 'Queue Task="qa" (id:7)' in text
         assert "Builds Enumeration (builds:1)" in text
-        assert "Artifacts Enumeration (artifacts:1)" in text
+        assert "Artifacts Enumeration (artifacts:1+)" in text
+        assert "Artifacts coverage (status:partial)" in text
+        assert "unsafe artifact path" in text
         assert 'Artifact Name="report.txt"' in text and "(size_bytes:512)" in text
         assert "bad.txt" not in text
         assert "\x1b[" not in text + stdout

@@ -443,8 +443,13 @@ def test_verify_authenticate_and_privileges(monkeypatch: pytest.MonkeyPatch) -> 
     ) -> tuple[int, bytes, dict[str, str], str | None]:
         _ = (host, port, timeout, use_https, insecure, ca_file, method, data)
         if path == "/_security/_authenticate":
-            if not headers or "Authorization" not in headers:
-                return 401, b'{"error":"missing authentication credentials"}', {}, None
+            if not headers or headers.get("Authorization") != "ApiKey token":
+                return (
+                    401,
+                    b'{"error":{"type":"security_exception","reason":"unable to authenticate with provided credentials"}}',
+                    {},
+                    None,
+                )
             return 200, b'{"username":"elastic-reader"}', {}, None
         if path == "/_security/user/_has_privileges":
             return (
@@ -2166,7 +2171,7 @@ def test_elastic_users_and_indices_helpers(monkeypatch: pytest.MonkeyPatch) -> N
         ca_file=None,
         auth_headers={},
     )
-    assert users_error is None
+    assert users_error == "invalid users payload entries: 1"
     assert users == [
         {"username": "elastic", "roles": ["superuser"], "enabled": True, "full_name": "Elastic User"},
         {"username": "viewer", "roles": ["monitoring_user"], "enabled": False, "full_name": ""},
@@ -2377,7 +2382,7 @@ def test_opensearch_security_users_normalize_internal_user_shape(monkeypatch: py
         vendor="opensearch",
     )
 
-    assert error is None
+    assert error == "invalid users payload entries: 1"
     assert users == [
         {
             "username": "admin",
@@ -3170,10 +3175,19 @@ def test_elastic_403_accepts_credential_without_claiming_identity(monkeypatch: p
         elastic_stage,
         "_elastic_request",
         lambda *_args, **_kwargs: (
-            403,
-            b'{"error":{"type":"security_exception","reason":"action unauthorized"}}',
-            {"content-type": "application/json"},
-            None,
+            (
+                403,
+                b'{"error":{"type":"security_exception","reason":"action [cluster:monitor/main] is unauthorized for user [qa]"}}',
+                {"content-type": "application/json"},
+                None,
+            )
+            if (_kwargs.get("headers") or {}).get("Authorization") == "ApiKey scoped"
+            else (
+                401,
+                b'{"error":{"type":"security_exception","reason":"unable to authenticate with provided credentials"}}',
+                {},
+                None,
+            )
         ),
     )
 

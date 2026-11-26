@@ -81,6 +81,61 @@ def load_holdout() -> dict[str, Any]:
     return data
 
 
+def state_evidence(record: dict[str, Any]) -> dict[str, Any]:
+    """Keep state values/types, including absence versus an explicit unknown.
+
+    This is a detect-phase projection, not a substitute for running auth/data.
+    Timing, connection ownership and endpoint addresses are deliberately outside
+    it; decision fields must not disappear behind a matching product name.
+    """
+    names = {
+        "auth_required",
+        "auth_valid",
+        "credentials_valid",
+        "credential_accepted",
+        "identity_verified",
+        "credential_verification",
+        "provided_credentials_ok",
+        "credential_verified",
+        "credential_state",
+        "capabilities",
+        "superuser",
+        "rce",
+        "execute",
+        "reflection",
+        "tls",
+        "initialized",
+        "sealed",
+        "standby",
+        "anonymous_scopes",
+        "auth_scopes",
+        "anonymous",
+        "admin",
+        "rce_potential",
+        "execute_verified",
+        "token_valid",
+        "credential_verification_status",
+    }
+    return {
+        key: value
+        for key, value in record.items()
+        if key in names
+        or key.startswith(("can_", "cap_"))
+        or key.endswith(
+            (
+                "_capability",
+                "_capabilities",
+                "_access",
+                "_count",
+                "_allowed",
+                "_enabled",
+                "_supported",
+                "_probe_performed",
+            )
+        )
+    }
+
+
 @contextmanager
 def response_peer(
     routes: dict[str, tuple[int, bytes, dict[str, str]]],
@@ -204,6 +259,7 @@ def detect(module: str, port: int, mode: str, *, prefix: str = "", surface: str 
             "status": record.get("status"),
             "error": record.get("error"),
             "auth_required": record.get("auth_required"),
+            "state_evidence": state_evidence(record),
             "fallback_reasons": [event for event in events if "fallback" in event],
             "version": record.get("version"),
             "fallback": fallback,
@@ -242,6 +298,17 @@ def classify(rows: list[dict[str, Any]], required_ids: set[str] | None = None) -
         or {r["mode"] for r in group} != {"sync", "async"}
         or len({r["detected"] for r in group}) != 1
     ]
+    state_mismatches = []
+    for name, group in pairs.items():
+        if len(group) != 2 or {r["mode"] for r in group} != {"sync", "async"}:
+            continue
+        fields = [
+            key
+            for key in ("auth_required", "product", "detection_status", "status", "version", "state_evidence")
+            if json.dumps(group[0].get(key), sort_keys=True) != json.dumps(group[1].get(key), sort_keys=True)
+        ]
+        if fields:
+            state_mismatches.append({"id": name, "fields": fields})
     identities = [
         r["id"]
         for r in rows
@@ -250,12 +317,21 @@ def classify(rows: list[dict[str, Any]], required_ids: set[str] | None = None) -
     missing = sorted((required_ids or set()) - set(pairs))
     extra = sorted(set(pairs) - required_ids) if required_ids is not None else []
     fail = bool(
-        not rows or counts["fp"] or counts["fn"] or counts["errors"] or mismatches or identities or missing or extra
+        not rows
+        or counts["fp"]
+        or counts["fn"]
+        or counts["errors"]
+        or mismatches
+        or state_mismatches
+        or identities
+        or missing
+        or extra
     )
     return {
         "status": "FAIL" if fail else "PASS",
         **{k: counts[k] for k in ("tp", "tn", "fp", "fn", "errors", "unconfirmed", "async_fallbacks")},
         "parity_mismatches": mismatches,
+        "state_parity_mismatches": state_mismatches,
         "missing_cases": missing,
         "identity_mismatches": identities,
         "extra_cases": extra,

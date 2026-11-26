@@ -126,7 +126,7 @@ def test_redis_typed_values_advance_read_windows(monkeypatch: pytest.MonkeyPatch
     ("product", "answers", "expected"),
     [
         ("minio_console", [response({}, 429)], "rate_limited"),
-        ("minio_console", [response({}, 401)], "invalid"),
+        ("minio_console", [response({}, 401)], "unverified"),
         (
             "minio_console",
             [response({}, headers={"Set-Cookie": "sid=1; HttpOnly"}), response({"accessKey": "user"})],
@@ -439,7 +439,7 @@ def test_download_write_failure_is_reported_without_a_path(monkeypatch: pytest.M
     def fail(*_args: Any, **_kwargs: Any) -> None:
         raise OSError("disk full")
 
-    monkeypatch.setattr(download_paths, "write_unique_file", fail)
+    monkeypatch.setattr(download_paths, "write_object_download", fail)
     assert wp._write_ui_object("bucket", "key", b"value", endpoint="http://panel") is None
 
 

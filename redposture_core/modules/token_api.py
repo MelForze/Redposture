@@ -102,6 +102,8 @@ def verdict(prior: dict[str, Any], response: HttpResponse, valid: bool, invalid:
 
 
 def access(response: HttpResponse, valid_shape: bool) -> str:
+    if response.error or response.truncated:
+        return "unknown"
     return (
         "allowed"
         if response.status == 200 and valid_shape

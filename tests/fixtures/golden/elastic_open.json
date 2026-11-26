@@ -285,7 +285,6 @@
         }
       ],
       "status": "complete",
-      "suppressed_indicators": 38,
       "surfaces": {
         "cluster_settings": {
           "objects_attempted": 1,
@@ -1554,6 +1553,7 @@
     "plugins_error": null,
     "port": 19200,
     "provided_credentials": false,
+    "provided_password": null,
     "provided_token": false,
     "provided_username": null,
     "rights_error": null,

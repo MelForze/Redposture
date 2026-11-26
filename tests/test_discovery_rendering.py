@@ -57,7 +57,7 @@ def test_discovery_summary_is_orange(payload: str) -> None:
         ("Discover Secrets (status:partial) (findings:2)", "orange", "true_red"),
         ("Discover Complete (status:complete) (findings:0)", "bright_green", "bright_green"),
         ("Discover Complete (status:partial) (findings:2)", "orange", "true_red"),
-        ("Discover Complete (status:unavailable) (findings:0)", "true_red", "bright_green"),
+        ("Discover Complete (status:unavailable) (findings:0)", "orange", "bright_green"),
     ],
 )
 def test_discovery_section_keeps_title_white_and_colors_status_and_findings(

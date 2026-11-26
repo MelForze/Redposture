@@ -25,6 +25,92 @@ class Mutation:
 
 MUTATIONS = (
     Mutation(
+        name="Redis NOPERM PING is mistaken for required authentication",
+        source="redposture_core/modules/redis/actions.py",
+        original="if _is_noperm_error(message):\n        return (True, False)",
+        replacement="if _is_noperm_error(message):\n        return (True, True)",
+        tests=(
+            "tests/test_redis_detection_review.py::test_noperm_ping_with_anonymous_dbsize_is_not_password_required",
+        ),
+    ),
+    Mutation(
+        name="Oracle sync bypasses TNS proof after failed STATUS",
+        source="redposture_core/modules/oracle/actions.py",
+        original="or tns_service_fingerprint(\n",
+        replacement="or True or tns_service_fingerprint(\n",
+        tests=("tests/test_oracle_foreign_descriptor_guard.py",),
+    ),
+    Mutation(
+        name="Oracle native async bypasses TNS proof after failed STATUS",
+        source="redposture_core/modules/oracle/async_detect.py",
+        original="or await service_fingerprint(\n",
+        replacement="or True or await service_fingerprint(\n",
+        tests=("tests/test_async_oracle_native.py::test_status_failed_async_descriptor_requires_bounded_tns_proof",),
+    ),
+    Mutation(
+        name="data phase discards completed RCE cleanup diagnostics",
+        source="redposture_core/stage_runtime.py",
+        original='if (field == "rce" or field.startswith("rce_probe_")) and field not in record.extra',
+        replacement='if field == "rce" and field not in record.extra',
+        tests=("tests/test_stage_runtime.py::test_runtime_retains_rce_probe_evidence_when_data_rebuilds_record",),
+    ),
+    Mutation(
+        name="stale passive RCE estimate overrides an active command result",
+        source="redposture_core/stage_runtime.py",
+        original='if prior_data_record.extra.get("rce_probe_performed") is True and "rce" in prior_data_record.extra:',
+        replacement='if False and "rce" in prior_data_record.extra:',
+        tests=("tests/test_stage_runtime.py::test_runtime_retains_rce_probe_evidence_when_data_rebuilds_record",),
+    ),
+    Mutation(
+        name="Consul unavailable resources imply required authentication",
+        source="redposture_core/modules/consul/actions.py",
+        original="return False if _all_scopes_ok(scopes) else None",
+        replacement="return False if _all_scopes_ok(scopes) else True",
+        tests=("tests/test_state_evidence_consul.py",),
+    ),
+    Mutation(
+        name="RabbitMQ selects a password by username alone",
+        source="redposture_core/modules/rabbitmq/render.py",
+        original='if "credential_password" in record:',
+        replacement="if False:",
+        tests=("tests/test_rabbitmq.py::test_same_username_keeps_exact_selected_pair_and_independent_admin",),
+    ),
+    Mutation(
+        name="ClickHouse accepts an unrelated executable response",
+        source="redposture_core/modules/clickhouse/actions.py",
+        original="and marker.encode() in command_result.stdout.splitlines()",
+        replacement="and True",
+        tests=("tests/test_state_evidence_clickhouse.py",),
+    ),
+    Mutation(
+        name="ClickHouse accepts a failed probe exit as confirmed RCE",
+        source="redposture_core/modules/clickhouse/actions.py",
+        original="and command_result.exit_code == 0",
+        replacement="and command_result.exit_code >= 0",
+        tests=("tests/test_state_evidence_clickhouse.py",),
+    ),
+    Mutation(
+        name="RCE unknown becomes a confirmed denial",
+        source="redposture_core/modules/rce_probe.py",
+        original="verdict = False if denied else None",
+        replacement="verdict = False",
+        tests=("tests/test_state_evidence_execution.py",),
+    ),
+    Mutation(
+        name="RCE accepts a marker with a failed command exit",
+        source="redposture_core/modules/rce_probe.py",
+        original='and details["exit_code"] == 0',
+        replacement='and details["exit_code"] >= 0',
+        tests=("tests/test_state_evidence_execution.py",),
+    ),
+    Mutation(
+        name="Proxmox missing permission becomes a denial",
+        source="redposture_core/modules/proxmox/actions.py",
+        original='if value is False:\n        return "false"\n    return "unknown"',
+        replacement='if value is False:\n        return "false"\n    return "false"',
+        tests=("tests/test_state_evidence_capabilities.py",),
+    ),
+    Mutation(
         name="supplied credentials inherit anonymous access",
         source="redposture_core/stage_runtime.py",
         original='            return False, "credential unverified"\n        return self._deep_gate(record)',
@@ -109,6 +195,41 @@ MUTATIONS = (
         original='True if ok and record.get("anonymous_access") is False else False if rejected else None',
         replacement="True if ok else False if rejected else None",
         tests=("tests/test_stage_qdrant.py::test_qdrant_api_key_requires_protected_collection_response",),
+    ),
+    Mutation(
+        name="Qdrant attributes public collections to an unchecked API key",
+        source="redposture_core/modules/qdrant/actions.py",
+        original='"collections_source": "anonymous" if record.get("anonymous_access") is True else "api_key",',
+        replacement='"collections_source": "api_key",',
+        tests=("tests/test_stage_qdrant.py::test_public_collections_keep_anonymous_provenance_with_unverified_key",),
+    ),
+    Mutation(
+        name="Qdrant public response reports API-key access",
+        source="redposture_core/modules/qdrant/actions.py",
+        original='True if ok and record.get("anonymous_access") is False else False if status in {401, 403} else None',
+        replacement="True if ok else False if status in {401, 403} else None",
+        tests=("tests/test_stage_qdrant.py::test_public_collections_keep_anonymous_provenance_with_unverified_key",),
+    ),
+    Mutation(
+        name="Qdrant unavailable key verifier reports denied access",
+        source="redposture_core/modules/qdrant/actions.py",
+        original='True if ok and record.get("anonymous_access") is False else False if status in {401, 403} else None',
+        replacement='True if ok and record.get("anonymous_access") is False else False',
+        tests=("tests/test_stage_qdrant.py::test_qdrant_unavailable_key_verifier_keeps_access_unknown",),
+    ),
+    Mutation(
+        name="Qdrant legacy accepts a key after unknown anonymous baseline",
+        source="redposture_core/modules/qdrant/actions.py",
+        original='credential_state = "unverified"\n                            collections = list(auth_names)',
+        replacement='credential_state = "valid"\n                            collections = list(auth_names)',
+        tests=("tests/test_stage_qdrant.py::test_audit_qdrant_auth_required_dump_and_unknown_auth_edges",),
+    ),
+    Mutation(
+        name="Qdrant legacy claims API-key access after unknown anonymous baseline",
+        source="redposture_core/modules/qdrant/actions.py",
+        original='api_key_access = None\n                            credential_state = "unverified"',
+        replacement='api_key_access = True\n                            credential_state = "unverified"',
+        tests=("tests/test_stage_qdrant.py::test_audit_qdrant_auth_required_dump_and_unknown_auth_edges",),
     ),
     Mutation(
         name="Jenkins treats unknown whoAmI response as a rejected password",
@@ -473,6 +594,15 @@ def run_mutation(mutation: Mutation) -> tuple[bool, str]:
         mutated_path = temp / mutation.source
         mutated_path.write_text(_mutated_source(mutation), encoding="utf-8")
         (temp / "pytest.ini").write_text("[pytest]\naddopts = -q\n", encoding="utf-8")
+        # Import the isolated package before pytest adds the real repository
+        # for its tests. A mutation kill must exercise the modified copy.
+        (temp / "mutation_import_guard.py").write_text(
+            "from pathlib import Path\nimport redposture_core\n"
+            "root = Path(__file__).resolve().parent\n"
+            "assert Path(redposture_core.__file__).resolve().parent == root / 'redposture_core', "
+            "'mutation imported the working tree instead of the isolated copy'\n",
+            encoding="utf-8",
+        )
 
         environment = os.environ.copy()
         environment["PYTHONPATH"] = str(temp)
@@ -480,6 +610,8 @@ def run_mutation(mutation: Mutation) -> tuple[bool, str]:
             sys.executable,
             "-m",
             "pytest",
+            "-p",
+            "mutation_import_guard",
             "--rootdir",
             str(temp),
             *(str(ROOT / test) for test in mutation.tests),

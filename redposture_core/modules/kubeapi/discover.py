@@ -1,4 +1,4 @@
-"""Read inline workload environment values without exec or reference expansion."""
+"""Read inline workload values without exec or reference expansion."""
 
 from __future__ import annotations
 
@@ -73,6 +73,44 @@ def scan_workload_env(
                     collector.partial(source, "invalid_workload_spec")
                     manifest.finish(source, complete=False)
                     return
+                name = metadata["name"]
+                prefix = f"workloads.{resource}.{ns}.{name}"
+                origin = {
+                    "source_kind": "workload_literal",
+                    "object": name,
+                    "resource": resource,
+                    "namespace": ns,
+                    "uid": metadata.get("uid"),
+                    "resource_version": metadata.get("resourceVersion"),
+                }
+
+                def add_literal(path: str, value: Any, *, field_name: str | None = None, **place: Any) -> None:
+                    before = collector.partial_events
+                    collector.add(path, value, charge=False, field_name=field_name, location={**origin, **place})
+                    if collector.partial_events != before:
+                        manifest.finish(source, complete=False)
+
+                annotations: list[tuple[str, Any]] = [("metadata", metadata)]
+                if len(spec_path) > 1:
+                    template: Any = item
+                    for part in spec_path[:-1]:
+                        template = template.get(part) if isinstance(template, Mapping) else None
+                    if isinstance(template, Mapping):
+                        annotations.append((".".join(spec_path[:-1]) + ".metadata", template.get("metadata")))
+                for annotation_path, owner in annotations:
+                    if not isinstance(owner, Mapping):
+                        continue
+                    values = owner.get("annotations")
+                    if values is None:
+                        continue
+                    if not isinstance(values, Mapping) or not all(
+                        isinstance(key, str) and isinstance(value, (str, DiskBackedText))
+                        for key, value in values.items()
+                    ):
+                        collector.partial(source, "invalid_workload_annotations")
+                        manifest.finish(source, complete=False)
+                        continue
+                    add_literal(prefix + "." + annotation_path + ".annotations", values, field_name="annotations")
                 for kind in ("containers", "initContainers", "ephemeralContainers"):
                     containers = pod_spec.get(kind, [])
                     if not isinstance(containers, list):
@@ -84,6 +122,42 @@ def scan_workload_env(
                             collector.partial(source, "invalid_container")
                             manifest.finish(source, complete=False)
                             continue
+                        # Kubernetes appends args to command. Carry a pending
+                        # option across those fields, only within this container.
+                        previous_option: str | None = None
+                        hint: str | None
+                        for field in ("command", "args"):
+                            arguments = container.get(field)
+                            if arguments is None:
+                                continue
+                            if not isinstance(arguments, list) or not all(
+                                isinstance(argument, (str, DiskBackedText)) for argument in arguments
+                            ):
+                                collector.partial(source, "invalid_container_" + field)
+                                manifest.finish(source, complete=False)
+                                previous_option = None
+                                continue
+                            for ai, argument in enumerate(arguments):
+                                if not collector.allowed():
+                                    manifest.finish(source, complete=False)
+                                    return
+                                path = prefix + "." + ".".join(spec_path) + f".{kind}[{ci}].{field}[{ai}]"
+                                if isinstance(argument, str) and argument.startswith("--"):
+                                    option, separator, inline_value = argument.partition("=")
+                                    previous_option = option.removeprefix("--") if not separator else None
+                                    if not separator:
+                                        continue
+                                    value, hint = inline_value, option.removeprefix("--")
+                                else:
+                                    value, hint = argument, previous_option
+                                    previous_option = None
+                                add_literal(
+                                    path,
+                                    value,
+                                    field_name=hint,
+                                    container=container.get("name"),
+                                    field=field,
+                                )
                         envs = container.get("env", [])
                         if not isinstance(envs, list):
                             collector.partial(source, "invalid_env_list")
@@ -111,12 +185,7 @@ def scan_workload_env(
                                 collector.partial(source, "invalid_inline_env_value")
                                 manifest.finish(source, complete=False)
                                 continue
-                            name = metadata["name"]
-                            path = (
-                                f"workloads.{resource}.{ns}.{name}."
-                                + ".".join(spec_path)
-                                + f".{kind}[{ci}].env[{ei}].value"
-                            )
+                            path = prefix + "." + ".".join(spec_path) + f".{kind}[{ci}].env[{ei}].value"
                             before = collector.partial_events
                             collector.add(
                                 path,

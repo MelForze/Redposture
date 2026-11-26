@@ -9,6 +9,7 @@ import ipaddress
 import json
 import math
 import os
+import pickle
 import re
 import sqlite3
 import sys
@@ -45,6 +46,7 @@ from .stage_runtime import (
     is_pre_detect_operational_failure,
     render_record_with_module,
 )
+from .target_identity import confirmed_target_key
 from .targeting import TargetParsePolicy, stream_scan_target_specs
 
 _PREFETCHED_SPRAY: ContextVar[Any] = ContextVar("prefetched_spray", default=None)
@@ -335,6 +337,7 @@ class AttemptJournal:
         _private_file(path)
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.execute("PRAGMA temp_store=FILE")
+        self.db.execute("CREATE TEMP TABLE confirmed_targets (identity BLOB PRIMARY KEY) WITHOUT ROWID")
         self.db.execute(
             "CREATE TEMP TABLE replayed_targets (module TEXT, host TEXT, port INTEGER, "
             "PRIMARY KEY (module, host, port))"
@@ -381,6 +384,19 @@ class AttemptJournal:
                 return None
             row = self.db.execute("SELECT status, evidence FROM results WHERE id=?", (key,)).fetchone()
             return (row[0], row[1]) if row else None
+
+    def claim_confirmed_target(self, key: object) -> bool:
+        # Command-local only: reopening a checkpoint must still be able to
+        # finish candidates interrupted in an earlier run.
+        with self.lock:
+            if self.closed:
+                return False
+            return (
+                self.db.execute(
+                    "INSERT OR IGNORE INTO confirmed_targets VALUES (?)", (pickle.dumps(key, protocol=5),)
+                ).rowcount
+                == 1
+            )
 
     def job_finished(self, key: str) -> bool:
         with self.lock:
@@ -1016,6 +1032,8 @@ def _run_target_steps(
                 or str(detection.status or "").lower() == "connection_failed"
             )
         output_surface = _surface_id or ("ui" if module == "portainer" else None)
+        if not journal.claim_confirmed_target((module, confirmed_target_key(detection, target, state))):
+            return True
         detection_key = _attempt_id(module, target, port, None, surface=_surface_id)
         prior_detection = journal.get(detection_key)
         detection_version = _record_version(detection)

@@ -119,6 +119,48 @@ def test_anonymous_detect_does_not_gain_authenticated_probe(monkeypatch):
     actions.close_redis_lifecycle_state(state)
 
 
+@pytest.mark.parametrize("discover", [False, True])
+def test_verified_limited_user_keeps_dbsize_denial_in_key_count_reason(monkeypatch, discover):
+    state = actions.RedisAuditLifecycleState(
+        "qa",
+        6379,
+        1,
+        0,
+        False,
+        None,
+        time.monotonic(),
+        sock=Socket(),
+        is_redis=True,
+        auth_required=True,
+        status="valid_credentials",
+    )
+    state.active_source = "provided"
+    state.active_username = "dev"
+    state.active_password = "dev"
+    args = SimpleNamespace(defcreds=False, discover=discover)
+    ctx = SimpleNamespace(
+        lifecycle_state=state,
+        args=args,
+        credential=AuditCredentialRun(username="dev", password="dev", source="provided"),
+    )
+    denied = "NOPERM User dev has no permissions to run the 'dbsize' command"
+    monkeypatch.setattr(actions, "_count_redis_keys", lambda _sock: (None, denied))
+    if discover:
+        from redposture_core.modules.redis import discovery
+
+        monkeypatch.setattr(discovery, "discover_redis", lambda *_args: {})
+    try:
+        record = actions.redis_data_hook(
+            ctx, AuditRecord(host="qa", port=6379, service="redis", status="valid_credentials")
+        )
+        assert record.status == "valid_credentials"
+        assert record.extra["key_count"] is None
+        assert record.extra["key_count_error"] == denied
+        assert record.extra["error"] == denied
+    finally:
+        actions.close_redis_lifecycle_state(state)
+
+
 @pytest.mark.parametrize("mode", ["oversized", "eof"])
 def test_optional_info_wire_limit_keeps_verified_auth_and_discards_partial_socket(mode):
     class Wire(Socket):

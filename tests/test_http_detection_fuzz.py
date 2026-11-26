@@ -26,10 +26,24 @@ def test_known_api_suffix_preserves_only_explicit_prefix(segments: list[str], su
 
 @given(text=st.text(max_size=400), status=st.integers(min_value=100, max_value=599))
 def test_http_to_https_requires_only_canonical_400(text: str, status: int) -> None:
-    expected = status == 400 and text.strip().removesuffix(".").strip().casefold() == (
-        "client sent an http request to an https server"
+    normalized = text.strip().removesuffix(".").strip().casefold()
+    expected = status == 400 and (
+        normalized == "client sent an http request to an https server"
+        or normalized == "the plain http request was sent to https port"
+        or "<title>400 the plain http request was sent to https port</title>" in normalized
     )
     assert http_response_requires_https(status, text) is expected
+
+
+def test_nginx_plain_http_response_requires_https_without_accepting_generic_html() -> None:
+    body = (
+        b"<html>\r\n<head><title>400 The plain HTTP request was sent to HTTPS port</title></head>\r\n"
+        b"<body><center><h1>400 Bad Request</h1></center>\r\n"
+        b"<center>The plain HTTP request was sent to HTTPS port</center></body></html>"
+    )
+    assert http_response_requires_https(400, body) is True
+    assert http_response_requires_https(200, body) is False
+    assert http_response_requires_https(400, b"<html>See docs: HTTPS port</html>") is False
 
 
 @given(

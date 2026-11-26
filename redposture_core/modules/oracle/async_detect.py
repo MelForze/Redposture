@@ -10,7 +10,7 @@ from ...audit_models import AuditRecord
 from ...clients import oracle as client_helpers
 from ...clients.async_detect_stream import reraise_fallback
 from ...clients.async_http_detect import AsyncHttpFallback
-from ...clients.async_oracle_detect import connect_probe, listener_command
+from ...clients.async_oracle_detect import connect_probe, listener_command, service_fingerprint
 from ...stage_runtime import StageTelemetryBuilder, _resolve_host_stage
 from . import actions
 
@@ -19,6 +19,7 @@ _HOST_STAGE_IMPL = actions._audit_oracle_host_stage
 _AUDIT_HOST = actions._audit_oracle_host
 _OPEN_CLIENT = actions._open_client
 _LISTENER_COMMAND = actions.tns_listener_command
+_SERVICE_FINGERPRINT = actions.tns_service_fingerprint
 _PROBE_TARGETS = actions._probe_listener_targets
 
 
@@ -127,7 +128,12 @@ async def probe_targets(
                     ssl_server_dn=ssl_server_dn,
                     insecure=insecure,
                 )
-                row.update(status="accepted", exists=True, auth_required=False)
+                row.update(
+                    status="accepted",
+                    exists=True,
+                    auth_required=None,
+                    auth_required_reason="explicit probe credentials accepted; anonymous access was not tested",
+                )
             except AsyncHttpFallback:
                 raise
             except (
@@ -208,6 +214,7 @@ async def detect(ctx: Any, _http: Any) -> AuditRecord:
         or actions._audit_oracle_host is not _AUDIT_HOST
         or actions._open_client is not _OPEN_CLIENT
         or actions.tns_listener_command is not _LISTENER_COMMAND
+        or actions.tns_service_fingerprint is not _SERVICE_FINGERPRINT
         or actions._probe_listener_targets is not _PROBE_TARGETS
     ):
         raise AsyncHttpFallback("Oracle detection override requires legacy verification")
@@ -285,17 +292,33 @@ async def detect(ctx: Any, _http: Any) -> AuditRecord:
                             stop_on_available=len(candidates) == 1,
                         )
                 elif candidates:
-                    targets = await probe_targets(
-                        ctx.host,
-                        ctx.port,
-                        cfg.timeout,
-                        protocol_candidates=protocols,
-                        target_candidates=candidates[:1],
-                        wallet=wallet,
-                        ssl_server_dn=ssl_server_dn,
-                        insecure=insecure,
-                        stop_on_available=True,
-                    )
+                    descriptor = candidates[0]
+                    verified_protocols = [
+                        proto
+                        for proto in protocols
+                        if (proto == "tcps" and wallet)
+                        or await service_fingerprint(
+                            ctx.host,
+                            ctx.port,
+                            service=descriptor.get("service"),
+                            sid=descriptor.get("sid"),
+                            timeout=min(cfg.timeout, 1.0),
+                            protocol=proto,
+                            insecure=insecure,
+                        )
+                    ]
+                    if verified_protocols:
+                        targets = await probe_targets(
+                            ctx.host,
+                            ctx.port,
+                            cfg.timeout,
+                            protocol_candidates=verified_protocols,
+                            target_candidates=candidates[:1],
+                            wallet=wallet,
+                            ssl_server_dn=ssl_server_dn,
+                            insecure=insecure,
+                            stop_on_available=True,
+                        )
                     reachable = actions._listener_probe_is_oracle(targets)
                     if reachable and len(candidates) > 1:
                         confirmed = next(
@@ -369,14 +392,23 @@ async def detect(ctx: Any, _http: Any) -> AuditRecord:
                     ),
                     banners=[],
                 )
+            selected_policy = actions._selected_listener_auth_required(
+                targets, protocol=selected_protocol, service=selected_service, sid=selected_sid
+            )
             record.update(
                 is_oracle=reachable,
                 status="auth_required" if reachable else "fail",
-                auth_required=True if reachable else None,
+                auth_required=selected_policy if reachable else None,
                 transport_mode=selected_protocol,
                 connect_service=selected_service,
                 connect_sid=selected_sid,
-                error=errors[-1] if errors else "authentication required" if reachable else "connection failed",
+                error=errors[-1]
+                if errors
+                else "authentication required"
+                if reachable and selected_policy is True
+                else None
+                if reachable
+                else "connection failed",
             )
             return _finish(ctx, record, cfg, started)
         except AsyncHttpFallback:

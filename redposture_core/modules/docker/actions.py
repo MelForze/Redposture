@@ -22,6 +22,7 @@ from ...clients.http_api import http_response_requires_https, infer_http_base_pa
 from ...clients.http_session import HttpSessionPool
 from ...console import Console
 from ...detection_io import DetectCall, DetectDelay, run_sync
+from ...discovery_rendering import discovery_color_spans
 from ...rendering import CountColorRule, render_colored_marker_line, render_tagged_detail_line
 from ...shell_capture import hex_preview
 from ...stage_runtime import (
@@ -387,6 +388,13 @@ def _caps_suffix(record: dict[str, Any]) -> str:
     return f" {' '.join(parts)}" if parts else ""
 
 
+def _inventory_failure_access(exc: DockerEngineError) -> bool | None:
+    """Only an explicit HTTP access denial proves the request was refused."""
+    if isinstance(exc, DockerEngineHTTPError) and exc.status in (401, 403):
+        return False
+    return None
+
+
 def _audit_docker_host(
     host: str,
     port: int,
@@ -583,7 +591,7 @@ def _detect_audit_docker_host_steps(
             capabilities["can_list_containers"] = True
         except DockerEngineError as exc:
             record["containers_error"] = normalize_docker_error(exc)
-            capabilities["can_list_containers"] = False
+            capabilities["can_list_containers"] = _inventory_failure_access(exc)
 
     if show_images:
         try:
@@ -591,7 +599,7 @@ def _detect_audit_docker_host_steps(
             capabilities["can_list_images"] = True
         except DockerEngineError as exc:
             record["images_error"] = normalize_docker_error(exc)
-            capabilities["can_list_images"] = False
+            capabilities["can_list_images"] = _inventory_failure_access(exc)
 
     if show_networks:
         try:
@@ -599,7 +607,7 @@ def _detect_audit_docker_host_steps(
             capabilities["can_list_networks"] = True
         except DockerEngineError as exc:
             record["networks_error"] = normalize_docker_error(exc)
-            capabilities["can_list_networks"] = False
+            capabilities["can_list_networks"] = _inventory_failure_access(exc)
 
     if show_volumes:
         try:
@@ -607,32 +615,37 @@ def _detect_audit_docker_host_steps(
             capabilities["can_list_volumes"] = True
         except DockerEngineError as exc:
             record["volumes_error"] = normalize_docker_error(exc)
-            capabilities["can_list_volumes"] = False
+            capabilities["can_list_volumes"] = _inventory_failure_access(exc)
 
     if show_system:
         system: dict[str, Any] = {}
         try:
-            system["info"] = yield DetectCall(client.info, (), {})
+            info = yield DetectCall(client.info, (), {})
+            if not _looks_like_docker_info_access(info):
+                raise DockerEngineError("invalid /info response: expected Docker system information object")
+            system["info"] = info
             capabilities["can_read_system_info"] = True
         except DockerEngineError as exc:
             system["info_error"] = normalize_docker_error(exc)
-            capabilities["can_read_system_info"] = False
+            capabilities["can_read_system_info"] = _inventory_failure_access(exc)
         try:
             system["df"] = client.system_df()
             capabilities["can_read_disk_usage"] = True
         except DockerEngineError as exc:
             system["df_error"] = normalize_docker_error(exc)
-            capabilities["can_read_disk_usage"] = False
+            capabilities["can_read_disk_usage"] = _inventory_failure_access(exc)
         record["system"] = system
 
     if container_selector and exec_cmd is not None:
+        exec_attempted = False
         try:
             rows = _load_containers()
             container_id = find_container_id(rows, container_selector)
             if not container_id:
                 record["exec_result"] = {"ok": False, "error": f"container not found: {container_selector}"}
-                capabilities["can_exec"] = False
+                capabilities["can_exec"] = None
             else:
+                exec_attempted = True
                 result = client.exec_command(container_id, exec_cmd)
                 exit_code = result.get("exit_code")
                 result.update(
@@ -646,8 +659,15 @@ def _detect_audit_docker_host_steps(
                 record["exec_result"] = result
                 capabilities["can_exec"] = True
         except DockerEngineError as exc:
-            record["exec_result"] = {"ok": False, "error": normalize_docker_error(exc), "command": exec_cmd}
-            capabilities["can_exec"] = False
+            # Listing failure says nothing about exec authorization. A lost
+            # exec response also leaves its outcome unknown; never replay it.
+            access = _inventory_failure_access(exc) if exec_attempted else None
+            record["exec_result"] = {
+                "ok": False if access is False else None,
+                "error": normalize_docker_error(exc),
+                "command": exec_cmd,
+            }
+            capabilities["can_exec"] = access
 
     record["capabilities"] = capabilities
     partial_errors: dict[str, str] = {}
@@ -1065,7 +1085,12 @@ def _render_colored_docker_line(console: Console, line: str) -> bool:
         console,
         line,
         tag=_DOCKER_TAG,
-        literals=(("transport:plaintext", "yellow"), ("transport:tls", "bright_green")),
+        extra_spans=discovery_color_spans,
+        literals=(
+            ("transport:plaintext", "yellow"),
+            ("transport:tls", "bright_green"),
+            ("exec result unknown", "orange"),
+        ),
         counts=(
             CountColorRule("containers", "true_red", unknown_color="orange", zero_color="bright_green"),
             CountColorRule("images", "true_red", unknown_color="orange", zero_color="bright_green"),

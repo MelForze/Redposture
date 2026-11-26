@@ -2709,18 +2709,18 @@ def test_zookeeper_verification_unavailable_is_one_aggregate_line() -> None:
     }
     lines = lifecycle_actions._format_credential_verification_records(record, "txt")
     assert len(lines) == 1
-    assert lines[0].endswith("[-] credential verification unavailable (no protected znodes for verification)")
+    assert lines[0].endswith("[*] credential verification unavailable (no protected znodes for verification)")
     assert lifecycle_actions._format_credential_verification_records(record, "json") == []
 
     record["credential_attempts_skipped"] = 27
     skipped_line = lifecycle_actions._format_credential_verification_records(record, "txt")[0]
     assert skipped_line.endswith(
-        "[-] credential verification unavailable (no protected znodes for verification) (27 pair(s) not attempted)"
+        "[*] credential verification unavailable (no protected znodes for verification) (27 pair(s) not attempted)"
     )
 
     record["credential_verification_reason"] = "probe timeout"
     assert lifecycle_actions._format_credential_verification_records(record, "txt")[0].endswith(
-        "[-] credential verification unavailable (probe timeout) (27 pair(s) not attempted)"
+        "[*] credential verification unavailable (probe timeout) (27 pair(s) not attempted)"
     )
 
 
@@ -2848,7 +2848,7 @@ def test_zookeeper_denied_digest_pair_reports_access_not_password_validity() -> 
     lines = lifecycle_actions._format_credential_attempts_records(record, "txt")
 
     assert len(lines) == 1
-    assert "[-] admin:wrong (no access to protected znodes; credentials unverified)" in lines[0]
+    assert "[*] admin:wrong (no access to protected znodes; credentials unverified)" in lines[0]
     assert lifecycle_actions._format_credential_attempts_records(record, "json") == []
 
     explicit = {
@@ -2863,7 +2863,7 @@ def test_zookeeper_denied_digest_pair_reports_access_not_password_validity() -> 
         "attempted_credentials": [],
     }
     assert lifecycle_actions._format_record(explicit, "txt").endswith(
-        "[-] admin:wrong (no access to protected znodes; credentials unverified)"
+        "[*] admin:wrong (no access to protected znodes; credentials unverified)"
     )
 
 
@@ -6176,7 +6176,7 @@ def test_zookeeper_defcreds_checks_full_catalog_after_late_digest_success(
     rendered = lifecycle_actions._format_credential_attempts_records(record, "txt")
     assert len(rendered) == len(lifecycle_stage._DEFAULT_CREDENTIALS)
     assert any("[+] zk:zookeeper" in line for line in rendered)
-    assert any("[-] root:rootpass (no access to protected znodes; credentials unverified)" in line for line in rendered)
+    assert any("[*] root:rootpass (no access to protected znodes; credentials unverified)" in line for line in rendered)
     assert all("[!]" not in line for line in rendered)
 
 

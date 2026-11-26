@@ -10,10 +10,14 @@ import pytest
 
 from redposture_core.modules.clickhouse.discover.checkpoint import CheckpointStore, InMemoryCheckpointStore
 from redposture_core.modules.clickhouse.discover.inventory import collect_inventory
+from tests.clickhouse_configuration_helpers import returned_configuration_response
 
 
 def _catalog_query(table_count, column_count=1):
     def query(sql):
+        configuration = returned_configuration_response(sql)
+        if configuration is not None:
+            return configuration
         if "FROM system.tables " in sql:
             return (["app", f"t{i:05d}", "MergeTree", "", "", "", 0, 0] for i in range(table_count)), None
         if "FROM system.columns " in sql:

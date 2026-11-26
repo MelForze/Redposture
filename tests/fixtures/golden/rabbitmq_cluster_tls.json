@@ -3,6 +3,7 @@
     "admin": true,
     "admin_evidence": {
       "endpoint": "/api/users",
+      "error_detail": null,
       "http_status": 200,
       "outcome": "ok"
     },
@@ -10,10 +11,44 @@
     "anonymous": "denied",
     "anonymous_endpoints": [],
     "api_endpoint": "https://localhost:15671",
+    "attempted_credentials": [
+      {
+        "admin": true,
+        "admin_evidence": {
+          "endpoint": "/api/users",
+          "error_detail": null,
+          "http_status": 200,
+          "outcome": "ok"
+        },
+        "admin_status": "confirmed",
+        "credential_control": {
+          "error_detail": "HTTP 401; {\"error\":\"not_authorized\",\"reason\":\"Not_Authorized\"}",
+          "http_status": 401,
+          "outcome": "denied"
+        },
+        "credential_error": null,
+        "credential_http_status": 200,
+        "credential_state": "valid",
+        "error": null,
+        "password": "Ops-Lab-2026!",
+        "source": "provided",
+        "status": "detected",
+        "tags": [
+          "administrator"
+        ],
+        "username": "ops_admin"
+      }
+    ],
     "auth_required": true,
     "cluster_name": "redposture-commerce",
+    "credential_control": {
+      "error_detail": "HTTP 401; {\"error\":\"not_authorized\",\"reason\":\"Not_Authorized\"}",
+      "http_status": 401,
+      "outcome": "denied"
+    },
     "credential_error": null,
     "credential_http_status": 200,
+    "credential_password": "Ops-Lab-2026!",
     "credential_state": "valid",
     "credential_type": "basic",
     "credential_username": "ops_admin",
@@ -31,6 +66,7 @@
     "effective_username": "ops_admin",
     "enumeration": {
       "bindings": {
+        "error_detail": null,
         "http_status": 200,
         "items": [
           {
@@ -136,6 +172,7 @@
         "truncated": false
       },
       "exchanges": {
+        "error_detail": null,
         "http_status": 200,
         "items": [
           {
@@ -220,6 +257,7 @@
         "truncated": false
       },
       "nodes": {
+        "error_detail": null,
         "http_status": 200,
         "items": [
           {
@@ -248,6 +286,7 @@
         "truncated": false
       },
       "queues": {
+        "error_detail": null,
         "http_status": 200,
         "items": [
           {
@@ -317,6 +356,7 @@
         "write": ".*"
       }
     ],
+    "permissions_error_detail": null,
     "permissions_status": "ok",
     "permissions_truncated": false,
     "port": 15671,
@@ -354,6 +394,7 @@
       "administrator"
     ],
     "topic_permissions": [],
+    "topic_permissions_error_detail": null,
     "topic_permissions_status": "ok",
     "topic_permissions_truncated": false,
     "version": "4.1.8"

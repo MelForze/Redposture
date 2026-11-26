@@ -13,15 +13,16 @@ import socket
 import ssl
 import time
 import unicodedata
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, cast
 
 from ...clients import transport
 from ...clients.tls_cache import shared_client_ssl_context
 from ...console import Console
 from ...credential_evidence import attempt_capabilities
+from ...discovery_json import DiskJSONDocument
 from ...discovery_spool import SpoolingValues
 from ...discovery_values import DiskBackedText
 from ...rendering import (
@@ -31,6 +32,7 @@ from ...rendering import (
     render_colored_marker_line,
     render_tagged_detail_line,
 )
+from ...scheduler import NestedSchedulerCancelled
 from ...shell_capture import (
     DEFAULT_CAPTURE_BYTES,
     CommandResult,
@@ -678,6 +680,7 @@ def _pg_query_rows(
     deadline: float | None = None,
     stream_data_rows: bool = False,
     on_data_field: Callable[[int, Iterator[bytes]], None] | None = None,
+    on_error: Callable[[str | None, str], None] | None = None,
 ) -> tuple[list[list[Any]], str | None]:
     rows: list[list[Any]] = SpoolingValues() if stream_data_rows and retain_rows else []
     error: str | None = None
@@ -712,7 +715,9 @@ def _pg_query_rows(
                         return rows, disposition if isinstance(disposition, str) else "byte_budget"
                 continue
             if message_type == b"E":
-                _, error = _pg_parse_error(payload)
+                sqlstate, error = _pg_parse_error(payload)
+                if on_error is not None:
+                    on_error(sqlstate, error)
                 continue
             if message_type == b"Z":
                 return rows, error
@@ -731,7 +736,7 @@ def _pg_query_rows(
 
 
 def _parse_bool(value: str | None) -> bool | None:
-    if value is None:
+    if not isinstance(value, str):
         return None
     normalized = value.strip().lower()
     if normalized in {"t", "true", "on", "1", "yes"}:
@@ -747,6 +752,8 @@ def _pg_query_scalar_bool(sock: socket.socket, query: str) -> tuple[bool | None,
         return None, error
     if not rows or not rows[0]:
         return None, "empty query result"
+    if len(rows) != 1 or len(rows[0]) != 1:
+        return None, "invalid boolean scalar result shape"
     value = _parse_bool(rows[0][0])
     if value is None:
         return None, f"invalid boolean value: {rows[0][0]}"
@@ -759,13 +766,20 @@ def _pg_query_scalar_int(sock: socket.socket, query: str) -> tuple[int | None, s
         return None, error
     if not rows or not rows[0]:
         return None, "empty query result"
+    if len(rows) != 1 or len(rows[0]) != 1:
+        return None, "invalid integer scalar result shape"
     raw = rows[0][0]
     if raw is None:
         return None, "empty integer value"
+    if not isinstance(raw, str):
+        return None, f"invalid integer value: {raw}"
     try:
-        return int(raw), None
+        value = int(raw)
     except ValueError:
         return None, f"invalid integer value: {raw}"
+    if value < 0:
+        return None, f"invalid negative count: {raw}"
+    return value, None
 
 
 def _escape_scram_username(username: str) -> str:
@@ -1013,16 +1027,7 @@ def _collect_postgres_privileges(
         "SELECT COALESCE((SELECT rolsuper FROM pg_roles WHERE rolname = current_user), false)",
     )
 
-    can_program, can_program_error = _pg_query_scalar_bool(
-        sock,
-        (
-            "SELECT CASE "
-            "WHEN EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pg_execute_server_program') "
-            "THEN pg_has_role(current_user, 'pg_execute_server_program', 'MEMBER') "
-            "ELSE false "
-            "END"
-        ),
-    )
+    can_program, can_program_error = _pg_privesc_role_membership(sock, "pg_execute_server_program")
 
     readable_tables, readable_tables_error = _pg_query_scalar_int(
         sock,
@@ -1033,18 +1038,23 @@ def _collect_postgres_privileges(
             "AND has_table_privilege(format('%I.%I', table_schema, table_name), 'SELECT')"
         ),
     )
+    sample_can_read: bool | None = None
     if readable_tables is None and readable_tables_error and probe_readable_table_sample:
         sample_can_read, sample_readable_tables, sample_error = _pg_probe_readable_table_sample(sock)
         if sample_can_read is not None:
             readable_tables = sample_readable_tables
-            readable_tables_error = None
+            readable_tables_error = (
+                _merge_query_error(readable_tables_error, sample_error) if sample_readable_tables is None else None
+            )
         elif sample_error:
             readable_tables_error = f"{readable_tables_error}; table read probe failed: {sample_error}"
 
     can_execute_commands = _pg_tri_or(superuser, can_program)
 
     can_read_tables: bool | None
-    if readable_tables is None:
+    if sample_can_read is not None:
+        can_read_tables = sample_can_read
+    elif readable_tables is None:
         can_read_tables = None
     else:
         can_read_tables = readable_tables > 0
@@ -1082,15 +1092,21 @@ def _pg_probe_readable_table_sample(
         return None, None, error
 
     candidates: list[tuple[str, str]] = []
+    invalid_row = False
     for row in rows:
-        if len(row) < 2:
+        if len(row) != 2 or any(not isinstance(value, str) or not value for value in row):
+            invalid_row = True
             continue
-        schema = str(row[0] or "").strip()
-        table = str(row[1] or "").strip()
-        if schema and table:
-            candidates.append((schema, table))
+        schema, table = row
+        assert isinstance(schema, str) and isinstance(table, str)
+        if (schema, table) in candidates:
+            invalid_row = True
+            continue
+        candidates.append((schema, table))
+    sample_complete = len(rows) < max(1, int(limit)) and not invalid_row
+    sample_error = "invalid table catalogue sample row" if invalid_row else None
     if not candidates:
-        return False, 0, None
+        return (False, 0, None) if sample_complete else (None, None, sample_error or "table sample incomplete")
 
     last_error: str | None = None
     denied_count = 0
@@ -1098,12 +1114,15 @@ def _pg_probe_readable_table_sample(
         sql_ident = f"{_pg_quote_ident(schema)}.{_pg_quote_ident(table)}"
         _rows, probe_error = _pg_query_rows(sock, f"SELECT 1 FROM {sql_ident} LIMIT 1")
         if probe_error is None:
-            return True, 1, None
+            exact_count = 1 if sample_complete and len(candidates) == 1 else None
+            return True, exact_count, sample_error
         last_error = probe_error
         if _pg_read_probe_error_is_denied(probe_error):
             denied_count += 1
-    if denied_count == len(candidates):
+    if denied_count == len(candidates) and sample_complete:
         return False, 0, last_error
+    if not sample_complete:
+        last_error = _merge_query_error(sample_error or f"table sample incomplete (limit:{limit})", last_error)
     return None, None, last_error
 
 
@@ -1141,7 +1160,10 @@ def _pg_privesc_role_membership(sock: socket.socket, role_name: str) -> tuple[bo
         (
             "SELECT CASE "
             f"WHEN EXISTS (SELECT 1 FROM pg_roles WHERE rolname = {_pg_quote_literal(role_name)}) "
-            f"THEN pg_has_role(current_user, {_pg_quote_literal(role_name)}, 'MEMBER') "
+            f"THEN (pg_has_role(current_user, {_pg_quote_literal(role_name)}, 'USAGE') OR "
+            "CASE WHEN current_setting('server_version_num')::integer >= 160000 "
+            f"THEN pg_has_role(current_user, {_pg_quote_literal(role_name)}, 'SET') "
+            f"ELSE pg_has_role(current_user, {_pg_quote_literal(role_name)}, 'MEMBER') END) "
             "ELSE false "
             "END"
         ),
@@ -1256,13 +1278,29 @@ def _pg_collect_acl_inventory(sock: socket.socket, *, limit: int = _PG_ACL_ITEMS
             rows, error = [], str(exc)
         if error:
             errors[kind] = error
-            continue
         if len(rows) > cap:
             truncated.append(kind)
+        invalid = False
         for row in rows[:cap]:
-            if len(row) < 2 or not row[0] or not row[1]:
+            if (
+                not isinstance(row, list)
+                or len(row) != 2
+                or not isinstance(row[0], str)
+                or not row[0]
+                or not isinstance(row[1], str)
+            ):
+                invalid = True
+                continue
+            if not row[1]:
+                # attacl may grant another role rights that the current
+                # session cannot use. Its empty concat_ws is a valid negative.
+                invalid |= kind != "column"
                 continue
             records.append({"object_type": kind, "object": row[0], "privileges": row[1]})
+        if invalid:
+            errors[kind] = (
+                _merge_query_error(errors.get(kind), f"invalid {kind} ACL catalogue row") or "invalid ACL row"
+            )
     return {
         "count": len(records),
         "records": records,
@@ -1349,7 +1387,7 @@ def _pg_collect_privesc_checks(
             "pg_execute_server_program role",
             "OS command execution via server program role",
             execute_role,
-            f"pg_has_role(..., 'pg_execute_server_program', 'MEMBER')={_pg_bool_text(execute_role)}",
+            f"usable or assumable pg_execute_server_program role={_pg_bool_text(execute_role)}",
             execute_role_error,
         )
     )
@@ -1456,8 +1494,12 @@ def _pg_collect_privesc_checks(
     )
     secdef_record.update(
         {
-            "observed": bool(security_definer_count),
-            "assessment": "review_required" if security_definer_count else "not_observed",
+            "observed": None if security_definer_count is None else security_definer_count > 0,
+            "assessment": "unknown"
+            if security_definer_count is None
+            else "review_required"
+            if security_definer_count > 0
+            else "not_observed",
         }
     )
     checks.append(secdef_record)
@@ -1477,13 +1519,58 @@ def _pg_collect_privesc_checks(
     )
     create_db_record.update(
         {
-            "observed": create_db_privilege is True,
-            "assessment": "review_required" if create_db_privilege is True else "not_observed",
+            "observed": create_db_privilege,
+            "assessment": "unknown"
+            if create_db_privilege is None
+            else "review_required"
+            if create_db_privilege
+            else "not_observed",
         }
     )
     checks.append(create_db_record)
 
     return checks, _pg_privesc_summary(checks)
+
+
+def _pg_catalogue_names(
+    rows: list[list[Any]], *, kind: str, error: str | None = None
+) -> tuple[list[str] | None, str | None]:
+    """Preserve completed names without certifying a damaged catalogue."""
+    width = 2 if kind == "table" else 1
+    names: list[str] = []
+    seen: set[str] = set()
+    invalid = repeated = False
+    for row in rows:
+        if not isinstance(row, list) or len(row) != width or any(not isinstance(v, str) or not v for v in row):
+            invalid = True
+            continue
+        name = _pg_display_identifier_path(row) if width == 2 else row[0]
+        if name in seen:
+            repeated = True
+            continue
+        seen.add(name)
+        names.append(name)
+    if invalid:
+        error = _merge_query_error(error, f"invalid {kind} catalogue row")
+    if repeated:
+        error = _merge_query_error(error, f"repeated {kind} catalogue row")
+    return (names if names or error is None else None), error
+
+
+def _pg_database_catalogue_fields(names: list[str] | None, error: str | None) -> dict[str, Any]:
+    fields: dict[str, Any] = {"database_count": len(names) if names is not None and not error else None}
+    if error:
+        fields.update(
+            database_catalog_error=error,
+            database_count_observed=len(names) if names is not None else None,
+            database_count_partial=bool(names),
+        )
+    return fields
+
+
+def _pg_selected_database(value: str | None) -> str | None:
+    # Whitespace is part of a quoted PostgreSQL identifier, not a separator.
+    return value if isinstance(value, str) and value else None
 
 
 def _pg_query_readable_tables(sock: socket.socket) -> tuple[list[str] | None, str | None]:
@@ -1497,19 +1584,7 @@ def _pg_query_readable_tables(sock: socket.socket) -> tuple[list[str] | None, st
             "ORDER BY table_schema, table_name"
         ),
     )
-    if error:
-        return None, error
-
-    tables: list[str] = []
-    for row in rows:
-        if len(row) < 2:
-            continue
-        schema = str(row[0] or "")
-        name = str(row[1] or "")
-        if not schema or not name:
-            continue
-        tables.append(_pg_display_identifier_path([schema, name]))
-    return tables, None
+    return _pg_catalogue_names(rows, kind="table", error=error)
 
 
 def _pg_query_databases(sock: socket.socket) -> tuple[list[str] | None, str | None]:
@@ -1517,17 +1592,7 @@ def _pg_query_databases(sock: socket.socket) -> tuple[list[str] | None, str | No
         sock,
         ("SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname"),
     )
-    if error:
-        return None, error
-
-    databases: list[str] = []
-    for row in rows:
-        if not row:
-            continue
-        name = str(row[0] or "").strip()
-        if name:
-            databases.append(name)
-    return databases, None
+    return _pg_catalogue_names(rows, kind="database", error=error)
 
 
 def _pg_query_accessible_databases(sock: socket.socket) -> tuple[list[str] | None, str | None]:
@@ -1542,17 +1607,7 @@ def _pg_query_accessible_databases(sock: socket.socket) -> tuple[list[str] | Non
             "ORDER BY datname"
         ),
     )
-    if error:
-        return None, error
-
-    databases: list[str] = []
-    for row in rows:
-        if not row:
-            continue
-        name = str(row[0] or "").strip()
-        if name:
-            databases.append(name)
-    return databases, None
+    return _pg_catalogue_names(rows, kind="database", error=error)
 
 
 def _pg_quote_literal(value: str) -> str:
@@ -1682,7 +1737,7 @@ def _pg_group_table_targets(
     normalized_targets: list[str] = []
     seen_normalized_targets: set[str] = set()
 
-    clean_selected_database = str(selected_database or "").strip() or None
+    clean_selected_database = _pg_selected_database(selected_database)
     for raw_target in table_targets:
         database_name, local_table_name, error = _pg_parse_table_reference(raw_target)
         if error or local_table_name is None:
@@ -2244,26 +2299,235 @@ def _pg_query_table_columns(
             "ORDER BY a.attnum"
         ),
     )
-    if error:
-        return display_name, None, error
-
-    columns: list[str] = []
-    for row in rows:
-        if not row:
-            continue
-        value = str(row[0] or "").strip()
-        if value:
-            columns.append(value)
+    columns, error = _pg_catalogue_names(rows, kind="column", error=error)
     if not columns:
-        return display_name, None, "table not found or no visible columns"
+        return display_name, None, error or "table not found or no visible columns"
 
     if only_columns:
         selected = set(only_columns)
         columns = [column for column in columns if column in selected]
         if not columns:
-            return display_name, None, "no matching columns"
+            return display_name, None, _merge_query_error(error, "no matching columns")
 
-    return display_name, columns, None
+    return display_name, columns, error
+
+
+_PG_CONNECTION_CATALOGUES = (
+    (
+        "foreign_server_options",
+        "pg_foreign_server",
+        "srvoptions",
+        "srvname",
+        "SELECT pg_catalog.row_to_json(t)::text FROM ("
+        "SELECT pg_catalog.current_database() AS database, oid::text AS object_id, srvname, srvoptions "
+        "FROM pg_catalog.pg_foreign_server ORDER BY oid) AS t",
+    ),
+    (
+        "user_mapping_options",
+        "pg_user_mappings",
+        "umoptions",
+        "srvname",
+        "SELECT pg_catalog.row_to_json(t)::text FROM ("
+        "SELECT pg_catalog.current_database() AS database, umid::text AS object_id, "
+        "srvid::text AS server_id, srvname, umuser::text AS local_role_id, usename, umoptions "
+        "FROM pg_catalog.pg_user_mappings ORDER BY umid) AS t",
+    ),
+    (
+        "subscription_conninfo",
+        "pg_subscription",
+        "subconninfo",
+        "subname",
+        "SELECT pg_catalog.row_to_json(t)::text FROM ("
+        "SELECT pg_catalog.current_database() AS database, oid::text AS object_id, subname, subconninfo "
+        "FROM pg_catalog.pg_subscription WHERE subdbid = ("
+        "SELECT oid FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()) ORDER BY oid) AS t",
+    ),
+)
+
+
+def _pg_discover_connection_catalogues(
+    sock: socket.socket, *, database_name: str, discovery_collector: DiscoveryCollector, restricted_scope: bool = False
+) -> bool:
+    """Inspect only visible local catalogue values on the existing actor/socket."""
+    collector = discovery_collector
+    collector.declare_sources(*(kind for kind, *_rest in _PG_CONNECTION_CATALOGUES))
+    args = collector.ctx.args
+    if (
+        restricted_scope
+        or getattr(collector, "_postgres_connection_catalogues_restricted_scope", False)
+        or any(getattr(args, name, None) for name in ("tables", "table", "columns", "column", "sql_cmd"))
+    ):
+        debug = getattr(collector.ctx, "debug_emit", None)
+        if callable(debug):
+            debug("postgres connection catalogue scope_not_requested: explicit table/column/SQL selection")
+        return True
+
+    def partial(source: str, reason: str) -> None:
+        collector.partial(source, reason)
+        debug = getattr(collector.ctx, "debug_emit", None)
+        if callable(debug):
+            debug(f"postgres connection catalogue source={source} database={database_name} reason={reason}")
+
+    for kind, catalogue, field_name, name_field, query in _PG_CONNECTION_CATALOGUES:
+        if not collector.allowed():
+            return False
+        source = "postgres." + kind
+        sqlstate: str | None = None
+        streamed_value: Any = None
+        streamed_ready = False
+
+        def observe_error(state: str | None, _message: str) -> None:
+            nonlocal sqlstate
+            sqlstate = state
+
+        def decode(chunks: Iterator[bytes]) -> Any:
+            document = DiskJSONDocument(deadline=collector.deadline)
+            try:
+                for chunk in chunks:
+                    if not collector.charge(len(chunk)):
+                        raise ValueError("byte_budget")
+                    document.feed(chunk)
+                return document.finish()
+            finally:
+                document.close()
+
+        def inspect_field(column: int, chunks: Iterator[bytes]) -> None:
+            nonlocal streamed_value, streamed_ready
+            if column == 0:
+                streamed_value = decode(chunks)
+                streamed_ready = True
+
+        with collector.source_attempt(source, scope="visible_selected_database_connection_catalogue_rows") as evidence:
+
+            def inspect_row(
+                row: list[Any],
+                *,
+                source: str = source,
+                catalogue: str = catalogue,
+                field_name: str = field_name,
+                name_field: str = name_field,
+            ) -> bool | str:
+                nonlocal streamed_ready, streamed_value
+                try:
+                    if len(row) != 1 or row[0] is None:
+                        partial(source, "invalid catalogue DataRow")
+                        return True
+                    if streamed_ready:
+                        value = streamed_value
+                    elif isinstance(row[0], DiskBackedText):
+                        value = decode(part.encode("utf-8") for part in row[0].iter_text_chunks())
+                    elif isinstance(row[0], str):
+                        value = decode(iter((row[0].encode("utf-8"),)))
+                    else:
+                        partial(source, "invalid catalogue JSON field")
+                        return True
+                    object_id = value.get("object_id") if isinstance(value, Mapping) else None
+                    if (
+                        not isinstance(value, Mapping)
+                        or value.get("database") != database_name
+                        or not isinstance(object_id, str)
+                        or re.fullmatch(r"[1-9][0-9]{0,9}", object_id) is None
+                        or int(object_id) > 4294967295
+                        or not isinstance(value.get(name_field), str)
+                        or not value[name_field]
+                        or field_name not in value
+                    ):
+                        partial(source, "invalid or out-of-scope catalogue identity")
+                        return True
+                    content = value[field_name]
+                    if field_name == "umoptions" and content is None:
+                        partial(source, f"object {object_id}: umoptions visibility unavailable (NULL)")
+                        return True
+                    valid_content = (
+                        isinstance(content, (str, DiskBackedText))
+                        if field_name == "subconninfo"
+                        else (content is None and field_name == "srvoptions")
+                        or (
+                            isinstance(content, list)
+                            and all(isinstance(item, (str, DiskBackedText)) for item in content)
+                        )
+                    )
+                    if not valid_content:
+                        partial(source, f"object {object_id}: invalid {field_name} shape")
+                        return True
+                    path = f"catalog.{database_name}.pg_catalog.{catalogue}.{object_id}"
+                    if not collector.add(
+                        path,
+                        {field_name: content},
+                        charge=False,
+                        location={
+                            "source_kind": "connection_catalogue",
+                            "object": f"pg_catalog.{catalogue}.{object_id}",
+                            "database": database_name,
+                            "catalogue": f"pg_catalog.{catalogue}",
+                            "object_id": object_id,
+                            "locator_kind": "catalogue_oid",
+                        },
+                    ):
+                        return "time_budget" if time.monotonic() >= collector.deadline else "byte_budget"
+                    evidence.accept()
+                    return True
+                finally:
+                    streamed_value = None
+                    streamed_ready = False
+                    for item in row:
+                        if isinstance(item, DiskBackedText):
+                            item.close()
+
+            try:
+                _, error = _pg_query_rows(
+                    sock,
+                    query,
+                    on_row=inspect_row,
+                    max_data_bytes=lambda: collector.remaining if collector.allowed() else 0,
+                    retain_rows=False,
+                    deadline=collector.deadline,
+                    stream_data_rows=True,
+                    on_data_field=inspect_field,
+                    on_error=observe_error,
+                )
+            except (OSError, ValueError) as exc:
+                partial(source, str(exc) or type(exc).__name__)
+                return False  # framing/transport no longer known usable; no new RPC
+            if error:
+                evidence.status = 403 if sqlstate == "42501" else None
+                evidence.unsupported = sqlstate in {"42P01", "42703"}
+                reason = f"SQLSTATE {sqlstate}: {error}" if sqlstate else error
+                partial(source, "access_denied: " + reason if evidence.status == 403 else reason)
+                if sqlstate is None or sqlstate.startswith("08"):
+                    return False
+            else:
+                evidence.accept(0)  # empty catalogue != one invented object
+    return True
+
+
+def _pg_discover_stored_programs(
+    sock: socket.socket, *, database_name: str, discovery_collector: DiscoveryCollector
+) -> None:
+    from .discover_routines import discover
+
+    discover(sock, database_name=database_name, collector=discovery_collector)
+
+
+def _pg_discover_connection_catalogues_retaining_prefix(
+    sock: socket.socket, *, database_name: str, discovery_collector: DiscoveryCollector, restricted_scope: bool = False
+) -> None:
+    """Materialize completed legacy/new rows if this added phase is cancelled."""
+    collector = discovery_collector
+    if getattr(collector, "_postgres_connection_catalogues_cancelled", False):
+        return
+    try:
+        framing_healthy = _pg_discover_connection_catalogues(
+            sock, database_name=database_name, discovery_collector=collector, restricted_scope=restricted_scope
+        )
+        collector.declare_sources("stored_program_sources")
+        if framing_healthy and not restricted_scope:
+            _pg_discover_stored_programs(sock, database_name=database_name, discovery_collector=collector)
+    except NestedSchedulerCancelled:
+        # Only this added phase is caught: startup and legacy table cancellation
+        # still propagate. The caller must now stop remaining DB/action RPCs.
+        cast(Any, collector)._postgres_connection_catalogues_cancelled = True
+        collector.partial("postgres/connection_catalogues", "cancelled")
 
 
 def _merge_query_error(current: str | None, new_error: str | None) -> str | None:
@@ -2275,10 +2539,10 @@ def _merge_query_error(current: str | None, new_error: str | None) -> str | None
 
 
 def _pg_display_table_name(database_name: str | None, table_name: str) -> str:
-    clean_database = str(database_name or "").strip()
-    clean_table = str(table_name or "").strip()
+    clean_database = _pg_selected_database(database_name)
+    clean_table = str(table_name or "")
     if clean_database and clean_table:
-        return f"{clean_database}.{clean_table}"
+        return f"{_pg_display_identifier_path([clean_database])}.{clean_table}"
     return clean_table or "<unknown>"
 
 
@@ -2318,7 +2582,7 @@ def _pg_collect_database_artifacts(
             if discovery_collector is not None:
                 if isinstance(raw_table_names, list):
                     discovery_collector.mark_accessible_source()
-                elif table_error:
+                if table_error:
                     discovery_collector.partial(f"database.{database_name}", table_error)
         if show_tables and isinstance(raw_table_names, list):
             if include_database_prefix:
@@ -2326,7 +2590,7 @@ def _pg_collect_database_artifacts(
             else:
                 table_names = [str(table_name) for table_name in raw_table_names]
 
-    readable_tables = len(raw_table_names) if isinstance(raw_table_names, list) else None
+    readable_tables = len(raw_table_names) if isinstance(raw_table_names, list) and not table_error else None
     table_columns_info: list[dict[str, Any]] = []
     table_row_counts: list[dict[str, Any]] = []
     table_dumps: list[dict[str, Any]] = []
@@ -2425,6 +2689,15 @@ def _pg_collect_database_artifacts(
                 discovery_collector.partial("budget", dump_error)
                 break
 
+    if discovery_collector is not None and database_name != getattr(
+        discovery_collector, "_postgres_deferred_connection_catalogues_database", None
+    ):
+        _pg_discover_connection_catalogues_retaining_prefix(
+            sock,
+            database_name=database_name,
+            discovery_collector=discovery_collector,
+            restricted_scope=bool(table_targets or table_columns),
+        )
     return table_names, table_columns_info, table_row_counts, table_dumps, readable_tables, query_error
 
 
@@ -2537,10 +2810,10 @@ def _audit_postgres_host(
 
     provided_credentials = (password is not None or username is not None) and not defcreds
     if provided_credentials:
-        effective_username = (username or "postgres").strip() or "postgres"
+        effective_username = username or "postgres"
         effective_password = password
     elif defcreds:
-        effective_username = (username or "postgres").strip() or "postgres"
+        effective_username = username or "postgres"
         effective_password = password if password is not None else "postgres"
     else:
         effective_username = "postgres"
@@ -2551,7 +2824,7 @@ def _audit_postgres_host(
         try:
             from .session import session_scope
 
-            target_database = str(database or "").strip() or None
+            target_database = _pg_selected_database(database)
             startup_database = target_database or "postgres"
             with session_scope(
                 host,
@@ -2593,6 +2866,10 @@ def _audit_postgres_host(
                     else {}
                 )
                 if discovery_collector is not None:
+                    cast(Any, discovery_collector)._postgres_connection_catalogues_restricted_scope = bool(
+                        table_targets or table_columns or sql_command
+                    )
+                    cast(Any, discovery_collector)._postgres_deferred_connection_catalogues_database = startup_database
                     discovery_collector.declare_sources(
                         "database_catalog", "accessible_database_catalog", "table_catalog", "table_rows"
                     )
@@ -2617,9 +2894,9 @@ def _audit_postgres_host(
                             )
                 accessible_database_names: list[str] | None = None
                 accessible_databases_error: str | None = None
-                database_count = len(database_names_all) if isinstance(database_names_all, list) else None
+                database_catalogue_fields = _pg_database_catalogue_fields(database_names_all, databases_error)
                 database_names = database_names_all if show_databases and isinstance(database_names_all, list) else None
-                if show_databases and databases_error:
+                if databases_error:
                     query_error = _merge_query_error(query_error, databases_error)
 
                 inspect_all_databases = (
@@ -2634,6 +2911,7 @@ def _audit_postgres_host(
                         else nullcontext() as evidence
                     ):
                         accessible_database_names, accessible_databases_error = _pg_query_accessible_databases(sock)
+                        query_error = _merge_query_error(query_error, accessible_databases_error)
                         if evidence is not None:
                             evidence.status = (
                                 403
@@ -2671,7 +2949,7 @@ def _audit_postgres_host(
                 deduped_inspection_databases: list[str] = []
                 seen_inspection_databases: set[str] = set()
                 for database_name in inspection_databases:
-                    candidate = str(database_name or "").strip()
+                    candidate = _pg_selected_database(database_name)
                     if not candidate or candidate in seen_inspection_databases:
                         continue
                     seen_inspection_databases.add(candidate)
@@ -2685,6 +2963,11 @@ def _audit_postgres_host(
                 table_dumps: list[dict[str, Any]] = []
                 aggregated_readable_tables = 0
                 aggregated_readable_known = False
+                aggregated_readable_complete = not bool(inspect_all_databases and accessible_databases_error)
+                startup_readable_tables = readable_tables
+                startup_can_read = can_read_tables
+                aggregated_readable_positive = False
+                any_table_catalogue_requested = False
                 used_current_session = False
 
                 for inspection_database in inspection_databases:
@@ -2693,6 +2976,10 @@ def _audit_postgres_host(
                         for local_table_target in effective_table_targets_by_database.get(None, []):
                             if local_table_target not in database_table_targets:
                                 database_table_targets.append(local_table_target)
+                    table_catalogue_requested = effective_show_tables or (
+                        (effective_show_row_counts or dump_table_rows) and not database_table_targets
+                    )
+                    any_table_catalogue_requested |= table_catalogue_requested
                     if inspection_database == startup_database and not used_current_session:
                         (
                             database_table_names,
@@ -2756,10 +3043,26 @@ def _audit_postgres_host(
                         table_row_counts.extend(database_table_row_counts)
                     if isinstance(database_table_dumps, list) and database_table_dumps:
                         table_dumps.extend(database_table_dumps)
-                    if isinstance(database_readable_tables, int):
-                        aggregated_readable_tables += database_readable_tables
-                        aggregated_readable_known = True
+                    if table_catalogue_requested:
+                        observed_count = database_readable_tables
+                        if observed_count is None and inspection_database == startup_database:
+                            # A failed names query does not invalidate an
+                            # independently completed count for this same DB.
+                            if type(startup_readable_tables) is int and startup_readable_tables >= len(
+                                database_table_names or []
+                            ):
+                                observed_count = startup_readable_tables
+                            aggregated_readable_positive |= startup_can_read is True
+                        if type(observed_count) is int and observed_count >= 0:
+                            aggregated_readable_tables += observed_count
+                            aggregated_readable_known = True
+                            aggregated_readable_positive |= observed_count > 0
+                        else:
+                            aggregated_readable_complete = False
+                        aggregated_readable_positive |= bool(database_table_names)
                     if discovery_collector is not None:
+                        if getattr(discovery_collector, "_postgres_connection_catalogues_cancelled", False):
+                            break
                         if database_query_error and database_query_error not in {"byte_budget", "time_budget"}:
                             discovery_collector.partial(f"database.{inspection_database}", database_query_error)
                         if any(
@@ -2768,12 +3071,27 @@ def _audit_postgres_host(
                         ):
                             break
 
-                if aggregated_readable_known:
-                    readable_tables = aggregated_readable_tables
-                    can_read_tables = aggregated_readable_tables > 0
+                if any_table_catalogue_requested:
+                    readable_tables = (
+                        aggregated_readable_tables
+                        if aggregated_readable_complete and aggregated_readable_known
+                        else None
+                    )
+                    can_read_tables = (
+                        True
+                        if aggregated_readable_positive
+                        else False
+                        if aggregated_readable_complete and aggregated_readable_known
+                        else None
+                    )
 
                 dump_targets = (
                     [str(item.get("table") or "") for item in table_dumps] if dump_table_rows else table_targets
+                )
+
+                discovery_cancelled = bool(
+                    discovery_collector is not None
+                    and getattr(discovery_collector, "_postgres_connection_catalogues_cancelled", False)
                 )
 
                 execute_attempted = False
@@ -2781,7 +3099,7 @@ def _audit_postgres_host(
                 execute_output: list[str] | None = None
                 execute_error: str | None = None
                 execute_result: CommandResult | None = None
-                if execute_command:
+                if execute_command and not discovery_cancelled:
                     execute_attempted = True
                     try:
                         execute_result = _pg_try_execute_command_bytes(sock, execute_command)
@@ -2797,7 +3115,7 @@ def _audit_postgres_host(
                 sql_ok: bool | None = None
                 sql_output: list[str] | None = None
                 sql_error: str | None = None
-                if sql_command:
+                if sql_command and not discovery_cancelled:
                     sql_attempted = True
                     sql_output, sql_error = _pg_try_query_sql(sock, sql_command, max_rows=500)
                     sql_ok = sql_error is None
@@ -2808,7 +3126,7 @@ def _audit_postgres_host(
                 os_read_error: str | None = None
                 os_read_method: str | None = None
                 os_read_methods: list[dict[str, Any]] = []
-                if os_read_path:
+                if os_read_path and not discovery_cancelled:
                     os_read_attempted = True
                     os_read_output, os_read_error, os_read_method, os_read_methods = _pg_try_read_server_file(
                         sock,
@@ -2819,9 +3137,19 @@ def _audit_postgres_host(
                 privesc_checks: list[dict[str, Any]] = []
                 privesc_summary: dict[str, int] = {}
                 acl_inventory: dict[str, Any] | None = None
-                if privesc_check:
+                if privesc_check and not discovery_cancelled:
                     privesc_checks, privesc_summary = _pg_collect_privesc_checks(sock, superuser)
                     acl_inventory = _pg_collect_acl_inventory(sock)
+
+                if discovery_collector is not None and not discovery_cancelled:
+                    # A cancelled/partial streaming query can leave this socket
+                    # unsynchronised. No optional action RPC may follow it.
+                    _pg_discover_connection_catalogues_retaining_prefix(
+                        sock, database_name=startup_database, discovery_collector=discovery_collector
+                    )
+                    discovery_cancelled = bool(
+                        getattr(discovery_collector, "_postgres_connection_catalogues_cancelled", False)
+                    )
 
                 # trust auth (auth_required=False) means the server never asked for a
                 # password — --defcreds cannot have "worked" against it. Always report
@@ -2853,7 +3181,7 @@ def _audit_postgres_host(
                     "show_databases": show_databases,
                     "show_databases_limit": show_databases_limit,
                     "database_names": database_names,
-                    "database_count": database_count,
+                    **database_catalogue_fields,
                     "show_tables": effective_show_tables,
                     "show_tables_limit": show_tables_limit,
                     "show_row_counts": show_row_counts_requested or implicit_table_summary,
@@ -2868,6 +3196,7 @@ def _audit_postgres_host(
                     "table_columns_info": table_columns_info,
                     "table_dumps": table_dumps,
                     **({"content_discovery": discovery_collector.result()} if discovery_collector is not None else {}),
+                    **({"cancelled": True, "partial": True} if discovery_cancelled else {}),
                     "execute_command": execute_command,
                     "execute_attempted": execute_attempted,
                     "execute_ok": execute_ok,
@@ -2930,7 +3259,7 @@ def _audit_postgres_host(
                 }
 
         except _PgAuditError as exc:
-            target_database = str(database or "").strip() or None
+            target_database = _pg_selected_database(database)
             startup_database = target_database or "postgres"
             if exc.detected and exc.auth_required is True:
                 status = "auth_required"
@@ -3005,8 +3334,8 @@ def _audit_postgres_host(
         "timestamp": utc_now_iso(),
         "host": host,
         "port": port,
-        "database": (str(database or "").strip() or None) or "postgres",
-        "auth_database": (str(database or "").strip() or None) or "postgres",
+        "database": _pg_selected_database(database) or "postgres",
+        "auth_database": _pg_selected_database(database) or "postgres",
         "is_postgres": False,
         "status": "fail",
         "auth_required": None,
@@ -3060,7 +3389,7 @@ def _audit_postgres_host(
         "credential_verified": None,
         "credential_verification": "error",
         "startup_username": effective_username,
-        "startup_database": str(database or "").strip() or "postgres",
+        "startup_database": _pg_selected_database(database) or "postgres",
     }
 
 
@@ -3095,10 +3424,19 @@ def _caps_suffix(record: dict[str, Any]) -> str:
     superuser_text = "True" if superuser is True else "False" if superuser is False else "unknown"
     execute_text = "True" if can_execute_commands is True else "False" if can_execute_commands is False else "unknown"
     read_tables_text = "True" if can_read_tables is True else "False" if can_read_tables is False else "unknown"
-    resolved_database_count = database_count if isinstance(database_count, int) else None
-    if resolved_database_count is None and isinstance(database_names, list):
+    partial = record.get("database_count_partial") is True
+    resolved_database_count = database_count if type(database_count) is int and database_count >= 0 else None
+    if partial:
+        resolved_database_count = record.get("database_count_observed")
+    elif (
+        resolved_database_count is None
+        and not record.get("database_catalog_error")
+        and isinstance(database_names, list)
+        and all(isinstance(name, str) and name for name in database_names)
+        and len(set(database_names)) == len(database_names)
+    ):
         resolved_database_count = len(database_names)
-    databases_text = format_count_value(resolved_database_count)
+    databases_text = format_count_value(resolved_database_count, state="partial" if partial else None)
 
     parts = [
         f"(superuser:{superuser_text})",
@@ -3203,7 +3541,7 @@ def _format_tables_detail_records(record: dict[str, Any], output_format: str) ->
             lines.append(f"{prefix} {rendered_name} <error:{_pg_text(row_error)}>")
             continue
         row_count = row_item.get("row_count")
-        row_count_text = str(row_count) if isinstance(row_count, int) else "unknown"
+        row_count_text = format_count_value(row_count)
         lines.append(f"{prefix} {rendered_name} (Rows:{row_count_text})")
     return lines
 
@@ -3230,7 +3568,16 @@ def _format_databases_detail_records(record: dict[str, Any], output_format: str)
                     "host": record.get("host"),
                     "port": record.get("port"),
                     "database": record.get("database"),
-                    "database_count": len(database_names),
+                    "database_count": (None if record.get("database_count_partial") is True else len(database_names)),
+                    **(
+                        {
+                            "database_count_partial": True,
+                            "database_count_observed": record.get("database_count_observed"),
+                            "database_catalog_error": record.get("database_catalog_error"),
+                        }
+                        if record.get("database_count_partial") is True
+                        else {}
+                    ),
                     "databases": [str(item) for item in displayed_database_names],
                     "databases_shown": database_meta["shown"],
                     "databases_limit": database_meta["limit"],
@@ -3245,6 +3592,8 @@ def _format_databases_detail_records(record: dict[str, Any], output_format: str)
         lines = [f"{prefix} [*] Dump Databases (showing:{len(displayed_database_names)} of {len(database_names)})"]
     else:
         lines = [f"{prefix} [*] Dump Databases"]
+    if record.get("database_count_partial") is True:
+        lines[0] += " (partial:True)"
     for database_name in displayed_database_names:
         lines.append(f"{prefix} {str(database_name)}")
     return lines
@@ -3360,7 +3709,7 @@ def _format_table_row_count_detail_records(record: dict[str, Any], output_format
             lines.append(f"{prefix} {table_name} <error:{_pg_text(row_error)}>")
             continue
         row_count = item.get("row_count")
-        row_count_text = str(row_count) if isinstance(row_count, int) else "unknown"
+        row_count_text = format_count_value(row_count)
         row_label = "Rows" if selected_table_summary else "rows"
         lines.append(f"{prefix} {table_name} ({row_label}:{row_count_text})")
     return lines
@@ -3859,17 +4208,34 @@ def _format_credential_attempts_records(record: dict[str, Any], output_format: s
 
 
 def _postgres_extra_color_spans(_marker: str, payload: str) -> list[tuple[int, int, str]]:
+    spans: list[tuple[int, int, str]] = []
+    if (
+        _marker == "[+]"
+        and any(char.isspace() for char in payload.partition(":")[0])
+        and not payload.startswith("anonymous access (")
+    ):
+        # SQL role names may contain whitespace. The common pair matcher
+        # deliberately avoids whitespace-containing inventory labels.
+        suffix = re.search(
+            r" \(superuser:(?:True|False|unknown)\) \(rce:(?:True|False|unknown)\) "
+            r"\(read:(?:True|False|unknown)\) \(DBs:(?:\d+\+?|unknown(?: partial)?)\)",
+            payload,
+        )
+        if suffix is not None and ":" in payload[: suffix.start()]:
+            spans.append((0, suffix.start(), "true_red"))
     unverified = payload.find(" (unverified:")
-    if unverified >= 0:
-        return [(unverified, len(payload), "orange")]
-    if payload.startswith(("unverified ", "credential error ", "startup rejected", "authentication unavailable")):
-        return [(0, len(payload), "orange")]
-    if payload.startswith(("CRITICAL - ", "HIGH - ", "MEDIUM - ")):
-        return [(0, len(payload), "orange")]
+    if _marker in {"[*]", "[!]"} and unverified >= 0:
+        return [*spans, (unverified, len(payload), "orange")]
+    if _marker in {"[*]", "[!]"} and payload.startswith(
+        ("unverified ", "credential error ", "startup rejected", "authentication unavailable")
+    ):
+        return [*spans, (0, len(payload), "orange")]
+    if _marker == "[!]" and payload.startswith(("CRITICAL - ", "HIGH - ", "MEDIUM - ")):
+        return [*spans, (0, len(payload), "orange")]
     failed_startup = payload.find(" (startup:failed)")
     if failed_startup >= 0:
-        return [(failed_startup, len(payload), "orange")]
-    return []
+        return [*spans, (failed_startup, len(payload), "orange")]
+    return spans
 
 
 def _render_colored_postgres_line(console: Console, line: str) -> bool:
@@ -3895,7 +4261,7 @@ def _render_colored_postgres_line(console: Console, line: str) -> bool:
         return True
     if line.startswith("POSTGRES") and "\t" in line:
         return render_tagged_detail_line(
-            console, line, tag="POSTGRES", default_color="orange", resource_counts=("Rows",)
+            console, line, tag="POSTGRES", default_color="orange", resource_counts=("Rows", "rows")
         )
     return False
 

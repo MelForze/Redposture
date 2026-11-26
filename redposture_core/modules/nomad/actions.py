@@ -14,8 +14,11 @@ from urllib.parse import urlencode
 from ...clients.http_api import HttpResponse, http_response_requires_https
 from ...detection_steps import DetectionRequests, run_requests
 from ...discovery_frontier import DiscoveryFrontier
+from ...discovery_json import DiskJSONDocument
 from ...discovery_spool import SpoolingRecords
+from ...discovery_values import DiskBackedText
 from ...html_fingerprint import markup_evidence
+from ...http_headers import HttpAuthHeaderContext, http_auth_header_context
 from ...json_stream import JSONPath
 from ...storage_discovery import DiscoveryCollector
 from ..token_api import ReadBudget, access, bases, json_value, path_value, request, safe_path, verdict
@@ -51,6 +54,33 @@ def _job_path(ctx: Any, suffix: str = "", namespace: str | None = None) -> str:
         + "?"
         + urlencode({"namespace": namespace or _namespace(ctx)})
     )
+
+
+def _header_evidence(
+    context: HttpAuthHeaderContext, response: HttpResponse, *, read_ok: bool, phase: str
+) -> dict[str, Any]:
+    if not context.custom_header_names:
+        return {}
+    reason = (
+        "submitted token is replaced or confounded by custom HTTP authentication headers: "
+        if phase == "auth" and not context.matches_intended_credentials
+        else "anonymous policy is not established: request carries custom HTTP authentication headers: "
+    ) + ", ".join(context.custom_header_names)
+    reason += f"; {phase} HTTP status={response.status}"
+    if response.error:
+        reason += f"; {response.error}"
+    return {
+        "http_auth_context": {
+            "source": "custom_headers",
+            "header_names": list(context.custom_header_names),
+            "replaced_header_names": list(context.replaced_header_names),
+            "request_access": "allowed" if read_ok else "denied" if response.status in {401, 403} else "unknown",
+            "phase": phase,
+            "reason": reason,
+        },
+        "auth_inference_error": reason,
+        "debug_events": [f"http_auth_context source=custom_headers {reason}"],
+    }
 
 
 def detect_record(ctx: Any) -> dict[str, Any]:
@@ -95,7 +125,36 @@ def detect_requests(ctx: Any) -> DetectionRequests:
             jobs_response = yield (base, _job_path(ctx))
             jobs = json_value(jobs_response)
             allowed = jobs_response.status == 200 and _rows(jobs, "ID")
-            required = False if allowed else True if jobs_response.status in {401, 403} else None
+            denied = jobs_response.status in {401, 403} and not jobs_response.error and not jobs_response.truncated
+            header_context = http_auth_header_context()
+            anonymous = None if header_context.custom_header_names else True if allowed else False if denied else None
+            required = False if allowed else True if denied else None
+            if header_context.custom_header_names:
+                required = None
+            evidence = _header_evidence(header_context, jobs_response, read_ok=allowed, phase="detect")
+            if not evidence and anonymous is None:
+                reason = f"GET {_job_path(ctx)} did not establish anonymous policy: status={jobs_response.status}"
+                reason += f"; {jobs_response.error}" if jobs_response.error else "; no complete typed jobs response"
+                evidence = {"auth_inference_error": reason, "debug_events": [reason]}
+            if allowed and getattr(ctx.args, "show_jobs", False):
+                rows: list[dict[str, Any]] = []
+                size = 0
+                for row in jobs:
+                    row_size = len(json.dumps(row, ensure_ascii=False).encode("utf-8"))
+                    if len(rows) >= 5000 or size + row_size > 1024 * 1024:
+                        break
+                    rows.append(row)
+                    size += row_size
+                next_page = any(
+                    key.lower() == "x-nomad-nexttoken" and value for key, value in jobs_response.headers.items()
+                )
+                evidence.update(
+                    jobs=rows,
+                    jobs_access="allowed",
+                    jobs_partial=bool(next_page) or len(rows) < len(jobs),
+                    jobs_observation_phase="detect",
+                    inventory_source="custom_headers" if header_context.custom_header_names else "anonymous",
+                )
             return {
                 "host": ctx.host,
                 "port": ctx.port,
@@ -110,13 +169,14 @@ def detect_requests(ctx: Any) -> DetectionRequests:
                 "enterprise": ("+ent" in str(version)) if self_shape else None,
                 "api_endpoint": base,
                 "acl_enabled": acl if type(acl) is bool else None,
-                "anonymous_jobs_access": allowed,
+                "anonymous_jobs_access": anonymous,
                 "auth_required": required,
-                "anonymous_access": allowed,
+                "anonymous_access": anonymous,
                 "rce_potential": acl is False,
                 "submit_access": "unverified",
                 "submit_probe_requested": bool(getattr(ctx.args, "probe_submit", False)),
-                "status": "open_no_auth" if allowed else "auth_required" if required else "detected",
+                "status": "open_no_auth" if anonymous else "auth_required" if required else "detected",
+                **evidence,
             }
         if response.status > 0 and not http_response_requires_https(response.status, response.body):
             break
@@ -144,6 +204,7 @@ def auth_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
         and hmac.compare_digest(data["SecretID"].encode(), token.encode())
         and isinstance(data.get("AccessorID"), str)
         and bool(data["AccessorID"])
+        and isinstance(data.get("Type"), str)
         and data.get("Type") in {"client", "management"}
     )
     text = response.text.strip().lower()
@@ -163,7 +224,39 @@ def auth_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
         and text.startswith("failed to parse signed token:")
         and "compact jws format must have three parts" in text
     )
+    header_context = http_auth_header_context({"X-Nomad-Token": token})
+    invalid &= header_context.matches_intended_credentials and not response.error and not response.truncated
     result = verdict(prior, response, valid, invalid)
+    identity_read = (
+        response.status == 200
+        and isinstance(data, dict)
+        and isinstance(data.get("SecretID"), str)
+        and isinstance(data.get("AccessorID"), str)
+        and bool(data["AccessorID"])
+        and isinstance(data.get("Type"), str)
+        and data.get("Type") in {"client", "management"}
+    )
+    evidence = _header_evidence(header_context, response, read_ok=identity_read, phase="auth")
+    if evidence:
+        evidence["debug_events"] = list(prior.get("debug_events") or []) + evidence["debug_events"]
+        result.update(evidence)
+        if not valid and not invalid:
+            result["credential_verification_reason"] = evidence["auth_inference_error"]
+    if not valid and not invalid:
+        reason = result["credential_verification_reason"] + f"; GET /v1/acl/token/self status={response.status}"
+        if response.error:
+            reason += f"; {response.error}"
+        elif response.status >= 400:
+            reason += f"; {response.text}"
+        else:
+            reason += "; response did not contain a complete matching token identity"
+        if response.truncated:
+            reason += "; incomplete response"
+        result["credential_verification_reason"] = reason
+        result["debug_events"] = list(result.get("debug_events") or []) + [reason]
+        debug = getattr(ctx, "debug_emit", None)
+        if callable(debug):
+            debug("nomad token verification unavailable reason=" + reason)
     if valid:
         server = json_value(_get(ctx, prior["api_endpoint"], "/v1/agent/self", token))
         config = server.get("config") if isinstance(server, dict) else None
@@ -187,8 +280,200 @@ def _rows(data: Any, key: str) -> bool:
     return isinstance(data, list) and all(isinstance(row, dict) and isinstance(row.get(key), str) for row in data)
 
 
+def _variable_partial(ctx: Any, collector: DiscoveryCollector, source: str, reason: str) -> None:
+    collector.partial(source, reason)
+    debug = getattr(ctx, "debug_emit", None)
+    if callable(debug):
+        debug(f"nomad variables source={source} reason={reason}")
+
+
+def _variable_json(
+    ctx: Any, base: str, path: str, token: str | None, budget: ReadBudget, collector: DiscoveryCollector
+) -> tuple[HttpResponse, Any, str | None]:
+    """Parse a single completed response without retaining a catalogue in RAM."""
+    document = DiskJSONDocument(deadline=collector.deadline)
+    pool = getattr(getattr(ctx, "lifecycle_state", None), "http", None)
+    status = 0
+    failure: str | None = None
+
+    class StopRead(Exception):
+        pass
+
+    def observe(code: int, _headers: Mapping[str, str]) -> None:
+        nonlocal status
+        status = code
+
+    def feed(chunk: bytes) -> None:
+        nonlocal failure
+        if not collector.charge(len(chunk)) or not budget.allowed():
+            failure = budget.reason or "discovery budget reached"
+            raise StopRead
+        if status == 200:
+            document.feed(chunk)
+
+    try:
+        if callable(getattr(pool, "request_stream", None)):
+            assert pool is not None
+            headers = {"Accept": "application/json"}
+            if token:
+                headers["X-Nomad-Token"] = token
+            response = pool.request_stream(
+                "GET",
+                base + path,
+                on_response=observe,
+                on_chunk=feed,
+                headers=headers,
+                timeout=budget.timeout(),
+                deadline=min(budget.deadline, collector.deadline),
+                chunk_size=64 * 1024,
+                allow_cross_origin_redirects=False,
+            )
+            budget.consume(response)
+        else:
+            response = _get(ctx, base, path, token, budget=budget)
+            status = response.status
+            if not budget.consume(response):
+                return response, None, response.error or "incomplete response"
+            feed(response.body)
+        if response.error or response.truncated:
+            return response, None, response.error or "incomplete response"
+        if response.status != 200:
+            return response, None, "access_denied" if response.status in {401, 403} else f"HTTP {response.status}"
+        return response, document.finish(), None
+    except (OSError, ValueError, UnicodeError, TimeoutError, StopRead) as exc:
+        return HttpResponse(status, b"", {}, error=str(exc) or failure or "invalid JSON"), None, failure or str(exc)
+    finally:
+        document.close()
+
+
+def _discover_variables(
+    ctx: Any, prior: Mapping[str, Any], token: str | None, budget: ReadBudget, collector: DiscoveryCollector
+) -> None:
+    """Read only listed Variables within the explicitly selected namespace."""
+    catalog = "nomad.variable_catalog_pages"
+    items_source = "nomad.variable_items"
+    collector.declare_sources("variable_catalog_pages", "variable_items")
+    assert collector.source_manifest is not None
+    manifest = collector.source_manifest
+    # Allocation/task select only execution. Discovery retains its independently
+    # requested namespace, exactly as the existing jobs traversal does.
+    if getattr(ctx.args, "job", None):
+        debug = getattr(ctx, "debug_emit", None)
+        if callable(debug):
+            debug("nomad variables scope_not_requested: unsupported internal job selector")
+        return
+    namespace = _namespace(ctx)
+    if not namespace or not safe_path(namespace):
+        _variable_partial(ctx, collector, "nomad/variables", "invalid selected namespace")
+        return
+    manifest.request(catalog, scope="selected_namespace_variable_metadata_pages")
+    complete = False
+    valid_catalogue = True
+    denied = False
+    unsupported = False
+    cursor = ""
+
+    def valid_identity(row: Any) -> bool:
+        return (
+            isinstance(row, Mapping)
+            and isinstance(row.get("Namespace"), str)
+            and bool(row["Namespace"])
+            and safe_path(row["Namespace"])
+            and row["Namespace"] != "*"
+            and (namespace == "*" or row["Namespace"] == namespace)
+            and isinstance(row.get("Path"), str)
+            and re.fullmatch(r"[A-Za-z0-9_~/-]{1,128}", row["Path"]) is not None
+            and safe_path(row["Path"])
+        )
+
+    with collector.source_guard(manifest, catalog), collector.source_guard(manifest, items_source):
+        try:
+            with DiscoveryFrontier() as frontier:
+                while collector.allowed() and budget.allowed():
+                    query: dict[str, str | int] = {"namespace": namespace, "per_page": 100}
+                    if cursor:
+                        query["next_token"] = cursor
+                    response, data, error = _variable_json(
+                        ctx, prior["api_endpoint"], "/v1/vars?" + urlencode(query), token, budget, collector
+                    )
+                    terminal = not response.error and not response.truncated
+                    denied |= terminal and response.status in {401, 403}
+                    unsupported |= terminal and response.status in {404, 405, 501}
+                    if error or not isinstance(data, list):
+                        _variable_partial(ctx, collector, "nomad/variables/catalog", error or "invalid collection")
+                        break
+                    valid_page = True
+                    for row in data:
+                        if not collector.allowed() or not budget.allowed():
+                            break
+                        if not valid_identity(row):
+                            valid_page = False
+                            valid_catalogue = False
+                            _variable_partial(
+                                ctx, collector, "nomad/variables/catalog", "invalid or out-of-scope identity"
+                            )
+                            continue
+                        row_namespace, path = row["Namespace"], row["Path"]
+                        if not frontier.claim("v:" + row_namespace + "\0" + path):
+                            continue
+                        with collector.source_attempt(
+                            items_source, scope="listed_exact_namespace_and_path_Items"
+                        ) as evidence:
+                            detail_path = "/v1/var/" + path_value(path) + "?" + urlencode({"namespace": row_namespace})
+                            detail, value, detail_error = _variable_json(
+                                ctx, prior["api_endpoint"], detail_path, token, budget, collector
+                            )
+                            if not detail.error and not detail.truncated:
+                                evidence.status = detail.status
+                                evidence.unsupported = detail.status in {404, 405, 501}
+                            if detail_error:
+                                _variable_partial(ctx, collector, "nomad/variables/" + path, detail_error)
+                                continue
+                            body_items = value.get("Items") if isinstance(value, Mapping) else None
+                            if (
+                                not valid_identity(value)
+                                or value["Namespace"] != row_namespace
+                                or value["Path"] != path
+                                or not isinstance(body_items, Mapping)
+                                or not all(
+                                    isinstance(key, (str, DiskBackedText)) and isinstance(item, (str, DiskBackedText))
+                                    for key, item in body_items.items()
+                                )
+                            ):
+                                _variable_partial(
+                                    ctx, collector, "nomad/variables/" + path, "invalid identity or Items mapping"
+                                )
+                                continue
+                            source = f"variables.{row_namespace}.{path}.Items"
+                            if collector.add(source, body_items, charge=False):
+                                evidence.accept()
+                            else:
+                                _variable_partial(ctx, collector, source, "incomplete variable content")
+                    if valid_page:
+                        manifest.read(catalog)
+                        collector.mark_accessible_source()
+                    next_token = next(
+                        (value for key, value in response.headers.items() if key.lower() == "x-nomad-nexttoken"), ""
+                    )
+                    if not next_token:
+                        complete = valid_catalogue and budget.allowed() and collector.allowed()
+                        break
+                    if not frontier.claim("p:" + next_token):
+                        _variable_partial(ctx, collector, "nomad/variables/catalog", "pagination repeated a token")
+                        break
+                    cursor = next_token
+        except OSError as exc:
+            _variable_partial(ctx, collector, "nomad/variables", f"storage_failure: {exc}")
+        finally:
+            manifest.finish(catalog, complete=complete, denied=denied, unsupported=unsupported)
+            if not complete:
+                manifest.finish(items_source, complete=False)
+
+
 def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
     result = dict(prior)
+    if http_auth_header_context().custom_header_names:
+        result["inventory_source"] = "custom_headers"
     token = getattr(ctx.credential, "token", None) if prior.get("token_valid") else None
     budget = ReadBudget(ctx.args, started_at=getattr(ctx, "discovery_started_at", None))
     requested: list[str] = []
@@ -424,6 +709,25 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
         budget.partial |= not complete
         if any_page_allowed:
             state = "allowed"
+        elif (
+            name == "jobs"
+            and prior.get("inventory_source") in {"anonymous", "custom_headers"}
+            and prior.get("jobs_access") == "allowed"
+            and isinstance(prior.get("jobs"), list)
+        ):
+            result["jobs_latest_access"] = state
+            rows = list(prior["jobs"])
+            state = "allowed"
+            snapshot_limited |= bool(prior.get("jobs_partial"))
+        if name == "jobs" and any_page_allowed:
+            result["jobs_observation_phase"] = "data"
+            result["inventory_source"] = (
+                "custom_headers"
+                if http_auth_header_context().custom_header_names
+                else "provided_token"
+                if token
+                else "anonymous"
+            )
         states.append(state)
         result[name + "_access"] = state
         result[name + "_partial"] = not complete or snapshot_limited
@@ -452,6 +756,7 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
             job_frontier.close()
         if result["job_discovery_partial"]:
             collector.partial("nomad/jobs", budget.reason or "incomplete")
+        _discover_variables(ctx, prior, token, budget, collector)
         result["content_discovery"] = collector.result()
     if discover and budget.reason is not None:
         result["discovery_budget_reason"] = budget.reason

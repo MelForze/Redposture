@@ -237,6 +237,7 @@ class DiscoveryCollector:
         prefer_specific: bool = False,
         location: Mapping[str, Any] | None = None,
         field_name: str | None = None,
+        completed_text: bool = False,
     ) -> bool:
         self._check_cancellation()
         scoped = _SOURCE_LOCATION.get()
@@ -253,7 +254,12 @@ class DiscoveryCollector:
                 else str(identifier),
             )
         matches, inspected, covered = _scan_portioned_value(
-            value, concat_discovery_text("$.", path), self.remaining, _deadline=self.deadline, _field_name=field_name
+            value,
+            concat_discovery_text("$.", path),
+            self.remaining,
+            _deadline=self.deadline,
+            _field_name=field_name,
+            _completed_text=completed_text,
         )
         if prefer_specific:
             try:
@@ -1599,6 +1605,7 @@ def _pages(
 def discover_gitlab_sources(ctx: Any, record: Mapping[str, Any], collector: DiscoveryCollector) -> None:
     """Read accessible GitLab source, CI variables, logs and artifacts."""
     from .modules.gitlab import actions
+    from .modules.gitlab.discover import finalize_schedule_inputs, initialize_schedule_inputs
 
     if collector.source_manifest is None:
         collector.source_manifest = SourceManifest()
@@ -1623,8 +1630,13 @@ def discover_gitlab_sources(ctx: Any, record: Mapping[str, Any], collector: Disc
         "wiki_contents",
         "snippet_contents",
         "package_files",
+        "schedule_catalog",
+        "schedule_definitions",
+        "schedule_variables",
+        "schedule_inputs",
     ):
         manifest.declare("gitlab." + name)
+    initialize_schedule_inputs(collector, record.get("version"))
     manifest.request("gitlab.project_catalog", scope="selected_or_accessible_project_metadata")
     project_catalog_events = collector.partial_events
 
@@ -1969,12 +1981,23 @@ def discover_gitlab_sources(ctx: Any, record: Mapping[str, Any], collector: Disc
                 manifest.read(kind)
             manifest.finish(kind, complete=collector.partial_events == before)
 
-    token_scope = bool(token and record.get("token_valid") is True)
+    # Fixed operator headers can expose private projects without proving the
+    # separately supplied token. Do not silently narrow that request to the
+    # anonymous/public catalogue because its candidate verdict is unknown.
+    custom_header_scope = actions._gitlab_custom_auth_context(token) is not None
+    token_scope = bool(token and record.get("token_valid") is True) or custom_header_scope
 
-    projects = record.get("token_projects" if token_scope else "public_projects")
+    catalogue_scope = (
+        "custom_header"
+        if custom_header_scope and record.get("token_valid") is not True
+        else "token"
+        if token_scope
+        else "public"
+    )
+    projects = record.get(catalogue_scope + "_projects")
     selected = record.get("project_filters")
     filters = [str(value) for value in selected if str(value).strip()] if isinstance(selected, list) else []
-    list_error = record.get("token_projects_error" if token_scope else "public_projects_error")
+    list_error = record.get(catalogue_scope + "_projects_error")
     fresh_projects = list_projects() if not filters else None
     if fresh_projects is not None:
         projects = fresh_projects
@@ -2111,8 +2134,10 @@ def discover_gitlab_sources(ctx: Any, record: Mapping[str, Any], collector: Disc
             document=read_document,
             content=scan_ranged_content,
             manifest=manifest,
+            version=record.get("version"),
         )
 
+    finalize_schedule_inputs(collector)
     if token:
         pending = sorted(group_ids)
         visited_groups: set[int] = set()
@@ -2286,7 +2311,7 @@ def _read_registry_tags(collector: DiscoveryCollector, getter: Any, repository: 
     return tags
 
 
-def _harbor_repositories(collector: DiscoveryCollector, getter: Any) -> list[str]:
+def _harbor_repositories(collector: DiscoveryCollector, getter: Any, *, on_project: Any = None) -> list[str]:
     repositories: list[str] = []
     seen_repositories: set[str] = set()
     seen_project_pages: set[tuple[str, ...]] = set()
@@ -2308,6 +2333,8 @@ def _harbor_repositories(collector: DiscoveryCollector, getter: Any) -> list[str
                 _catalog_incomplete(collector, "project_catalog_pages")
                 collector.partial("harbor/projects", "project_name_unavailable")
                 continue
+            if callable(on_project) and on_project(project) is False:
+                return repositories
             seen_repo_pages: set[tuple[str, ...]] = set()
             repo_page = 1
             repo_complete = False
@@ -2686,26 +2713,29 @@ def _discover_nexus_assets(
     *,
     range_getter: Any | None = None,
     stream_headers: Mapping[str, str] | None = None,
-) -> None:
+) -> bool | None:
+    from .modules.nexus.discover import discover_repository_configuration, read_repository_json
+
+    collector.declare_sources("repository_configuration")
     with collector.source_attempt("nexus.repository_catalog_pages", scope="validated_JSON_responses") as evidence:
-
-        def tracked(*args: Any) -> Any:
-            result = getter(*args)
-            evidence.status = result[0]
-            return result
-
-        repositories = collector.read(tracked, "/service/rest/v1/repositories", "nexus/repositories")
-        if repositories is None:
-            return
-        try:
-            items = json.loads(repositories)
-        except (ValueError, UnicodeError):
-            collector.partial("nexus/repositories", "invalid_json")
-            return
+        response = read_repository_json(
+            collector,
+            getter,
+            ctx,
+            "/service/rest/v1/repositories",
+            "nexus/repositories",
+            headers=stream_headers,
+            catalogue=True,
+        )
+        evidence.status = response.status
+        evidence.unsupported = response.unsupported
+        items = response.value
+        if items is None:
+            return None
         if not isinstance(items, list):
             collector.partial("nexus/repositories", "invalid_list")
-            return
-        if all(isinstance(item, Mapping) and item.get("name") for item in items):
+            return None
+        if response.complete and all(isinstance(item, Mapping) and item.get("name") for item in items):
             collector.mark_accessible_source()
             evidence.accept()
     selected_repo = str(getattr(ctx.args, "repository", "") or "")
@@ -2863,8 +2893,11 @@ def _discover_nexus_assets(
             continuation = next_token
         if not catalog_complete:
             _catalog_incomplete(collector, "component_catalog_pages")
+        if not discover_repository_configuration(collector, getter, ctx, item, headers=stream_headers):
+            return False
     if selected_asset and not matched_asset:
         collector.partial("nexus/asset", "selector_not_found")
+    return None
 
 
 def discover_registry_sources(ctx: Any, record: Mapping[str, Any], collector: DiscoveryCollector, product: str) -> None:
@@ -2885,6 +2918,9 @@ def discover_registry_sources(ctx: Any, record: Mapping[str, Any], collector: Di
         collector.source_manifest.declare(product + "." + name)
     if product == "harbor":
         collector.source_manifest.declare(product + ".project_catalog_pages")
+        from .modules.harbor.discover import declare_sources
+
+        declare_sources(collector)
     if product == "nexus":
         collector.source_manifest.declare(product + ".component_catalog_pages")
         collector.source_manifest.declare(product + ".asset_contents")
@@ -2926,7 +2962,8 @@ def discover_registry_sources(ctx: Any, record: Mapping[str, Any], collector: Di
         )
 
     if product == "nexus" and record.get("is_nexus") is True:
-        _discover_nexus_assets(collector, get, ctx, range_getter=get_range, stream_headers=headers)
+        if _discover_nexus_assets(collector, get, ctx, range_getter=get_range, stream_headers=headers) is False:
+            return
         # Nexus' REST endpoint identifies itself as a registry product even when
         # its OCI connector is hosted on another port. A 404 /v2 probe proves
         # this address cannot serve OCI manifests or blobs.
@@ -2945,6 +2982,27 @@ def discover_registry_sources(ctx: Any, record: Mapping[str, Any], collector: Di
     image = str(getattr(ctx.args, "image", "") or "")
     repository = str(getattr(ctx.args, "repository", "") or "")
     tag = str(getattr(ctx.args, "tag", "") or "")
+    harbor_stopped = False
+    harbor_callback: Any = None
+    if product == "harbor" and record.get("is_harbor") is True:
+        from .modules.harbor.discover import discover_global, discover_project, discover_selected_project
+
+        if not discover_global(collector, ctx, headers=headers):
+            return
+        selected_repo, selected_ref = actions._split_image_reference(image) if image else (repository, "")
+        if selected_repo and (not image or selected_ref):
+            if not discover_selected_project(collector, ctx, selected_repo, headers=headers):
+                return
+
+        def harbor_project(project: Mapping[str, Any]) -> bool:
+            nonlocal harbor_stopped
+            if not discover_project(collector, ctx, project, headers=headers):
+                harbor_stopped = True
+                return False
+            return True
+
+        harbor_callback = harbor_project
+
     if image:
         parsed_repo, parsed_ref = actions._split_image_reference(image)
         targets = {parsed_repo: [parsed_ref]} if parsed_repo and parsed_ref else {}
@@ -2954,7 +3012,9 @@ def discover_registry_sources(ctx: Any, record: Mapping[str, Any], collector: Di
         if repository:
             repositories = [repository]
         elif product == "harbor":
-            repositories = _harbor_repositories(collector, get)
+            repositories = _harbor_repositories(collector, get, on_project=harbor_callback)
+            if harbor_stopped:
+                return
             if not repositories:
                 repositories = _registry_catalog(collector, get)
         else:

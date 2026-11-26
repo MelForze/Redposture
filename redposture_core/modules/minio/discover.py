@@ -169,6 +169,8 @@ class DiscoverResult:
     coverage_complete: bool = True
     source_manifest: SourceManifest = field(default_factory=SourceManifest, repr=False)
     _partial_events: int = field(default=0, repr=False)
+    admin_config_plaintext_bytes: int = 0
+    admin_config_argon2_memory_bytes: int = 0
 
     def __post_init__(self) -> None:
         self.source_manifest.declare("minio.object_contents")
@@ -224,9 +226,12 @@ def _read_and_scan(
     cancelled: Callable[[], bool] | None = None,
     *,
     retain_findings: bool = True,
+    _on_source: Callable[[bool], None] | None = None,
 ) -> bool:
     kind = "minio.object_contents"
     result.source_manifest.request(kind, scope="selected_objects_complete_body_reads")
+    if _on_source is not None:
+        _on_source(True)
     before = result._partial_events
     evidence, finished = SourceRead(), False
     try:
@@ -254,6 +259,8 @@ def _read_and_scan(
             complete=finished and evidence.complete and result._partial_events == before,
             denied=evidence.status in {401, 403},
         )
+        if _on_source is not None:
+            _on_source(False)
 
 
 def _read_object_and_scan(
@@ -682,16 +689,63 @@ def discover_secrets(
     on_finding: Callable[[dict[str, Any]], None] | None = None,
     nested_scheduler: Any | None = None,
     scheduler_key: Any | None = None,
+    include_admin_config: bool = False,
+    cancelled: Callable[[], bool] | None = None,
+    _completed_checkpoint: Any = None,
 ) -> DiscoverResult:
     """Scan candidate objects for secrets, streaming and bounded; large objects are
     read in chunks rather than skipped. `on_finding`, if given, is called with each
     finding as it is discovered (used for real-time output)."""
     budget = budget or Budget()
-    registry = OccurrenceRegistry(source_order=True)
+    registry = (
+        _completed_checkpoint.findings if _completed_checkpoint is not None else OccurrenceRegistry(source_order=True)
+    )
     result = DiscoverResult(findings=registry, candidates=SpoolingRecords())
+    result.source_manifest.declare("minio.admin_configuration")
+    findings_lock = threading.RLock()
+    active_reads: dict[int, tuple[DiscoverResult, bool]] = {}
+
+    def checkpoint_sources(pending: str | None = None) -> None:
+        if _completed_checkpoint is not None:
+            with findings_lock:
+                combined = SourceManifest()
+                combined.merge(result.source_manifest.result())
+                active_bytes = active_objects = 0
+                for local, active in active_reads.values():
+                    rows = local.source_manifest.result()
+                    if active:
+                        for row in rows:
+                            if row["id"] == "minio.object_contents":
+                                row["complete"] = False
+                    combined.merge(rows)
+                    active_bytes += local.bytes_read
+                    active_objects += local.objects_scanned
+                _completed_checkpoint.sources(combined.result(), pending=pending)
+                _completed_checkpoint.progress(
+                    result.partial_reasons, result.bytes_read + active_bytes, result.objects_scanned + active_objects
+                )
+
+    def stopped() -> bool:
+        return bool(
+            (cancelled is not None and cancelled())
+            or (nested_scheduler and getattr(nested_scheduler, "cancelled", False))
+        )
+
+    checkpoint_sources()
+    if include_admin_config:
+        if stopped():
+            result._partial("cancelled")
+            return result
+        if budget.expired():
+            result._partial("timeout")
+            return result
+        from .admin_discovery import scan_admin_config
+
+        if scan_admin_config(client, result, budget, registry, on_finding, stopped, _completed_checkpoint):
+            return result
     result.source_manifest.declare("minio.object_catalog")
     result.source_manifest.request("minio.object_catalog", scope="selected_object_metadata_iterator")
-    findings_lock = threading.Lock()
+    checkpoint_sources("minio.object_catalog")
     obj_iter: Iterator[ObjectInfo] = iter(objects)
     enumerated = 0
 
@@ -700,6 +754,7 @@ def discover_secrets(
             yield from enumerate_candidates()
         finally:
             result.source_manifest.finish("minio.object_catalog", complete=catalog_exhausted[0])
+            checkpoint_sources()
 
     catalog_exhausted = [False]
 
@@ -707,6 +762,8 @@ def discover_secrets(
         nonlocal enumerated
         candidate_index = 0
         while True:
+            if stopped():
+                raise NestedSchedulerCancelled("MinIO discovery cancelled")
             if budget.expired():
                 result._partial("timeout")
                 return
@@ -745,6 +802,11 @@ def discover_secrets(
         index, obj = item
         local = DiscoverResult()
 
+        def source_progress(pending: bool) -> None:
+            with findings_lock:
+                active_reads[id(local)] = (local, pending)
+                checkpoint_sources("minio.object_catalog")
+
         def publish(finding: dict[str, Any]) -> None:
             # Store immediately; the SQL sort key preserves final input order
             # without retaining completed objects behind a slow earlier read.
@@ -766,6 +828,7 @@ def discover_secrets(
                     emitted = on_finding(finding)
                     if emitted is not False:
                         registry.mark_emitted(*identity)
+                checkpoint_sources("minio.object_catalog")
 
         _read_and_scan(
             client,
@@ -774,17 +837,21 @@ def discover_secrets(
             local,
             set(),
             publish,
-            cancelled=(lambda: bool(getattr(nested_scheduler, "cancelled", False))) if nested_scheduler else None,
+            cancelled=stopped,
             retain_findings=False,
+            **({"_on_source": source_progress} if _completed_checkpoint is not None else {}),
         )
         return local
 
     def merge(local: DiscoverResult) -> None:
-        result.source_manifest.merge(local.source_manifest.result())
-        result.objects_scanned += local.objects_scanned
-        result.bytes_read += local.bytes_read
-        for reason in local.partial_reasons:
-            result._partial(reason)
+        with findings_lock:
+            active_reads.pop(id(local), None)
+            result.source_manifest.merge(local.source_manifest.result())
+            result.objects_scanned += local.objects_scanned
+            result.bytes_read += local.bytes_read
+            for reason in local.partial_reasons:
+                result._partial(reason)
+            checkpoint_sources("minio.object_catalog" if not catalog_exhausted[0] else None)
 
     if nested_scheduler is None:
         for item in candidates():

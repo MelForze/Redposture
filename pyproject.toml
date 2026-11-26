@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "redposture"
-version = "6.1.5"
+version = "6.1.6"
 description = "Security toolkit for listener emulation, endpoint discovery/trigger/collect, and Redis/Postgres/MongoDB/Docker/Oracle/ClickHouse/etcd/Docker Registry/Harbor/Nexus/Grafana/Keycloak/Jenkins/GitLab/Kafka/ZooKeeper/Keeper/Elasticsearch/gRPC/MinIO auditing"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -27,6 +27,7 @@ classifiers = [
   "Topic :: System :: Networking",
 ]
 dependencies = [
+  "cryptography>=44.0.0",
   "clickhouse-connect>=0.8.0",
   "clickhouse-driver>=0.2.9",
   "h2>=4.1.0",

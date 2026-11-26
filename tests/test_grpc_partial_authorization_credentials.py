@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+
 import pytest
 
 from redposture_core.modules.grpc import actions
@@ -13,9 +15,16 @@ def result(status):
 
 @pytest.mark.parametrize("required", ["reflection", "health"])
 def test_other_protected_rpc_success_verifies_identity_but_not_requested_permission(monkeypatch, required):
-    monkeypatch.setattr(actions, "_health_check_call", lambda *a, **k: result(0 if required == "reflection" else 7))
+    valid = "Basic " + base64.b64encode(b"limited:limited").decode()
     monkeypatch.setattr(
-        actions, "_reflection_capability_call", lambda *a, **k: result(7 if required == "reflection" else 0)
+        actions,
+        "_health_check_call",
+        lambda *a, **k: result((0 if required == "reflection" else 7) if k["authorization"] == valid else 16),
+    )
+    monkeypatch.setattr(
+        actions,
+        "_reflection_capability_call",
+        lambda *a, **k: result((7 if required == "reflection" else 0) if k["authorization"] == valid else 16),
     )
     candidate = {"type": "basic", "username": "limited", "password": "limited", "source": "provided"}
     ok, matched, evidence = actions._try_credentials(
@@ -37,11 +46,19 @@ def test_keep_searching_for_requested_capability_after_partial_success(monkeypat
     seen = []
     first = {"type": "basic", "username": "limited", "password": "limited", "source": "provided"}
     second = {"type": "basic", "username": "full", "password": "full", "source": "provided"}
-    monkeypatch.setattr(actions, "_health_check_call", lambda *a, **k: result(0))
+    first_header = "Basic " + base64.b64encode(b"limited:limited").decode()
+    second_header = "Basic " + base64.b64encode(b"full:full").decode()
+    monkeypatch.setattr(
+        actions,
+        "_health_check_call",
+        lambda *a, **k: result(0 if k["authorization"] in {first_header, second_header} else 16),
+    )
 
     def reflection(*args, **kwargs):
         seen.append(kwargs["authorization"])
-        return result(7 if len(seen) == 1 else 0)
+        return result(
+            7 if kwargs["authorization"] == first_header else 0 if kwargs["authorization"] == second_header else 16
+        )
 
     monkeypatch.setattr(actions, "_reflection_capability_call", reflection)
     ok, matched, evidence = actions._try_credentials(

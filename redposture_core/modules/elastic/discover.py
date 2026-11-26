@@ -203,6 +203,52 @@ DISCOVER_WORKERS = 8
 
 _BLOB_TYPES = {"text", "keyword", "wildcard", "match_only_text", "flattened"}
 
+_CONFIGURATION_APIS = (
+    ("cluster_settings", "/_cluster/settings?flat_settings=false&include_defaults=false"),
+    ("node_settings", "/_nodes/settings?flat_settings=false"),
+    ("index_templates", "/_index_template"),
+    ("component_templates", "/_component_template"),
+    ("legacy_templates", "/_template"),
+    ("ingest_pipelines", "/_ingest/pipeline"),
+    ("snapshot_repositories", "/_snapshot"),
+    ("stored_scripts", "/_cluster/state/metadata?filter_path=metadata.stored_scripts"),
+)
+_LIFECYCLE_CONFIGURATION_APIS = (
+    ("lifecycle_policies", "/_ilm/policy"),
+    ("snapshot_lifecycle_policies", "/_slm/policy"),
+)
+_SECURITY_CONFIGURATION_APIS = (
+    ("security_users", "/_security/user", "/_plugins/_security/api/internalusers"),
+    ("security_roles", "/_security/role", "/_plugins/_security/api/roles"),
+    ("security_role_mappings", "/_security/role_mapping", "/_plugins/_security/api/rolesmapping"),
+)
+_NAMED_CONFIGURATION_MAPS = {
+    "ingest_pipelines",
+    "legacy_templates",
+    "snapshot_repositories",
+    "lifecycle_policies",
+    "snapshot_lifecycle_policies",
+    "security_users",
+    "security_roles",
+    "security_role_mappings",
+}
+
+
+def _configuration_api_routes(vendor: str) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    routes: list[tuple[str, tuple[str, ...]]] = [(name, (path,)) for name, path in _CONFIGURATION_APIS]
+    if vendor != "opensearch":
+        routes.extend((name, (path,)) for name, path in _LIFECYCLE_CONFIGURATION_APIS)
+    for name, elastic_path, opensearch_path in _SECURITY_CONFIGURATION_APIS:
+        paths = (
+            (opensearch_path,)
+            if vendor == "opensearch"
+            else (elastic_path,)
+            if vendor == "elasticsearch"
+            else (elastic_path, opensearch_path)
+        )
+        routes.append((name, paths))
+    return tuple(routes)
+
 
 @dataclass(frozen=True)
 class DiscoverRequest:
@@ -1957,6 +2003,7 @@ class DiscoverEngine:
         self.vendor = vendor.strip().lower()
         if self.vendor not in {"elasticsearch", "opensearch"}:
             self.vendor = "compatible"
+        self._configuration_routes = _configuration_api_routes(self.vendor)
         self.options = options or DiscoverOptions()
         self.monotonic = monotonic
         self.nested_scheduler = nested_scheduler
@@ -1984,11 +2031,19 @@ class DiscoverEngine:
                     "component_templates",
                     "legacy_templates",
                     "ingest_pipelines",
+                    "index_aliases",
+                    "snapshot_repositories",
+                    "stored_scripts",
+                    "security_users",
+                    "security_roles",
+                    "security_role_mappings",
+                    *([name for name, _path in _LIFECYCLE_CONFIGURATION_APIS] if self.vendor != "opensearch" else []),
                 ],
             },
             limitations=[
                 "secure keystore settings are not readable through the API",
-                "closed indices, snapshots, Watcher, connectors, Alerting, Notifications and stored scripts are not scanned",
+                "closed indices, snapshot contents, Watcher, connectors, Alerting and Notifications are not scanned",
+                "file-based users and role mappings, hidden security resources and server-redacted values may not be returned by APIs",
                 "FLS/DLS and current authorization can hide documents or fields",
             ],
         )
@@ -2010,9 +2065,17 @@ class DiscoverEngine:
             "component_templates",
             "legacy_templates",
             "ingest_pipelines",
+            "index_aliases",
+            "snapshot_repositories",
+            "stored_scripts",
+            "security_users",
+            "security_roles",
+            "security_role_mappings",
             "document_streams",
         ):
             self.source_manifest.declare("elastic." + source)
+        for source, _path in _LIFECYCLE_CONFIGURATION_APIS:
+            self.source_manifest.declare("elastic." + source, implemented=self.vendor != "opensearch")
 
     @contextmanager
     def _source_scope(self, name: str) -> Iterator[None]:
@@ -2532,12 +2595,42 @@ class DiscoverEngine:
                 response, parsed = legacy_response, legacy_parsed
             valid = response.status == 200 and isinstance(parsed, Mapping)
             if valid:
+                selected = set(batch)
+                returned: set[str] = set()
+                malformed: set[str] = set()
                 for key, value in parsed.items():
-                    merged[str(key)] = value
-                returned = {str(key) for key in parsed if str(key) in set(batch)}
+                    index = str(key)
+                    if index not in selected:
+                        continue
+                    if not isinstance(value, Mapping):
+                        malformed.add(index)
+                        continue
+                    merged[index] = value
+                    returned.add(index)
+                if response.error:
+                    self._set_surface_failure(surface_name, response, parsed, attempted=0)
+                    self.coverage.mark_truncated(f"{surface_name}:response_error")
+                    return
                 if not response.truncated:
                     scanned.update(returned)
-                    missing = [index for index in batch if index not in returned]
+                    if malformed:
+                        reason = (
+                            f"invalid {surface_name} configuration object {sorted(malformed)[0]!r}: expected an object"
+                        )
+                        if surface.status == "complete":
+                            surface.status = "partial"
+                        if surface.error_detail is None:
+                            surface.error = reason
+                            surface.error_detail = {
+                                "status": response.status,
+                                "type": "invalid_index_resource",
+                                "reason": reason,
+                                "first_invalid_object": sorted(malformed)[0],
+                            }
+                        surface.error_detail["invalid_objects"] = int(
+                            surface.error_detail.get("invalid_objects") or 0
+                        ) + len(malformed)
+                    missing = [index for index in batch if index not in returned and index not in malformed]
                     if not missing:
                         return
                     if len(missing) > 1:
@@ -2579,17 +2672,27 @@ class DiscoverEngine:
             surface.status = "partial"
         return merged
 
-    def _scan_remote_surface(self, name: str, path: str) -> None:
+    def _scan_remote_surface(self, name: str, path: str, *, fallback_paths: Sequence[str] = ()) -> None:
         with self._source_scope(name):
-            self._read_remote_surface(name, path)
+            self._read_remote_surface(name, path, fallback_paths=fallback_paths)
 
-    def _read_remote_surface(self, name: str, path: str) -> None:
+    def _read_remote_surface(self, name: str, path: str, *, fallback_paths: Sequence[str] = ()) -> None:
         surface = self.coverage.surfaces.setdefault(name, SurfaceCoverage())
-        response, parsed = self._request("GET", path)
+        for offset, selected_path in enumerate((path, *fallback_paths)):
+            response, parsed = self._request("GET", selected_path)
+            if (
+                offset == len(fallback_paths)
+                or response.status not in {404, 405, 501}
+                or response.error
+                or response.truncated
+            ):
+                break
+        path = selected_path
         if (
             name == "ingest_pipelines"
             and self.vendor == "opensearch"
             and response.status == 404
+            and not response.error
             and not response.truncated
             and parsed == {}
         ):
@@ -2603,34 +2706,110 @@ class DiscoverEngine:
         if response.status != 200 or not isinstance(parsed, (Mapping, list)):
             self._set_surface_failure(name, response, parsed)
             return
+        if response.error:
+            self._set_surface_failure(name, response, parsed, attempted=0)
+
+        def incomplete(reason: str, *, kind: str = "invalid_configuration", **details: Any) -> None:
+            if surface.status == "complete":
+                surface.status = "partial"
+            if surface.error:
+                surface.error = f"{surface.error}; {reason}"
+            else:
+                surface.error = reason
+            if surface.error_detail is None:
+                surface.error_detail = {"status": response.status, "type": kind, "reason": reason}
+            surface.error_detail.update(details)
+
+        object_rows = _NAMED_CONFIGURATION_MAPS | {
+            "stored_scripts",
+            "node_settings",
+            "index_templates",
+            "component_templates",
+        }
+        if name in object_rows | {"cluster_settings"} and not isinstance(parsed, Mapping):
+            surface.objects_attempted += 1
+            incomplete(f"invalid {name} configuration collection: expected an object")
+            return
         if response.truncated:
-            surface.status = "partial"
+            if surface.status == "complete":
+                surface.status = "partial"
             self.coverage.mark_truncated(f"{name}:response_size_cap")
-        objects: list[tuple[str, Any]] = []
-        if name in {"ingest_pipelines", "legacy_templates"} and isinstance(parsed, Mapping):
-            objects = [(str(object_name), value) for object_name, value in parsed.items()]
+        objects: Iterable[tuple[str, Any]] = ()
+        empty_payload: Any = parsed
+        if name in _NAMED_CONFIGURATION_MAPS and isinstance(parsed, Mapping):
+            objects = ((str(object_name), value) for object_name, value in parsed.items())
+        elif name == "stored_scripts" and isinstance(parsed, Mapping):
+            metadata = parsed.get("metadata", {})
+            scripts = metadata.get("stored_scripts", {}) if isinstance(metadata, Mapping) else None
+            if not isinstance(scripts, Mapping):
+                surface.objects_attempted += 1
+                incomplete("stored scripts response contains invalid metadata.stored_scripts")
+                return
+            objects = ((str(object_name), value) for object_name, value in scripts.items())
+            empty_payload = {}
         elif name == "node_settings" and isinstance(parsed, Mapping):
+            statistics = parsed.get("_nodes")
+            failed = statistics.get("failed") if isinstance(statistics, Mapping) else None
+            if "_nodes" in parsed and not isinstance(statistics, Mapping):
+                incomplete("node settings response contains invalid _nodes statistics")
+            elif isinstance(statistics, Mapping) and "failed" in statistics and (type(failed) is not int or failed < 0):
+                incomplete("node settings _nodes.failed must be a non-negative integer")
+            elif type(failed) is int and failed > 0:
+                incomplete(
+                    f"{failed} node settings response(s) failed",
+                    kind="failed_nodes",
+                    failures=statistics.get("failures", []) if isinstance(statistics, Mapping) else [],
+                )
+                self.coverage.mark_truncated("node_settings:failed_nodes")
             nodes = parsed.get("nodes")
             if isinstance(nodes, Mapping):
-                objects = [(str(node_id), value) for node_id, value in nodes.items()]
+                objects = ((str(node_id), value) for node_id, value in nodes.items())
+            elif "nodes" in parsed:
+                surface.objects_attempted += 1
+                incomplete("node settings response contains invalid nodes collection")
+                return
         elif name in {"index_templates", "component_templates"} and isinstance(parsed, Mapping):
             collection_name = name
             collection = parsed.get(collection_name)
             if isinstance(collection, list):
-                for offset, item in enumerate(collection):
-                    if not isinstance(item, Mapping):
-                        continue
-                    object_name = str(item.get("name") or f"{collection_name}/{offset}")
-                    objects.append((object_name, item))
-        if not objects:
-            objects = [(path.split("?", 1)[0], parsed)]
+                objects = (
+                    (
+                        str(item.get("name") or f"{collection_name}/{offset}")
+                        if isinstance(item, Mapping)
+                        else f"{collection_name}/{offset}",
+                        item,
+                    )
+                    for offset, item in enumerate(collection)
+                )
+            elif collection_name in parsed:
+                surface.objects_attempted += 1
+                incomplete(f"invalid {name} configuration collection: expected an array")
+                return
+        had_objects = False
+        invalid_objects = 0
         for object_name, value in objects:
+            had_objects = True
+            if self.budget.stopped:
+                break
+            if name in object_rows and not isinstance(value, Mapping):
+                surface.objects_attempted += 1
+                invalid_objects += 1
+                if invalid_objects == 1:
+                    incomplete(
+                        f"invalid {name} configuration object {object_name!r}: expected an object",
+                        first_invalid_object=object_name,
+                    )
+                assert surface.error_detail is not None
+                surface.error_detail["invalid_objects"] = invalid_objects
+                continue
             self._scan_configuration(
                 name,
                 value,
                 object_name=object_name,
                 source_kind=name,
             )
+        if not had_objects and not self.budget.stopped:
+            self._scan_configuration(name, empty_payload, object_name=path.split("?", 1)[0], source_kind=name)
 
     @staticmethod
     def _total_hits(hits: Mapping[str, Any]) -> tuple[int, str]:
@@ -3479,17 +3658,32 @@ class DiscoverEngine:
                 count_object=False,
             )
 
-        for name, path in (
-            ("cluster_settings", "/_cluster/settings?flat_settings=false&include_defaults=false"),
-            ("node_settings", "/_nodes/settings?flat_settings=false"),
-            ("index_templates", "/_index_template"),
-            ("component_templates", "/_component_template"),
-            ("legacy_templates", "/_template"),
-            ("ingest_pipelines", "/_ingest/pipeline"),
-        ):
+        if open_indices and not self.budget.stopped:
+            with self._source_scope("index_aliases"):
+                aliases = self._read_index_resource(
+                    open_indices,
+                    suffix="_alias?expand_wildcards=open,hidden",
+                    surface_name="index_aliases",
+                    legacy_suffix="_alias",
+                )
+                selected_indices = set(open_indices)
+                for index, value in aliases.items():
+                    if self.budget.stopped:
+                        break
+                    if index in selected_indices:
+                        self._scan_configuration(
+                            "index_aliases",
+                            value,
+                            object_name=f"{index}/_alias",
+                            source_kind="index_aliases",
+                            index=index,
+                            count_object=False,
+                        )
+
+        for name, paths in self._configuration_routes:
             if self.budget.stopped:
                 break
-            self._scan_remote_surface(name, path)
+            self._scan_remote_surface(name, paths[0], fallback_paths=paths[1:])
 
         mapped_fields = extract_mapping_fields(mappings)
         fields_by_index: dict[str, list[MappedField]] = {index: [] for index in open_indices}

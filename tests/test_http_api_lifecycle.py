@@ -401,7 +401,15 @@ def test_consul_token_auth_replays_detection_and_runs_no_action_twice(
         nonlocal probes
         probes += 1
         path = str(_args[3])
-        payload = b'["127.0.0.1:8300"]' if path == "/v1/status/peers" else b'"127.0.0.1:8300"'
+        if path == "/v1/status/peers":
+            payload = b'["127.0.0.1:8300"]'
+        elif path == "/v1/agent/members":
+            payload = (
+                b'[{"Name":"node-1","Addr":"127.0.0.1","Port":8301,"Status":1,'
+                b'"Tags":{"role":"consul","dc":"dc1","build":"1.18.0"}}]'
+            )
+        else:
+            payload = b'"127.0.0.1:8300"'
         return 200, payload, {}, None, False, False
 
     def fake_scope(*_args, headers=None, **_kwargs):
@@ -414,7 +422,7 @@ def test_consul_token_auth_replays_detection_and_runs_no_action_twice(
         self_requests.append((path, headers))
         ok = headers == {"X-Consul-Token": "valid"}
         if path == "/v1/acl/token/self":
-            payload = {"AccessorID": "accessor-valid", "Description": "test token", "Local": False}
+            payload = {"AccessorID": "accessor-valid", "SecretID": "valid", "Description": "test token", "Local": False}
             return (200 if ok else 403), payload if ok else {}, None, False, False
         payload = {
             "Config": {"Version": "1.18.0"},
@@ -428,7 +436,9 @@ def test_consul_token_auth_replays_detection_and_runs_no_action_twice(
     args = parse_args(["consul", "-t", "127.0.0.1", "--port", "8500", "--token", "valid", "--format", "json"])
     result = _run(consul, "consul", args)
 
-    assert probes == 2
+    # Leader and peers are shared with Nomad, so the confirmed lifecycle also
+    # requires one Consul-specific members response. Auth/data reuse that proof.
+    assert probes == 3
     assert matrix_headers == [None, None, None, {"X-Consul-Token": "valid"}] * 1 + [
         {"X-Consul-Token": "valid"},
         {"X-Consul-Token": "valid"},

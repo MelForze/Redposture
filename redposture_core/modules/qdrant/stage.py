@@ -100,6 +100,15 @@ def build_qdrant_spec(args: Any) -> ModuleAuditSpec:
             api_prefixes=("/collections", "/service/info"),
         ):
             result = actions.collect_qdrant_data(ctx, record, options)
+        if (
+            bool(getattr(ctx.args, "discover", False))
+            and getattr(ctx.args, "output_format", "txt") == "txt"
+            and not ctx.cancelled()
+        ):
+            from .discovery_output import write_views
+
+            result["_stream_lines_file"] = write_views(result, debug=bool(getattr(ctx.args, "debug", False)))
+            result["_qdrant_views_streamed"] = True
         return AuditRecord.from_mapping(result, module="qdrant", service="qdrant")
 
     spec = ModuleAuditSpec(
@@ -128,6 +137,20 @@ def build_qdrant_spec(args: Any) -> ModuleAuditSpec:
         keep_anonymous_open_no_auth=True,
     )
 
+    if bool(getattr(args, "discover", False)) and use_lifecycle_hooks:
+        from . import completed_discovery
+
+        spec = replace(
+            spec,
+            preserve_completed_frontier=True,
+            materialize_completed_data_checkpoint=completed_discovery.materialize_checkpoint,
+            close_completed_data_checkpoint=completed_discovery.close_checkpoint,
+            structured_output_redact_fields=(
+                *spec.structured_output_redact_fields,
+                completed_discovery.PRIVATE_CONTEXT,
+            ),
+        )
+
     return with_async_io_detection(
         spec,
         actions,
@@ -135,7 +158,26 @@ def build_qdrant_spec(args: Any) -> ModuleAuditSpec:
         options=options,
         api_prefixes=("/collections", "/service/info"),
         activate_name="_activate_qdrant_transport",
+        read_http_override=_read_discovery_detect if bool(getattr(args, "discover", False)) else None,
     )
+
+
+async def _read_discovery_detect(ctx: Any, step: Any, http: Any) -> Any:
+    from ...detection_io import read_http
+
+    state = ctx.lifecycle_state
+    parsed = urllib.parse.urlsplit(step.url)
+    owned_catalogue = (
+        isinstance(state, actions.QdrantLifecycleState)
+        and state.discover_enabled
+        and not state.closed
+        and step.pool is state.http
+        and step.method.upper() == "GET"
+        and parsed.path.rstrip("/").endswith("/collections")
+        and parsed.hostname == state.host
+        and (parsed.port or (443 if parsed.scheme == "https" else 80)) == state.port
+    )
+    return await read_http(step, http, preserve_truncated=owned_catalogue)
 
 
 def run_qdrant_stage(args: Any, logger: Any) -> int:

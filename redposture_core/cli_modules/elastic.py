@@ -125,6 +125,18 @@ def configure_elastic_parser(
         action="store_true",
         help="Audit accessible indices and configurations for potential secret leaks.",
     )
+    actions.add_argument(
+        "--show-capabilities",
+        action="store_true",
+        help="Measure access in the requested context, including owned write/delete probes with cleanup.",
+    )
+    actions.add_argument(
+        "--endpoint",
+        default=None,
+        metavar="/API/path",
+        help="Use only this origin-relative API response for --discover or --dump.",
+    )
+    actions.add_argument("--dump", action="store_true", help="Print the complete --endpoint API response body.")
     add_discovery_budget_flags(actions)
 
 

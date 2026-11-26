@@ -101,6 +101,8 @@ def server(
                     )
                 elif path == "/v1/jobs":
                     self.send(200, [{"ID": "reporting", "Namespace": "default"}])
+                elif path == "/v1/vars":
+                    self.send(200, [])
                 elif path == "/v1/job/reporting":
                     self.send(200, {"ID": "reporting", "TaskGroups": [{"Tasks": [{"Env": {"PASSWORD": SECRET}}]}]})
                 elif path == "/v1/nodes":

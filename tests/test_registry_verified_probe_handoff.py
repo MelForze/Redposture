@@ -45,13 +45,16 @@ def restore_transport():
 
 
 @pytest.mark.parametrize("product,token", [("docker-registry", None), ("gitlab", "qa-token")])
-def test_verified_base_response_is_the_same_object_saved_for_data_with_one_get(monkeypatch, product, token):
+def test_verified_base_response_is_saved_without_repeating_the_candidate_get(monkeypatch, product, token):
     ctx = context(token=token)
     replies = []
+    controls = []
 
     def request(host, port, method, path, timeout, *, headers):
         assert (host, port, method, path, timeout) == (ctx.host, 5443, "GET", "/v2/", 1)
-        assert headers == actions._auth_headers(ctx.credential.username, ctx.credential.password, token)
+        if headers != actions._auth_headers(ctx.credential.username, ctx.credential.password, token):
+            controls.append(headers)
+            return 401, b"", {"docker-distribution-api-version": "registry/2.0"}, None
         reply = (
             200,
             f'{{"response":{len(replies)}}}'.encode(),
@@ -67,6 +70,7 @@ def test_verified_base_response_is_the_same_object_saved_for_data_with_one_get(m
     key = (ctx.credential.username, ctx.credential.password, token, "provided")
     assert ctx.lifecycle_state.credential_probes[key] is replies[0]
     assert len(replies) == 1
+    assert len(controls) == (1 if product == "docker-registry" else 0)
 
 
 @pytest.mark.parametrize(
@@ -105,6 +109,10 @@ def test_handoff_is_target_and_credential_local_not_a_global_response_cache(monk
 
     def request(host, *args, **kwargs):
         calls.append((host, kwargs["headers"]["Authorization"]))
+        if kwargs["headers"] not in [
+            actions._auth_headers("reader", password, None) for password in ("first-pass", "second-pass")
+        ]:
+            return 401, b"", {"docker-distribution-api-version": "registry/2.0"}, None
         return 200, host.encode(), {"docker-distribution-api-version": "registry/2.0"}, None
 
     monkeypatch.setattr(actions, "_http_request", request)
@@ -116,13 +124,21 @@ def test_handoff_is_target_and_credential_local_not_a_global_response_cache(monk
             key = ("reader", password, None, "provided")
             assert ctx.lifecycle_state.credential_probes[key][1] == host.encode()
         assert len(ctx.lifecycle_state.credential_probes) == 2
-    assert len(calls) == 4 and len(set(calls)) == 4
+    assert len(calls) == 8 and len(set(calls)) == 8
 
 
 def test_data_receives_verified_response_without_repeating_the_identity_probe(monkeypatch):
     ctx = context()
     probe = (200, b"{}", {"docker-distribution-api-version": "registry/2.0"}, None)
-    monkeypatch.setattr(actions, "_http_request", lambda *a, **k: probe)
+    monkeypatch.setattr(
+        actions,
+        "_http_request",
+        lambda *a, **k: (
+            probe
+            if k.get("headers") == actions._auth_headers("reader", "correct", None)
+            else (401, b"", {"docker-distribution-api-version": "registry/2.0"}, None)
+        ),
+    )
     authenticated = actions.authenticate_registry(ctx, detected(), {"product": "docker-registry"})
     monkeypatch.setattr(actions, "_http_request", lambda *a, **k: pytest.fail("repeated identity GET"))
     seen = []
@@ -166,7 +182,7 @@ def test_vendor_identity_does_not_replace_the_separate_registry_access_check(mon
     def request(host, port, method, path, timeout, *, headers=None):
         calls.append(path)
         if path == identity:
-            if not headers:
+            if headers != actions._auth_headers("reader", "correct", None):
                 return 401, b"", {}, None
             payload = {"username": "reader", "user_id": 7} if product == "harbor" else [{"userId": "reader"}]
             return 200, json.dumps(payload).encode(), {}, None
@@ -203,6 +219,7 @@ def test_reauth_same_identity_performs_a_new_check_instead_of_reading_a_stale_ca
     responses = iter(
         [
             (200, b"{}", {"docker-distribution-api-version": "registry/2.0"}, None),
+            (401, b"", {"docker-distribution-api-version": "registry/2.0"}, None),
             (401, b"", {"docker-distribution-api-version": "registry/2.0"}, None),
         ]
     )

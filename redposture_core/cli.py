@@ -205,7 +205,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             with _termination_signal_context():
                 try:
-                    with proxy_socket_context(proxy_cfg), custom_http_headers(getattr(args, "http_headers", None)):
+                    with proxy_socket_context(proxy_cfg), custom_http_headers(None):
                         return _run_command(args, logger)
                 except KeyboardInterrupt:
                     # F1 fix: without this the interpreter dumps a full traceback on

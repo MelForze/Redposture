@@ -23,6 +23,7 @@ from redposture_core.modules.clickhouse.discover.engine import _initial_finding,
 from redposture_core.modules.clickhouse.discover.models import ScanChunk
 from redposture_core.modules.clickhouse.discover.reader import _estimate_bytes, read_chunk
 from redposture_core.stage_runtime import AuditCommandPlan, AuditCommandRunner, AuditRecord, ModuleAuditSpec
+from tests.clickhouse_configuration_helpers import returned_configuration_response
 
 
 def _text(value: Any) -> str:
@@ -244,6 +245,9 @@ def test_clickhouse_partial_local_scan_is_not_a_completed_resume_chunk(
     from redposture_core.modules.clickhouse.discover import engine
 
     def inventory(query):
+        configuration = returned_configuration_response(query)
+        if configuration is not None:
+            return configuration
         if "FROM system.tables" in query:
             return [["app", "events", "Memory", "", "", "", 1, 100]], None
         if "FROM system.columns" in query:

@@ -5,6 +5,7 @@ from typing import Any
 
 from ...audit_config import AuditConfig
 from ...audit_models import AuditRecord
+from ...clients.http_api import http_target_context
 from ...console import Console
 from ...stage_runtime import run_basic_host_audit
 from ..execution_api import finish, run_os_shell
@@ -24,7 +25,10 @@ def build_jupyter_spec(args: Any) -> Any:
         def _execute(current_ctx: Any, prior: dict[str, Any], _state: Any) -> dict[str, Any]:
             return {"execution": execution.execute(current_ctx, prior)}
 
-        return probe_execution(ctx, record, None, _execute, stateful=False)
+        with http_target_context(
+            ctx.target, route_state=ctx.lifecycle_state, api_prefixes=("/api", "/login", "/lab", "/tree")
+        ):
+            return probe_execution(ctx, record, None, _execute, stateful=False, timeout=float(ctx.args.execute_timeout))
 
     spec = replace(spec, rce_probe=_rce_probe)
     if bool(getattr(args, "os_shell", False)) and spec.data is not None:

@@ -265,6 +265,7 @@ def _scan_text_chunks(
     deadline: float | None = None,
     *,
     field_name: str | None = None,
+    _xml: bool = True,
 ) -> tuple[list[Any], bool]:
     matches = SpoolingSecretMatches()
     covered = True
@@ -320,7 +321,7 @@ def _scan_text_chunks(
             matches.extend(found)
             covered &= complete
 
-    scanner = DiscoveryTextStream(emit, incomplete, portion=portion_bytes)
+    scanner = DiscoveryTextStream(emit, incomplete, portion=portion_bytes, _xml=_xml)
     try:
         for chunk in chunks:
             if deadline is not None and time.monotonic() >= deadline:
@@ -335,6 +336,92 @@ def _scan_text_chunks(
     finally:
         scanner.close()
     return matches, covered
+
+
+def _scan_completed_text(
+    value: str | DiskBackedText,
+    path: Text,
+    portion_bytes: int,
+    deadline: float | None,
+    field_name: str | None,
+) -> tuple[list[Any], int, bool]:
+    """Inspect a proven text scalar without declaring an inferred format broken.
+
+    SQL readers have already confirmed the end of this value. A JSON/XML
+    example inside it need not itself be a complete document. Valid embedded
+    documents still use the normal parser; only speculative syntax failures
+    retry as text. Storage failures and deadlines remain incomplete.
+    """
+    if deadline is not None and time.monotonic() >= deadline:
+        expired = SpoolingSecretMatches()
+        expired.incomplete_reason = "discover_time"
+        return expired, 0, False
+    if isinstance(value, str) and len(value) < 65536 and not _small_encoded_blob(value):
+        return _scan_portioned_value(value, path, portion_bytes, _deadline=deadline, _field_name=field_name)
+    owned = not isinstance(value, DiskBackedText)
+    disk = DiskBackedText() if owned else value
+    assert isinstance(disk, DiskBackedText)
+    matches: list[Any] = []
+    try:
+        if owned:
+            assert isinstance(value, str)
+            for offset in range(0, len(value), 65536):
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("discover_time")
+                disk.append_text(value[offset : offset + 65536])
+            disk.finish()
+        if field_name is not None and is_secret_field_name(field_name):
+            from .discovery_confirmation import confirm_disk_field
+
+            confirmed = confirm_disk_field(disk, field_name=field_name, deadline=deadline)
+            if confirmed is not None:
+                from .discovery_rules import classify_field_name
+
+                # The SQL binding names this entire scalar. An inner JSON/XML
+                # candidate must not replace a strongly named opaque password.
+                retained_value = disk if classify_field_name(field_name) == "strong" else confirmed.value
+                detector = _key_detector(field_name)
+                matches = [
+                    SecretMatch(
+                        detector,
+                        "high" if confirmed.score >= 75 else "medium" if confirmed.score >= 60 else "low",
+                        path,
+                        retained_value,
+                        confirmed.detectors,
+                        () if detector == "password" else ("secret",),
+                    )
+                ]
+                return matches, disk.byte_length, deadline is None or time.monotonic() < deadline
+        matches, size, covered = _scan_portioned_value(
+            disk, path, portion_bytes, _deadline=deadline, _field_name=field_name
+        )
+        if not covered and getattr(matches, "incomplete_reason", None) in {
+            "invalid_json",
+            "unterminated_xml_tag",
+            "unterminated_xml_secret",
+            "mixed_xml_secret_value",
+            "invalid_xml_secret_end",
+        }:
+            # Reinspect all bytes; never publish truncated XML/JSON captures
+            # merely by erasing the parser's incomplete status.
+            fallback, covered = _scan_text_chunks(
+                disk.iter_text_chunks(), str(path), portion_bytes, deadline=deadline, field_name=field_name, _xml=False
+            )
+            # The first parser may have emitted completed elements before an
+            # unrelated example/tag failed. Keep them; the plain-text fallback
+            # cannot reconstruct every long structured value.
+            retained = SpoolingSecretMatches(matches)
+            retained.extend(fallback)
+            retained.incomplete_reason = getattr(fallback, "incomplete_reason", None)
+            matches = retained
+        return matches, size, covered
+    except (OSError, TimeoutError) as exc:
+        failed = SpoolingSecretMatches(matches)
+        failed.incomplete_reason = "discover_time" if isinstance(exc, TimeoutError) else "storage_failure"
+        return failed, disk.byte_length, False
+    finally:
+        if owned and not matches:
+            disk.close()
 
 
 def _scan_disk_mapping_key(
@@ -496,6 +583,7 @@ def _scan_portioned_value(
     _decode_depth: int = 0,
     _deadline: float | None = None,
     _field_name: str | None = None,
+    _completed_text: bool = False,
 ) -> tuple[list[Any], int, bool]:
     """Scan a materialized record without treating its size as a total quota.
 
@@ -518,7 +606,13 @@ def _scan_portioned_value(
         )
     if isinstance(path, DiskBackedText):
         nested, size, covered = _scan_portioned_value(
-            value, "$", portion_bytes, _decode_depth=_decode_depth, _deadline=_deadline, _field_name=_field_name
+            value,
+            "$",
+            portion_bytes,
+            _decode_depth=_decode_depth,
+            _deadline=_deadline,
+            _field_name=_field_name,
+            _completed_text=_completed_text,
         )
         matches = SpoolingSecretMatches()
         for match in nested:
@@ -538,6 +632,8 @@ def _scan_portioned_value(
             )
         matches.incomplete_reason = getattr(nested, "incomplete_reason", None)
         return matches, size, covered
+    if _completed_text and isinstance(value, (str, DiskBackedText)):
+        return _scan_completed_text(value, path, portion_bytes, _deadline, _field_name)
     if isinstance(value, SecretMatch):
         size = value.value.byte_length if isinstance(value.value, DiskBackedText) else len(value.value.encode("utf-8"))
         if value.detector == "certificate":

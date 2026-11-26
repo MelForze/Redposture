@@ -17,8 +17,21 @@ from redposture_core.stage_runtime import AuditCredentialRun, AuditHookContext, 
 from tests.test_stage_etcd import _etcd_args
 
 
-@pytest.mark.parametrize("case", ["v2", "v3", "auth", "negative"])
-def test_readonly_detect_record_and_exact_requests_match(monkeypatch, case):
+@pytest.mark.parametrize(
+    ("case", "auth_required", "key_count", "error"),
+    [
+        ("v2", False, 1, None),
+        ("v3", False, 4, None),
+        ("auth", True, None, None),
+        ("negative", None, None, None),
+        ("range_html", None, None, "invalid JSON"),
+        ("range_empty_object", None, None, "missing range evidence"),
+        ("range_unrelated_json", None, None, "missing range evidence"),
+        ("range_invalid_count", None, None, "invalid count"),
+        ("range_empty", False, 0, None),
+    ],
+)
+def test_readonly_detect_record_and_exact_requests_match(monkeypatch, case, auth_required, key_count, error):
     calls = []
 
     def response(method, url, headers, body):
@@ -38,9 +51,17 @@ def test_readonly_detect_record_and_exact_requests_match(monkeypatch, case):
             if path == "/v2/keys" and case == "v2":
                 code, data = 200, {"action": "get", "node": {"dir": True, "nodes": [{"key": "/qa", "value": "yes"}]}}
             if path.endswith("/auth/status"):
-                code, data = 200, {"enabled": case == "auth"}
+                code, data = (503, {}) if case.startswith("range_") else (200, {"enabled": case == "auth"})
             if path.endswith("/kv/range"):
-                code, data = 200, {"count": "4"}
+                if case == "range_html":
+                    return HttpResponse(200, b"<html>proxy page</html>", {}, request_url=url, final_url=url)
+                code = 200
+                data = {
+                    "range_empty_object": {},
+                    "range_unrelated_json": {"status": "ok"},
+                    "range_invalid_count": {"count": []},
+                    "range_empty": {"header": {"revision": "1"}},
+                }.get(case, {"count": "4"})
         return HttpResponse(code, json.dumps(data).encode(), {}, request_url=url, final_url=url)
 
     monkeypatch.setattr(
@@ -89,4 +110,11 @@ def test_readonly_detect_record_and_exact_requests_match(monkeypatch, case):
     assert got == expected
     assert calls == expected_calls
     assert got["is_etcd"] is (case != "negative")
+    assert got["auth_required"] is auth_required
+    assert got["key_count"] == key_count
+    if error is not None:
+        assert got["status"] == "unknown_auth"
+        assert got["api_auth_required"]["v3"] is None
+        assert got["api_has_access"]["v3"] is None
+        assert error in got["error"]
     assert all("auth/authenticate" not in call[1] for call in calls)

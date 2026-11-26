@@ -8,7 +8,7 @@ from typing import Any
 
 from ...clients.http_api import http_response_requires_https
 from ...detection_steps import DetectionRequests, run_requests
-from ...storage_discovery import DiscoveryCollector
+from ...scheduler import NestedSchedulerCancelled
 from ..token_api import ReadBudget, access, bases, json_value, request
 from .types import DetectionStatus
 
@@ -166,7 +166,12 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
     base = prior["api_endpoint"]
     budget = ReadBudget(ctx.args, started_at=getattr(ctx, "discovery_started_at", None))
     discover = bool(getattr(ctx.args, "discover", False))
-    collector = DiscoveryCollector("yarn", ctx, prior) if discover else None
+    if discover:
+        from .completed_discovery import build_collector
+
+        collector = build_collector(ctx, prior)
+    else:
+        collector = None
     requested: list[str] = []
     states: list[str] = []
     for name, path in (
@@ -283,8 +288,50 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
         if collector is not None:
             if result["app_discovery_partial"]:
                 collector.partial("yarn/apps", budget.reason or "incomplete")
+            # Preserve the application phase's own completion before the
+            # independent instrumentation-configuration source is attempted.
+            result["app_discovery_partial"] |= collector.partial_events > 0
+            from .discover_conf import discover_configuration
+
+            checkpoint_inventory = getattr(collector, "checkpoint_inventory", None)
+            if callable(checkpoint_inventory):
+                inventory_snapshot = {**result, "inventory_requested": list(requested)}
+                inventory_snapshot["inventory_status"] = (
+                    "complete"
+                    if states
+                    and all(state == "allowed" for state in states)
+                    and not budget.partial
+                    and not any(result.get(name + "_partial") for name in requested)
+                    else "partial"
+                    if "allowed" in states
+                    else "unavailable"
+                    if states
+                    else "not_requested"
+                )
+                checkpoint_inventory(inventory_snapshot)
+            try:
+                discover_configuration(ctx, prior, collector, budget)
+            except NestedSchedulerCancelled as exc:
+                manifest = collector.source_manifest
+                completed = bool(collector.findings) or bool(
+                    manifest is not None and any(row["read"] > 0 for row in manifest.result())
+                )
+                if not completed:
+                    raise
+                collector.partial("yarn/configuration", "cancelled")
+                checkpoint_cancelled = getattr(collector, "checkpoint_cancelled", None)
+                if callable(checkpoint_cancelled):
+                    checkpoint_cancelled(result)
+                result.update(
+                    partial=True,
+                    cancelled=True,
+                    error=str(exc) or type(exc).__name__,
+                    content_discovery=collector.result(),
+                    inventory_requested=requested,
+                    inventory_status="partial",
+                )
+                return result
             result["content_discovery"] = collector.result()
-            result["app_discovery_partial"] |= result["content_discovery"]["status"] != "complete"
         if budget.reason is not None:
             result["discovery_budget_reason"] = budget.reason
     result["inventory_requested"] = requested

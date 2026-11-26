@@ -93,7 +93,7 @@ class ElasticModel:
 
     def _denial(self, status: int, route: str) -> bytes:
         reason = (
-            "missing or invalid authentication credentials for REST request [" + route + "]"
+            "unable to authenticate with provided credentials for REST request [" + route + "]"
             if status == 401
             else "action is unauthorized for user with restricted role"
         )
@@ -316,8 +316,11 @@ class ElasticWireLedger(HttpPairWireLedger):
         self, index: int, method: str, path: str, headers: dict[bytes, bytes], body: bytes, raw: bytes
     ) -> None:
         pair = basic_pair(headers)
+        auth_present = pair is not None
         if pair is None:
-            return
+            if method != "GET" or path != "/_security/_authenticate":
+                return
+            pair = ("", "")
         if self._final is not None:
             raise RuntimeError("HTTP pair ledger closed")
         try:
@@ -346,6 +349,7 @@ class ElasticWireLedger(HttpPairWireLedger):
             return
         call = {
             "kind": "elastic_request",
+            "auth_present": auth_present,
             "method": method,
             "path": path,
             "username": pair[0],
@@ -418,10 +422,47 @@ def wire_elastic_record(record: dict[str, Any], wire: dict[str, Any] | None) -> 
     if any(not isinstance(u, str) or not isinstance(p, str) for u, p in pairs) or len(set(pairs)) != len(pairs):
         return record, "incomplete or duplicate Elastic client identities"
     identities = [c for c in calls if c["method"] == "GET" and c["path"] == "/_security/_authenticate"]
-    if [(c["username"], c["password"]) for c in identities] != pairs:
-        return record, "Elastic identity requests differ from client credential ledger"
-    if {(c["username"], c["password"]) for c in calls} != set(pairs):
+    candidates = []
+    controls = set()
+    cursor = 0
+    for row, pair in zip(rows, pairs, strict=True):
+        if cursor >= len(identities) or (identities[cursor]["username"], identities[cursor]["password"]) != pair:
+            return record, "Elastic identity requests differ from client credential ledger"
+        candidates.append(identities[cursor])
+        cursor += 1
+        if _state(row) != "valid":
+            continue
+        if cursor + 2 > len(identities):
+            return record, "Elastic identity controls missing"
+        anonymous, invalid = identities[cursor : cursor + 2]
+        if anonymous.get("auth_present") is not False or (anonymous["username"], anonymous["password"]) != ("", ""):
+            return record, "Elastic anonymous identity control carried credentials"
+        if (
+            invalid.get("auth_present") is not True
+            or invalid["username"] != pair[0]
+            or invalid["password"] == pair[1]
+            or re.fullmatch(r"[0-9a-f]{32}", invalid["password"]) is None
+        ):
+            return record, "Elastic invalid-secret control is not a distinct same-user probe"
+        for control in (anonymous, invalid):
+            try:
+                error = json.loads(control["response_body"])["error"]
+            except (ValueError, KeyError, TypeError):
+                return record, "Elastic identity control lacks native rejection"
+            if (
+                control["status"] != 401
+                or not isinstance(error, dict)
+                or error.get("type") != "security_exception"
+                or "unable to authenticate" not in str(error.get("reason") or "")
+            ):
+                return record, "Elastic identity control was not rejected by native authentication"
+            controls.add(id(control))
+        cursor += 2
+    if cursor != len(identities):
+        return record, "extra Elastic identity requests outside expected controls"
+    if {(c["username"], c["password"]) for c in calls if id(c) not in controls} != set(pairs):
         return record, "unexpected credential on Elastic wire"
+    identities = candidates
     for row, identity, pair in zip(rows, identities, pairs, strict=True):
         try:
             payload = json.loads(identity["response_body"])

@@ -8,7 +8,7 @@ from tests.test_audit_output_contracts_extended import _RecordingConsole
 
 def test_verified_identity_keeps_version_from_its_existing_response(monkeypatch):
     def get(client, base, path, basic=None):
-        if path == "/whoAmI/api/json" and basic:
+        if path == "/whoAmI/api/json" and basic == actions._basic("qa", "pass"):
             return HttpResponse(
                 200,
                 json.dumps(

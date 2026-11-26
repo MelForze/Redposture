@@ -600,6 +600,7 @@ def test_capabilities_uses_bearer_for_v2(monkeypatch):
     monkeypatch.setattr(actions, "_client_for", lambda ctx, **kw: captured.update(kw) or FakeClient())
     state = actions.AirflowLifecycleState(SimpleNamespace(timeout=5.0, retries=0), "h", 8080)
     state.bearer_token = "JWT-XYZ"
+    state.bearer_tokens[("airflow", "airflow")] = "JWT-XYZ"
     ctx = SimpleNamespace(credential=_cred("airflow", "airflow"), lifecycle_state=state)
     try:
         out = actions.capabilities_record(ctx, {"api_generation": "v2", "credential_state": "valid"})

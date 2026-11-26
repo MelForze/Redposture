@@ -346,7 +346,7 @@ def test_completed_scram_does_not_bypass_the_existing_connection_status_identity
         metadata_only=True,
     )
     assert peer.verified and selected is None and len(attempts) == 1
-    assert attempts[0]["credential_state"] == "unverified" and attempts[0]["ok"] is False
+    assert attempts[0]["credential_state"] == "unverified" and attempts[0]["ok"] is None
     assert peer.closed == 1
 
 

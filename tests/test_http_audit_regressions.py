@@ -487,10 +487,9 @@ def test_h13_uncertainty_color_matches_module_marker(module: str) -> None:
     )
     console = RecordingConsole()
     assert colorize(console, line)
-    marker, color = ("[*]", "cyan") if module == "grafana" else ("[-]", "true_red")
+    marker, color = "[*]", "cyan"
     assert (marker, color) in console.paints
-    if module == "grafana":
-        assert ("[-]", "true_red") not in console.paints
+    assert ("[-]", "true_red") not in console.paints
     assert any(
         ("u:p" if module == "grafana" else "basic auth") in text and color == "white" for text, color in console.paints
     )

@@ -372,7 +372,7 @@ def test_inventory_queries_retain_permission_errors_and_skip_short_rows(monkeypa
     assert ch._query_database_count(_session()) == (None, "not enough privileges")
     assert ch._query_visible_tables(_session()) == (None, "not enough privileges")
     monkeypatch.setattr(ch, "_query_rows", Mock(return_value=([[], ["app"], ["app", "odd.table"]], None)))
-    assert ch._query_visible_tables(_session()) == (["app.`odd.table`"], None)
+    assert ch._query_visible_tables(_session()) == (["app.`odd.table`"], "invalid table catalogue row")
 
 
 @pytest.mark.parametrize("raw", ["", "a..b", "a.b.c", "a-b", "`unterminated", "``", '"unterminated', '""', "a.", ".b"])

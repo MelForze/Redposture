@@ -141,9 +141,11 @@ def test_bearer_token_is_never_serialized_into_the_record(monkeypatch):
     )
     try:
         out = actions.auth_record(ctx, {"api_generation": "v2"})
+        assert state.bearer_token == "JWT-SECRET"  # retained during the in-process role probe
+        assert state.bearer_tokens[("airflow", "airflow")] == "JWT-SECRET"
     finally:
         state.close()
-    assert state.bearer_token == "JWT-SECRET"  # kept for the in-process role probe
+    assert state.bearer_token is None and not state.bearer_tokens
     assert "bearer_token" not in out
     assert "JWT-SECRET" not in json.dumps(out)
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+import threading
 from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlsplit
@@ -22,6 +23,10 @@ from tests.test_stage_consul import _consul_args
 def test_detect_and_state_parity(monkeypatch, module, case):
     stage = importlib.import_module(f"redposture_core.modules.{module}.stage")
     actions = stage.actions
+    if module == "proxmox":
+        # The lifecycle closes this pool; legacy direct-action tests must not
+        # inherit its thread-local binding after this test finishes.
+        monkeypatch.setattr(actions, "_THREAD_LOCAL_HTTP", threading.local())
     calls = []
 
     def response(url, headers):

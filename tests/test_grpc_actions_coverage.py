@@ -339,7 +339,11 @@ def test_audit_grpc_host_detect_fail(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_try_credentials_success_via_health(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(grpc, "_health_check_call", lambda *_a, **_k: {"grpc_status": 0, "call": {"is_grpc": True}})
+    monkeypatch.setattr(
+        grpc,
+        "_health_check_call",
+        lambda *_a, **k: {"grpc_status": 0 if k["authorization"] == "Basic dTpw" else 16, "call": {"is_grpc": True}},
+    )
     monkeypatch.setattr(
         grpc,
         "_reflection_capability_call",
@@ -364,7 +368,7 @@ def test_try_credentials_reflection_path_and_fail(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(
         grpc,
         "_reflection_capability_call",
-        lambda *_a, **_k: {"grpc_status": 0, "call": {"is_grpc": True}},
+        lambda *_a, **k: {"grpc_status": 0 if k["authorization"] == "Basic dTpw" else 16, "call": {"is_grpc": True}},
     )
     ok, cand, _attempt = grpc._try_credentials(
         "h",
@@ -379,7 +383,9 @@ def test_try_credentials_reflection_path_and_fail(monkeypatch: pytest.MonkeyPatc
 
 def test_try_credentials_grpc_web(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        grpc, "_grpc_web_health_check_call", lambda *_a, **_k: {"grpc_status": 0, "call": {"is_grpc": True}}
+        grpc,
+        "_grpc_web_health_check_call",
+        lambda *_a, **k: {"grpc_status": 0 if k["authorization"] == "Bearer t" else 16, "call": {"is_grpc": True}},
     )
     ok, _cand, _attempt = grpc._try_credentials(
         "h",
@@ -522,7 +528,7 @@ def test_grpc_web_analysis_keeps_unprobed_reflection_unknown(monkeypatch: pytest
 @pytest.mark.parametrize(
     ("invoke_status", "expected_access", "expected_status", "expected_auth_required"),
     [
-        (0, "authenticated", "valid_credentials", None),
+        (0, "authenticated", "detected", None),
         (16, "auth_required", "invalid_credentials", None),
     ],
 )
@@ -578,6 +584,7 @@ def test_invoke_uses_explicit_credentials_and_classifies_its_own_access(
     assert seen_authorization == ["Bearer secret"]
     assert rec["invoke_access"] == expected_access
     assert rec["status"] == expected_status
+    assert rec["provided_credentials_ok"] is (None if invoke_status == 0 else False)
     assert rec["auth_required"] is expected_auth_required
 
 

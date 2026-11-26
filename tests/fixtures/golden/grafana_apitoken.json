@@ -6,6 +6,7 @@
         "ok": false,
         "password": null,
         "source": "provided",
+        "token": "glsa-fake-token-2026",
         "username": null
       }
     ],
@@ -16,6 +17,7 @@
         "ok": false,
         "password": null,
         "source": "provided",
+        "token": "glsa-fake-token-2026",
         "username": null
       }
     ],
@@ -31,7 +33,7 @@
         "ok": false,
         "password": null,
         "source": "provided",
-        "token": null,
+        "token": "glsa-fake-token-2026",
         "username": null
       }
     ],

@@ -10,6 +10,7 @@ from ...audit_models import AuditRecord
 from ...clients.http_api import http_target_context
 from ...console import Console
 from ...detection_io import with_async_io_detection
+from ...scheduler import NestedSchedulerCancelled
 from ...stage_runtime import (
     AuditCommandPlan,
     AuditCredentialRun,
@@ -81,6 +82,16 @@ _PRODUCT_BASIC_PAIRS: dict[str, tuple[tuple[str, str], ...]] = {
 def build_registry_plan(args: Any, *, product: str = "registry") -> AuditCommandPlan:
     ports = _PORTS_BY_PRODUCT.get(product) or (_DEFAULT_PORT,)
     plan = build_basic_audit_plan(args, default_port=ports[0], default_ports=ports)
+    plan = replace(
+        plan,
+        credential_runs=tuple(
+            replace(candidate, source="provided")
+            if candidate.source == "anonymous"
+            and any(value is not None for value in (candidate.username, candidate.password, candidate.token))
+            else candidate
+            for candidate in plan.credential_runs
+        ),
+    )
     explicit_port = getattr(args, "port", None) is not None or bool(str(getattr(args, "ports", "") or "").strip())
     if not explicit_port and plan.target_plan is not None:
         plan = replace(plan, target_plan=plan.target_plan.with_scheme_default_ports({"http": 80, "https": 443}))
@@ -160,7 +171,30 @@ def build_registry_spec(args: Any, *, product: str = "registry") -> ModuleAuditS
                 if result.get("status") == "auth_required" and result.get("provided_credentials") is False:
                     discovery_record["anonymous_access"] = True
                 collector = DiscoveryCollector(product, ctx, discovery_record)
-                discover_registry_sources(ctx, result, collector, product)
+                try:
+                    discover_registry_sources(ctx, result, collector, product)
+                except NestedSchedulerCancelled as exc:
+                    if product != "harbor":
+                        raise
+                    collector.partial("harbor/discovery", "cancelled")
+                    completed = collector.result()
+                    content_sources = {
+                        "harbor.webhook_policies",
+                        "harbor.remote_registry_config",
+                        "harbor.oci_manifests",
+                        "harbor.oci_config",
+                        "harbor.oci_layer",
+                        "harbor.oci_artifact",
+                    }
+                    if not completed["findings"] and not any(
+                        row["id"] in content_sources and row["read"] > 0 for row in completed.get("sources", [])
+                    ):
+                        raise
+                    result["content_discovery"] = completed
+                    result["cancelled"] = True
+                    result["partial"] = True
+                    result["error"] = str(exc) or "Harbor discovery cancelled"
+                    return AuditRecord.from_mapping(result, module=product, service=product)
                 result["content_discovery"] = collector.result()
         return AuditRecord.from_mapping(result, module=product, service=product)
 

@@ -1,0 +1,190 @@
+"""UNEXECUTED actual run_plan child; only raw HTTP pool scheduling is faked."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sys
+import threading
+import time
+from dataclasses import replace
+from pathlib import Path
+
+ROOT = next(p for p in Path(__file__).resolve().parents if (p / "redposture.py").is_file())
+sys.path.insert(0, str(ROOT))
+from redposture_core.cli_args import parse_args  # noqa: E402
+from redposture_core.clients.http_api import HttpResponse  # noqa: E402
+from redposture_core.console import Console  # noqa: E402
+from redposture_core.discovery_occurrences import OccurrenceRegistry  # noqa: E402
+from redposture_core.modules import token_api  # noqa: E402
+from redposture_core.modules.yarn import stage  # noqa: E402
+from redposture_core.stage_runtime import AuditCommandRunner  # noqa: E402
+
+OUT, MODE, FMT = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+SECRET = "owned-sigint-configuration!42"
+LOCK = threading.Lock()
+DONE = threading.Event()
+
+
+def save(name, payload):
+    temporary = OUT / (name + f".tmp.{os.getpid()}.{threading.get_ident()}")
+    with temporary.open("w") as handle:
+        json.dump(payload, handle)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, OUT / name)
+
+
+def trace(event, **payload):
+    with LOCK:
+        with (OUT / "trace.jsonl").open("a") as handle:
+            handle.write(json.dumps({"event": event, **payload}) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+
+
+original_add = OccurrenceRegistry.add
+
+
+def committed_add(self, finding, **kwargs):
+    result = original_add(self, finding, **kwargs)
+    if finding.get("value") == SECRET:
+        identity = kwargs["identity"]
+        stored = self.lookup(identity)
+        assert stored is not None and stored["value"] == SECRET
+        assert stored["object_path"] == "$.rm_configuration.properties[0].value"
+        locations = list(stored["locations"])
+        assert locations and locations[0]["property_index"] == 0
+        save(
+            "finding_committed.json",
+            {
+                "pid": os.getpid(),
+                "sha256": hashlib.sha256(stored["value"].encode()).hexdigest(),
+                "place": stored["object_path"],
+                "locations": locations,
+                "registry_lookup_committed": True,
+            },
+        )
+    return result
+
+
+for registry_method, registry_replacement in (("add", committed_add),):
+    setattr(OccurrenceRegistry, registry_method, registry_replacement)
+
+
+class Pool:
+    def __init__(self):
+        self.closes = 0
+
+    def request(self, method, url, **_kwargs):
+        trace("rpc", method=method, url=url)
+        assert method == "GET"
+        if url.endswith("/proxy/ws/v1/cluster/info"):
+            model = {
+                "clusterInfo": {
+                    "state": "STARTED",
+                    "haState": "ACTIVE",
+                    "resourceManagerVersion": "3.3.6",
+                    "hadoopVersion": "3.3.6",
+                }
+            }
+            return HttpResponse(200, json.dumps(model).encode(), {})
+        assert "/proxy/ws/v1/cluster/apps" in url
+        return HttpResponse(200, b'{"apps":null}', {})
+
+    def request_stream(self, method, url, *, on_response, on_chunk, **_kwargs):
+        trace("rpc", method=method, url=url)
+        assert method == "GET" and url.endswith("/proxy/conf")
+        on_response(200, {"Content-Type": "application/json"})
+        row = {"key": "password", "value": SECRET, "isFinal": False, "resource": "owned.xml"}
+        on_chunk(b'{"properties":[' + json.dumps(row).encode() + b',{"key":"qa.pending","value":"')
+        trace("completed_conf_row", index=0)
+        if MODE == "sigint":
+            witness = json.loads((OUT / "finding_committed.json").read_text())
+            assert witness["registry_lookup_committed"] is True
+            save(
+                "ready.json",
+                {"pid": os.getpid(), "index": 0, "next_chunk_blocked": True, "committed_sha256": witness["sha256"]},
+            )
+            deadline = time.monotonic() + 12
+            while not (OUT / "release").exists():
+                if time.monotonic() > deadline:
+                    raise TimeoutError("owned child release deadline")
+                time.sleep(0.005)
+            trace("released")
+            # Deliberately model a delayed transport return after pool.close;
+            # no second chunk/RPC is issued after cancellation.
+            return HttpResponse(200, b"", {}, error="owned delayed transport cancellation", truncated=True)
+        on_chunk(b'ordinary","isFinal":false,"resource":"owned.xml"}]}')
+        return HttpResponse(200, b"", {})
+
+    def close(self):
+        self.closes += 1
+        trace("pool_close", count=self.closes)
+
+
+pool = Pool()
+for client_name, client_factory in (("HttpSessionPool", lambda **_kwargs: pool),):
+    setattr(token_api, client_name, client_factory)
+active_flags = ["--probe-submit", "--execute", "must-not-run"] if MODE == "sigint" else []
+args = parse_args(
+    [
+        "yarn",
+        "-t",
+        "https://qa.invalid:8088/proxy",
+        "--discover",
+        *active_flags,
+        "--timeout",
+        "1",
+        "-r",
+        "0",
+        "--workers",
+        "1",
+        "--no-color",
+        "-f",
+        FMT,
+        "-o",
+        str(OUT / ("saved." + FMT)),
+    ]
+)
+spec = replace(stage.build_yarn_spec(args), detect_async=None, async_detect_sync_hook=None)
+runner = AuditCommandRunner(
+    args=args, spec=spec, logger=object(), console=Console(no_color=True, structured_output=FMT == "json")
+)
+original = runner._run_target_pipeline
+
+
+def track(*arguments, **kwargs):
+    try:
+        return original(*arguments, **kwargs)
+    finally:
+        DONE.set()
+        save("worker_done.json", {"done": True})
+
+
+for method_name, replacement in (("_run_target_pipeline", track),):
+    setattr(runner, method_name, replacement)
+code = 0
+try:
+    runner.run_plan(stage.build_yarn_plan(args))
+except KeyboardInterrupt:
+    trace("coordinator_done")
+    save("coordinator_done.json", {"done": True})
+    deadline = time.monotonic() + 12
+    while not (OUT / "release").exists() and time.monotonic() < deadline:
+        time.sleep(0.005)
+    DONE.wait(3)
+    code = 130
+finally:
+    save(
+        "final.json",
+        {
+            "code": code,
+            "pool_closes": pool.closes,
+            "worker_done": DONE.is_set(),
+            "active_ledgers": len(runner._active_credential_ledgers),
+            "completed_ledgers": len(runner._completed_credential_ledgers),
+        },
+    )
+raise SystemExit(code)

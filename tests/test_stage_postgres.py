@@ -1205,11 +1205,17 @@ def test_collect_postgres_privileges_and_query_helpers(monkeypatch: pytest.Monke
             None,
         ),
     )
-    assert postgres._pg_query_readable_tables(object()) == (["public.users", "audit.events"], None)
+    assert postgres._pg_query_readable_tables(object()) == (
+        ["public.users", "audit.events"],
+        "invalid table catalogue row",
+    )
 
     monkeypatch.setattr(postgres, "_pg_query_rows", lambda *_args, **_kwargs: ([["postgres"], [None], ["appdb"]], None))
-    assert postgres._pg_query_databases(object()) == (["postgres", "appdb"], None)
-    assert postgres._pg_query_accessible_databases(object()) == (["postgres", "appdb"], None)
+    assert postgres._pg_query_databases(object()) == (["postgres", "appdb"], "invalid database catalogue row")
+    assert postgres._pg_query_accessible_databases(object()) == (
+        ["postgres", "appdb"],
+        "invalid database catalogue row",
+    )
 
 
 def test_collect_postgres_privileges_read_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1459,7 +1465,7 @@ def test_postgres_query_sql_table_helpers_and_artifact_collection(monkeypatch: p
     assert postgres._pg_query_table_columns(object(), "public.users") == (
         "public.users",
         None,
-        "table not found or no visible columns",
+        "invalid column catalogue row",
     )
     assert postgres._pg_query_table_columns(object(), "public.users") == (
         "public.users",
@@ -1474,7 +1480,7 @@ def test_postgres_query_sql_table_helpers_and_artifact_collection(monkeypatch: p
     assert postgres._pg_query_table_columns(object(), "public.users", only_columns=["missing"]) == (
         "public.users",
         None,
-        "no matching columns",
+        "invalid column catalogue row; no matching columns",
     )
     assert postgres._pg_query_table_columns(object(), "public.users", only_columns=["id"]) == (
         "public.users",
@@ -2546,6 +2552,19 @@ def test_table_rows_detail_txt_renders_row_counts() -> None:
     assert any("[*] Table Rows" in line for line in lines)
     assert any("public.users (rows:42)" in line for line in lines)
     assert any("public.audit <error:permission denied>" in line for line in lines)
+
+
+@pytest.mark.parametrize("count,shown", [(False, "unknown"), (-1, "unknown"), (0, "0"), (2, "2")])
+def test_row_count_txt_requires_nonnegative_integer_evidence(count, shown):
+    common = {
+        "table_names": ["example.reports"],
+        "table_row_counts": [{"table": "example.reports", "row_count": count}],
+    }
+    inline = _format_tables_detail_records({**common, "show_tables": True}, "txt")
+    standalone = _format_table_row_count_detail_records({**common, "show_row_counts": True}, "txt")
+    assert inline[-1].endswith(f"example.reports (Rows:{shown})")
+    assert standalone[-1].endswith(f"example.reports (rows:{shown})")
+    assert "\x1b" not in inline[-1] + standalone[-1]
 
 
 def test_table_selector_alone_renders_row_count_without_querying_or_printing_columns(monkeypatch) -> None:

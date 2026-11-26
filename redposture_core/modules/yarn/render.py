@@ -9,13 +9,14 @@ from typing import Any
 from ...discovery_rendering import discovery_color_spans
 from ...rendering import (
     BooleanColorRule,
+    CountColorRule,
     RegexColorRule,
     format_report_line_for_console,
     render_colored_marker_line,
     render_tagged_detail_line,
 )
 from ..execution_api import render as render_execution
-from ..token_render import detect, prefix
+from ..token_render import detect, inventory_count, prefix
 
 _COUNT_METRICS = re.compile(
     r'^Metric "(?:apps(?:Submitted|Completed|Pending|Running|Failed|Killed)|'
@@ -53,10 +54,13 @@ def _format_inventory_records(record: dict[str, Any], output_format: str) -> lis
         if name not in record.get("inventory_requested", []):
             continue
         data = record.get(name)
-        count = len(data) if isinstance(data, (list, dict)) else "unknown"
-        lines.append(
-            f"{pre} [*] {label} Enumeration (access:{record.get(name + '_access', 'unknown')}) ({name}:{count})"
+        access = record.get(name + "_access", "unknown")
+        count = inventory_count(
+            data if isinstance(data, (list, dict)) else None,
+            allowed=access == "allowed",
+            partial=bool(record.get(name + "_partial")),
         )
+        lines.append(f"{pre} [*] {label} Enumeration (access:{access}) ({name}:{count})")
         if isinstance(data, list):
             lines.extend(f"{pre} [+] {singular} {json.dumps(row, ensure_ascii=False)}" for row in data)
         if isinstance(data, dict):
@@ -92,9 +96,13 @@ def _render_colored_yarn_line(console: Any, line: str) -> bool:
         tag="YARN",
         include_auth_required=False,
         booleans=(BooleanColorRule("auth required", true_color="bright_green", false_color="true_red"),),
+        counts=tuple(
+            CountColorRule(name, "true_red", unknown_color="orange", zero_color="bright_green")
+            for name in ("apps", "nodes", "metrics")
+        ),
         regexes=(
-            RegexColorRule(r"\((?:apps|nodes|metrics|findings):0\)", "bright_green"),
-            RegexColorRule(r"\((?:apps|nodes|metrics|findings):[1-9]\d*\)", "true_red"),
+            RegexColorRule(r"\(findings:0\)", "bright_green"),
+            RegexColorRule(r"\(findings:[1-9]\d*\)", "true_red"),
             RegexColorRule(r"\(access:allowed\)", "true_red"),
             RegexColorRule(r"\(access:denied\)", "bright_green"),
             RegexColorRule(r"\(access:(?:unknown|unverified|rate_limited)\)", "orange"),

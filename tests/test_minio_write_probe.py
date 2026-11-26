@@ -82,7 +82,8 @@ def test_write_probe_unknown_when_canary_cannot_be_read_back():
         delete_resp=_ok(204),
     )
     per_bucket, leftovers = actions.probe_write_capability(client, ["b1"])
-    assert per_bucket["b1"] == {"write": "unknown", "cleanup": "unknown"}
+    # A complete DELETE proves own cleanup independently of the failed read.
+    assert per_bucket["b1"] == {"write": "unknown", "cleanup": "ok"}
     assert len(client.deletes) == 1
     assert leftovers == []
 

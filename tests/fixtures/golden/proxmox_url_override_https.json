@@ -15,7 +15,7 @@
     "cap_backup": false,
     "cap_modify": false,
     "cap_read": true,
-    "checked_endpoints": 3,
+    "checked_endpoints": 5,
     "credential_hits": 0,
     "detection_signals": [
       "proxmox.probe",
@@ -25,6 +25,18 @@
     "discover_bytes_scanned": 0,
     "discover_creds": false,
     "endpoint_results": [
+      {
+        "error": null,
+        "method": "GET",
+        "status": 200,
+        "truncated": false
+      },
+      {
+        "error": null,
+        "method": "GET",
+        "status": 200,
+        "truncated": false
+      },
       {
         "error": null,
         "method": "GET",
@@ -59,6 +71,8 @@
     "nodes_error": null,
     "partial": false,
     "partial_error": null,
+    "permissions_error": null,
+    "permissions_scope": "/",
     "port": 18006,
     "responses_truncated": 0,
     "service": "proxmox",
@@ -91,7 +105,7 @@
       }
     ],
     "status": "token_ok",
-    "successful_endpoints": 3,
+    "successful_endpoints": 5,
     "use_https": true,
     "users": null,
     "users_error": null

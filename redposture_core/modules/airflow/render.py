@@ -78,6 +78,21 @@ def _format_record(record: dict[str, Any], output_format: str) -> str:
     """Accepted credential plus validated collection access and exact counts."""
     if output_format != "txt":
         return ""
+    if record.get("http_auth_context", {}).get("source") == "custom_headers" and isinstance(
+        record.get("request_capabilities"), dict
+    ):
+        capabilities = record["request_capabilities"]
+        actual = {
+            f"authenticated_{name}_{field}": access.get(field)
+            for name, access in capabilities.items()
+            if isinstance(access, dict)
+            for field in ("access", "count")
+        }
+        for name, access in capabilities.items():
+            if isinstance(access, dict):
+                actual[f"authenticated_{name}_access"] = access.get("status")
+        suffix = "".join(f" ({resource}:{_access_text(actual, resource)})" for resource in _AUTHENTICATED_RESOURCES)
+        return f"{_prefix(record)} [*] HTTP header access{suffix}"
     if str(record.get("credential_state") or "") not in {"valid", "valid_but_restricted"}:
         return ""
     # Auth and capability checks are separate runtime phases. Waiting for the
@@ -144,6 +159,8 @@ def _format_credential_attempts_records(record: dict[str, Any], output_format: s
             lines.append(f"{prefix} [+] {pair}{suffix}")
         elif str(attempt.get("credential_state") or "") == "invalid":
             lines.append(f"{prefix} [-] {pair}")
+        elif record.get("http_auth_context", {}).get("source") == "custom_headers":
+            lines.append(f"{prefix} [*] {pair} (unverified: custom HTTP authentication headers)")
         # A proxy or SSO page that did not verify the pair is diagnostic
         # evidence, not a credential result in the normal TXT report.
     return lines
@@ -410,6 +427,8 @@ def _render_colored_airflow_line(console: Console, line: str) -> bool:
             LiteralColorRule("provider:keycloak", "cyan"),
         ),
         regexes=(
+            RegexColorRule(r"\((?:auth required|Dags allowed|Keys allowed|Connections allowed):unknown\)", "orange"),
+            RegexColorRule(r"\(unverified:[^)]*\)", "orange"),
             RegexColorRule(r"\(keys:0\)", "bright_green"),
             RegexColorRule(r"\(keys:[1-9]\d*\)", "true_red"),
             RegexColorRule(r"\(connections:0\)", "bright_green"),

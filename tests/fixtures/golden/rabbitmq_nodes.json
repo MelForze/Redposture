@@ -3,6 +3,7 @@
     "admin": true,
     "admin_evidence": {
       "endpoint": "/api/users",
+      "error_detail": null,
       "http_status": 200,
       "outcome": "ok"
     },
@@ -10,10 +11,44 @@
     "anonymous": "denied",
     "anonymous_endpoints": [],
     "api_endpoint": "http://localhost:15672",
+    "attempted_credentials": [
+      {
+        "admin": true,
+        "admin_evidence": {
+          "endpoint": "/api/users",
+          "error_detail": null,
+          "http_status": 200,
+          "outcome": "ok"
+        },
+        "admin_status": "confirmed",
+        "credential_control": {
+          "error_detail": "HTTP 401; {\"error\":\"not_authorized\",\"reason\":\"Not_Authorized\"}",
+          "http_status": 401,
+          "outcome": "denied"
+        },
+        "credential_error": null,
+        "credential_http_status": 200,
+        "credential_state": "valid",
+        "error": null,
+        "password": "guest",
+        "source": "provided",
+        "status": "detected",
+        "tags": [
+          "administrator"
+        ],
+        "username": "guest"
+      }
+    ],
     "auth_required": true,
     "cluster_name": "redposture-commerce",
+    "credential_control": {
+      "error_detail": "HTTP 401; {\"error\":\"not_authorized\",\"reason\":\"Not_Authorized\"}",
+      "http_status": 401,
+      "outcome": "denied"
+    },
     "credential_error": null,
     "credential_http_status": 200,
+    "credential_password": "guest",
     "credential_state": "valid",
     "credential_type": "basic",
     "credential_username": "guest",
@@ -31,6 +66,7 @@
     "effective_username": "guest",
     "enumeration": {
       "nodes": {
+        "error_detail": null,
         "http_status": 200,
         "items": [
           {
@@ -71,6 +107,7 @@
         "write": ".*"
       }
     ],
+    "permissions_error_detail": null,
     "permissions_status": "ok",
     "permissions_truncated": false,
     "port": 15672,
@@ -108,6 +145,7 @@
       "administrator"
     ],
     "topic_permissions": [],
+    "topic_permissions_error_detail": null,
     "topic_permissions_status": "ok",
     "topic_permissions_truncated": false,
     "version": "4.1.8"

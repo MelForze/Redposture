@@ -13,6 +13,19 @@
         "credential_cluster_access": "allowed",
         "credential_delete_access": "allowed",
         "credential_documents_access": "allowed",
+        "credential_documents_scope": {
+          "catalogue_known": true,
+          "exhaustive_visible": true,
+          "global_access_inferred": false,
+          "indices": [
+            ".security-7",
+            "finance-transactions-2026.05",
+            "redposture-discover-corpus-v2",
+            "redposture-logs-2026.05",
+            "redposture-secrets-2026.05"
+          ],
+          "kind": "visible_indices"
+        },
         "credential_indices_access": "allowed",
         "credential_indices_count": 5,
         "credential_nodes_access": "allowed",
@@ -25,7 +38,7 @@
         "credential_write_access": "allowed",
         "error": null,
         "network_attempted": true,
-        "password": "<redacted>",
+        "password": "changeme",
         "source": "provided",
         "status": "valid_credentials",
         "username": "elastic",
@@ -51,6 +64,19 @@
     "credential_cluster_access": "allowed",
     "credential_delete_access": "allowed",
     "credential_documents_access": "allowed",
+    "credential_documents_scope": {
+      "catalogue_known": true,
+      "exhaustive_visible": true,
+      "global_access_inferred": false,
+      "indices": [
+        ".security-7",
+        "finance-transactions-2026.05",
+        "redposture-discover-corpus-v2",
+        "redposture-logs-2026.05",
+        "redposture-secrets-2026.05"
+      ],
+      "kind": "visible_indices"
+    },
     "credential_indices_access": "allowed",
     "credential_indices_count": 5,
     "credential_nodes_access": "allowed",
@@ -242,7 +268,6 @@
         }
       ],
       "status": "complete",
-      "suppressed_indicators": 43,
       "surfaces": {
         "cluster_settings": {
           "objects_attempted": 1,
@@ -1323,6 +1348,7 @@
     "plugins_error": null,
     "port": 19201,
     "provided_credentials": true,
+    "provided_password": "changeme",
     "provided_token": false,
     "provided_username": "elastic",
     "rights_error": null,

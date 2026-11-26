@@ -1,4 +1,4 @@
-"""Workload env is authorized API content, never container execution."""
+"""Workload literals are authorized API content, never container execution."""
 
 from __future__ import annotations
 
@@ -111,6 +111,37 @@ def test_each_schema_and_container_group_preserves_identity_full_value_and_live_
     rows = manifest.result()
     assert sum(row["read"] for row in rows) == 1
     assert all(row["complete"] and row["requested"] == 1 for row in rows)
+
+
+def test_workload_command_args_and_annotations_are_scanned_from_same_listed_object():
+    c, manifest = collector(), SourceManifest()
+    item = workload("deployments", ("spec", "template", "spec"))
+    item["metadata"]["annotations"] = {"ops.password": "annotation-secret!42"}
+    item["spec"]["template"]["metadata"] = {"annotations": {"service.password": "template-secret!42"}}
+    container = item["spec"]["template"]["spec"]["containers"][0]
+    container["command"] = ["server", "--db-password=command-secret!42"]
+    container["args"] = ["--apiToken", "arg-secret!42"]
+    calls = []
+
+    def get(base, sink):
+        calls.append(base)
+        if base == "/apis/apps/v1/namespaces/qa/deployments":
+            sink(item)
+        return actions.KubeListResult([], 200, None, True, True)
+
+    scan_workload_env(c, namespaces=["qa"], list_items=get, manifest=manifest)
+    report = c.result()
+    assert report["status"] == "complete"
+    assert len(calls) == len(WORKLOADS)
+    assert {str(row["value"]) for row in report["findings"]} == {
+        "inactive-inline!42",
+        "annotation-secret!42",
+        "template-secret!42",
+        "command-secret!42",
+        "arg-secret!42",
+    }
+    assert not any("secret-ref" in str(row["value"]) for row in report["findings"])
+    assert any("spec.template.metadata.annotations" in row["object_path"] for row in report["findings"])
 
 
 @pytest.mark.parametrize("status", [401, 403, 404, 405, 429, 500])
@@ -265,3 +296,41 @@ def test_large_inline_value_keeps_full_disk_value_and_path():
         assert r["status"] == "complete"
         found = r["findings"][0]["value"]
         assert "".join(found.iter_text_chunks()) == "inactive-" + "Ab0λ " * 20000
+
+
+@pytest.mark.parametrize("split", [False, True], ids=["same-args-control", "command-args-boundary"])
+def test_command_args_share_option_binding_but_keep_original_place(split):
+    c, manifest = collector(), SourceManifest()
+    item = workload("pods", ("spec",))
+    container = item["spec"]["containers"][0]
+    container.pop("env")
+    container["command"] = ["application", "--db-password"] if split else ["application"]
+    container["args"] = ["short!42"] if split else ["--db-password", "short!42"]
+
+    def listing(path, sink):
+        if path == "/api/v1/namespaces/qa/pods":
+            sink(item)
+        return actions.KubeListResult([], 200, None, True, True)
+
+    scan_workload_env(c, namespaces=["qa"], list_items=listing, manifest=manifest)
+    report = c.result()
+    assert report["status"] == "complete"
+    assert {str(row["value"]) for row in report["findings"]} == {"short!42"}
+    assert report["findings"][0]["object_path"].endswith(f".args[{0 if split else 1}]")
+
+
+def test_argv_option_binding_never_crosses_container_boundary():
+    c, manifest = collector(), SourceManifest()
+    item = workload("pods", ("spec",))
+    item["spec"]["containers"] = [
+        {"name": "first", "command": ["app", "--db-password"]},
+        {"name": "second", "args": ["short!42"]},
+    ]
+
+    def listing(path, sink):
+        if path == "/api/v1/namespaces/qa/pods":
+            sink(item)
+        return actions.KubeListResult([], 200, None, True, True)
+
+    scan_workload_env(c, namespaces=["qa"], list_items=listing, manifest=manifest)
+    assert c.result()["status"] == "complete" and not c.result()["findings"]

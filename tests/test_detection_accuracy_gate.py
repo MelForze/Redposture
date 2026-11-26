@@ -55,6 +55,58 @@ def test_different_sync_async_decisions_fail_even_with_individual_labels():
     assert summary["status"] == "FAIL" and summary["parity_mismatches"] == ["control"]
 
 
+@pytest.mark.parametrize(
+    "field,left,right",
+    [
+        ("auth_required", True, None),
+        ("auth_required", False, True),
+        ("product", "pgadmin", "postgrest"),
+        ("detection_status", "confirmed", "probable"),
+        ("state_evidence", {"key_count": 0}, {"key_count": None}),
+        ("state_evidence", {"read_capability": True}, {"read_capability": False}),
+        ("state_evidence", {"rce": False}, {"rce": 0}),
+        ("state_evidence", {"rce": None}, {}),
+        ("state_evidence", {"read_access": "denied"}, {"read_access": "unknown"}),
+    ],
+)
+def test_matching_service_identity_does_not_hide_state_parity_failure(field, left, right):
+    rows = pair()
+    rows[0][field], rows[1][field] = left, right
+    summary = gate.classify(rows)
+    assert summary["status"] == "FAIL"
+    assert summary["state_parity_mismatches"] == [{"id": "control", "fields": [field]}]
+
+
+def test_state_projection_keeps_known_zero_unknown_and_nested_capabilities():
+    record = {
+        "auth_required": None,
+        "auth_valid": False,
+        "credential_verification": {"status": "rejected", "identity_verified": False},
+        "key_count": 0,
+        "rce": False,
+        "read_capability": None,
+        "capabilities": {"write": True, "delete": None},
+        "credential_capabilities": {"read": False},
+        "anonymous_scopes": {"kv": {"ok": None, "count": None}},
+        "timestamp": "varies",
+        "version": "7.4.0",
+    }
+    assert gate.state_evidence(record) == {
+        key: record[key]
+        for key in (
+            "auth_required",
+            "auth_valid",
+            "credential_verification",
+            "key_count",
+            "rce",
+            "read_capability",
+            "capabilities",
+            "credential_capabilities",
+            "anonymous_scopes",
+        )
+    }
+
+
 def test_fallback_is_counted_separately_and_never_relabels_expectations():
     rows = pair()
     rows[1]["fallback"] = True

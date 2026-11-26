@@ -32,7 +32,6 @@ _COMMON_EXCLUDED_DESTS: dict[str, str] = {
     "help": "argparse built-in help is covered by CLI smoke tests, not by live lab cases.",
     "hosts": "target string aliases are unit-tested; live matrix uses -t/--targets target values.",
     "hosts_file": "target file ingestion is unit-tested; live matrix keeps targets inline for reproducibility.",
-    "http_headers": "custom headers are covered by shared transport tests and a full Qdrant CLI loopback case; the vendor matrix uses default headers.",
     "log": "log mirroring is unit-tested; matrix already captures stdout/stderr per label.",
     "no_color": "color/no-color rendering is unit-tested; JSON matrix artifacts do not need ANSI controls.",
     "profiles_file": "custom profile file parsing is covered by unit tests; live matrix uses built-in profiles.",
@@ -250,6 +249,7 @@ _FOCUSED_COMMON = frozenset(
     }
 )
 _FOCUSED_ACTIONS = {
+    "elastic": frozenset({"show_capabilities", "endpoint", "dump"}),
     "spark": _FOCUSED_COMMON
     | {
         "show_workers",
@@ -337,6 +337,21 @@ _FOCUSED_TESTS = (
     "tests/test_portainer_live_output.py",
 )
 
+# A separate binding keeps a new module's proof from changing the required
+# evidence for existing token API modules.
+_FOCUSED_MODULE_TESTS = {"elastic": ("tests/test_elastic_manual_endpoint_cli_runtime.py",)}
+_ELASTIC_MANUAL_CLI_CASES = frozenset(
+    {
+        "test_real_cli_manual_dump_discover_uses_single_response_and_never_accepts_rejected_pair[False-json]",
+        "test_real_cli_manual_dump_discover_uses_single_response_and_never_accepts_rejected_pair[False-txt]",
+        "test_real_cli_manual_dump_discover_uses_single_response_and_never_accepts_rejected_pair[True-json]",
+        "test_real_cli_manual_dump_discover_uses_single_response_and_never_accepts_rejected_pair[True-txt]",
+        "test_real_cli_anonymous_show_capabilities_is_explicit_and_owned",
+        "test_large_manual_secret_is_emitted_once_before_final_footer_with_full_value[json]",
+        "test_large_manual_secret_is_emitted_once_before_final_footer_with_full_value[txt]",
+    }
+)
+
 
 def _focused_evidence(path: Path) -> set[str]:
     try:
@@ -346,6 +361,13 @@ def _focused_evidence(path: Path) -> set[str]:
     if not cases or any(case.find(tag) is not None for case in cases for tag in ("failure", "error", "skipped")):
         return set()
     result = set()
+    elastic_names = {
+        str(case.get("name", ""))
+        for case in cases
+        if case.get("classname") == "tests.test_elastic_manual_endpoint_cli_runtime"
+    }
+    if _ELASTIC_MANUAL_CLI_CASES <= elastic_names:
+        result.add("elastic")
     required = {
         "spark": (
             "test_real_http_spark_runner_prefix_tls_and_clean_saved_output[",
@@ -366,6 +388,10 @@ def _focused_evidence(path: Path) -> set[str]:
         if all(any(name.startswith(prefix) for name in names) for prefix in prefixes):
             result.add(module)
     for module in _FOCUSED_ACTIONS:
+        if module == "elastic":
+            # A generic healthy Elastic endpoint never exercises a manual API
+            # body, the rejected-pair boundary or explicit capability actions.
+            continue
         if any(
             "test_real_http_runner_prefix_tls_token_inventory_and_discovery[" in str(case.get("name"))
             and re.search(r"(?:\[|-)" + module + r"(?:-|\])", str(case.get("name")))
@@ -498,7 +524,6 @@ def _read_status_labels(path: Path | None) -> set[str] | None:
 def build_coverage_report(script_path: Path, *, status_file: Path | None = None) -> dict[str, Any]:
     script_text = script_path.read_text(encoding="utf-8")
     cases = parse_matrix_cases(script_text)
-    focused_bound = all(test in script_text and (ROOT_DIR / test).is_file() for test in _FOCUSED_TESTS)
     focused_executed = _focused_evidence(status_file.parent / "focused-token-apis.xml") if status_file else set()
     focused: dict[str, list[dict[str, str]]] = {}
     labels = _read_status_labels(status_file)
@@ -511,6 +536,8 @@ def build_coverage_report(script_path: Path, *, status_file: Path | None = None)
     excluded: dict[str, list[dict[str, str]]] = {}
 
     for command_key, parser in sorted(parsers.items()):
+        focused_tests = _FOCUSED_MODULE_TESTS.get(command_key, _FOCUSED_TESTS)
+        focused_bound = all(test in script_text and (ROOT_DIR / test).is_file() for test in focused_tests)
         covered[command_key] = []
         excluded[command_key] = []
         command_present = present.get(command_key, set())
@@ -528,7 +555,7 @@ def build_coverage_report(script_path: Path, *, status_file: Path | None = None)
                             "options": ",".join(option_strings),
                             "status": "planned" if status_file is None else "passed",
                             "kind": "focused contracts and loopback emulator (not vendor integration)",
-                            "tests": ",".join(_FOCUSED_TESTS),
+                            "tests": ",".join(focused_tests),
                         }
                     )
                     continue

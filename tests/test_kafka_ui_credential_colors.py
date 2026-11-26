@@ -9,6 +9,35 @@ from redposture_core.modules.airflow import render as airflow
 from redposture_core.modules.kafka import render as kafka
 
 
+@pytest.mark.parametrize(
+    ("field", "label"),
+    [("clusters", "clusters"), ("brokers", "brokers"), ("topics", "topics"), ("consumer_groups", "groups")],
+)
+@pytest.mark.parametrize(
+    ("size", "partial", "shown", "color"),
+    [(0, False, "0", "1;92"), (1, True, "1+", "1;38;5;196"), (0, True, "unknown partial", "1;38;5;208")],
+)
+def test_ui_inventory_counts_do_not_present_partial_pages_as_complete(
+    field, label, size, partial, shown, color, capsys
+):
+    record = {
+        "host": "localhost",
+        "port": 8080,
+        "is_kafka_ui": True,
+        f"show_{field}": True,
+        f"ui_{field}": [{"name": "example", "host": "example"}] * size,
+        f"ui_{field}_partial": partial,
+    }
+    lines = kafka._format_ui_detail_records(record, "txt")
+    assert lines[0].endswith(f"({label}:{shown})")
+    assert any("coverage:partial" in line for line in lines) is partial
+    assert "\x1b" not in "\n".join(lines)
+    assert kafka._render_colored_kafka_line(Console(no_color=False), lines[0])
+    assert f"\x1b[{color}m{label}:{shown}\x1b[0m" in capsys.readouterr().out
+    assert kafka._render_colored_kafka_line(Console(no_color=True), lines[0])
+    assert "\x1b" not in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("vendor", ["provectus", "kafbat"])
 @pytest.mark.parametrize("accepted", [True, False])
 def test_login_pair_ui_suffix_keeps_airflow_colors(vendor, accepted, capsys):

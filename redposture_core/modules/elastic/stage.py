@@ -22,7 +22,7 @@ from ...stage_runtime import (
     sort_default_audit_credential_runs,
 )
 from ...utils import parse_username_password_credential_file
-from . import actions, policy, render
+from . import actions, endpoint, policy, render
 
 _DEFAULT_PORT = 9200
 _DEFAULT_PORTS: tuple[int, ...] | None = (9200, 19200, 29200, 5601)
@@ -185,6 +185,10 @@ def _elastic_credential_gate(
 
 def build_elastic_spec(args: Any) -> ModuleAuditSpec:
     options = _build_elastic_host_stage_options(args)
+    explicit_api = getattr(args, "endpoint", None) is not None or bool(getattr(args, "show_capabilities", False))
+    # Manual discovery reads exactly the selected API response.
+    if getattr(args, "endpoint", None) is not None:
+        options = {**options, "discover": False}
     resolved_host_stage = getattr(actions, _PRODUCTION_HOST_STAGE.__name__, _PRODUCTION_HOST_STAGE)
     use_lifecycle_hooks = (
         actions.host_stage is _PRODUCTION_HOST_STAGE
@@ -220,6 +224,8 @@ def build_elastic_spec(args: Any) -> ModuleAuditSpec:
             api_prefixes=("/_security", "/_plugins", "/_cluster", "/_cat", "/_nodes"),
         ):
             result = actions.collect_elastic_data(ctx, record, options)
+            if explicit_api:
+                result = endpoint.collect_requested_api(ctx, result)
         return AuditRecord.from_mapping(result, module="elastic", service="elastic")
 
     def _capabilities(ctx: AuditHookContext, record: AuditRecord) -> AuditRecord:
@@ -230,6 +236,27 @@ def build_elastic_spec(args: Any) -> ModuleAuditSpec:
         ):
             result = actions.inspect_elastic_capabilities(ctx, record, options)
         return AuditRecord.from_mapping(result, module="elastic", service="elastic")
+
+    def _ui_data(ctx: AuditHookContext, record: AuditRecord) -> AuditRecord:
+        from copy import copy
+
+        from ... import web_panels
+
+        panel = record.to_dict()
+        legacy_args = copy(ctx.args)
+        if getattr(args, "endpoint", None) is not None:
+            legacy_args.discover = False
+            legacy_args.dump = False
+        if any(getattr(legacy_args, name, False) for name in ("endpoints", "plugins", "cluster", "user", "discover")):
+            panel = web_panels.enumerate_panel(replace(ctx, args=legacy_args), panel)
+        return AuditRecord.from_mapping(endpoint.collect_requested_api(ctx, panel), module="elastic", service="elastic")
+
+    def _explicit_gate(record: AuditRecord) -> tuple[bool, str]:
+        detected = record.extra.get("is_elastic") is True or (
+            record.extra.get("surface") == "ui"
+            and record.extra.get("ui_product") in {"kibana", "opensearch_dashboards"}
+        )
+        return detected, "explicit API request on confirmed service" if detected else "service not confirmed"
 
     spec = ModuleAuditSpec(
         module="elastic",
@@ -249,10 +276,12 @@ def build_elastic_spec(args: Any) -> ModuleAuditSpec:
         suppress_undetected_records_in_text=True,
         credential_gate=_elastic_credential_gate,
         record_all_credential_attempts=True,
-        fallback_to_anonymous_detect_record=True,
+        fallback_to_anonymous_detect_record=not explicit_api,
+        deep_gate=_explicit_gate if explicit_api else None,
+        ui_data=_ui_data if explicit_api else None,
         continue_after_credential_error=bool(getattr(args, "defcreds", False)),
         continue_after_credential_success=bool(getattr(args, "defcreds", False)),
-        structured_output_redact_fields=("api_token", "provided_password"),
+        structured_output_redact_fields=("api_token",),
         credential_attempt_detail_fields=(
             "auth_probe_status",
             "auth_probe_http_status",
@@ -264,6 +293,8 @@ def build_elastic_spec(args: Any) -> ModuleAuditSpec:
             "credential_indices_access",
             "credential_indices_count",
             "credential_documents_access",
+            "credential_documents_scope",
+            "credential_resource_diagnostics",
             "credential_cluster_access",
             "credential_nodes_access",
             "credential_nodes_count",
@@ -272,6 +303,7 @@ def build_elastic_spec(args: Any) -> ModuleAuditSpec:
             "credential_write_access",
             "credential_delete_access",
             "credential_probe_cleanup",
+            "credential_probe_cleanup_error",
             "credential_probe_index",
         ),
         record_retention_limit=_ELASTIC_RECORD_RETENTION_LIMIT,

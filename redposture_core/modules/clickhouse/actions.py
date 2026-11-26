@@ -10,7 +10,7 @@ import random
 import re
 import secrets
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
@@ -54,6 +54,7 @@ from ...utils import (
     is_signature_compat_typeerror,
     utc_now_iso,
 )
+from .completed_discovery import DiscoveryCheckpoint, actor_descriptor_digest, actor_proof
 from .discover import DiscoverConfig, run_discovery
 from .discover.reader import native_query_deadline, read_chunk
 
@@ -321,19 +322,22 @@ def _add_readline_history(readline_module: Any | None, line: str) -> None:
         return
 
 
-def _friendly_error_from_exception(exc: BaseException) -> str:
+def _friendly_error_from_exception(exc: BaseException, *, full: bool = False) -> str:
     text = str(exc or "").strip() or exc.__class__.__name__
     lower = text.lower()
     class_name = exc.__class__.__name__
     if class_name == "SocketTimeoutError":
-        return _clip(f"connection timeout: {text}", 180)
+        message = f"connection timeout: {text}"
+        return message if full else _clip(message, 180)
     if class_name == "NetworkError":
-        return _clip(f"network error: {text}", 180)
+        message = f"network error: {text}"
+        return message if full else _clip(message, 180)
     if isinstance(exc, TimeoutError) or "timed out" in lower or "timeout" in lower:
-        return "connection timeout"
+        return f"connection timeout: {text}" if full else "connection timeout"
     if "connection refused" in lower or "[errno 111]" in lower:
-        return "connection refused (service is not listening on target port)"
-    return _clip(text, 180)
+        message = "connection refused (service is not listening on target port)"
+        return message + ": " + text if full else message
+    return text if full else _clip(text, 180)
 
 
 def _should_emit_status_line(record: dict[str, Any], output_format: str) -> bool:
@@ -402,7 +406,7 @@ def _probe_error_info(value: Any) -> _ChProbeError:
 
 
 def _classify_clickhouse_exception(exc: BaseException, protocol: str) -> _ChProbeError:
-    text = _friendly_error_from_exception(exc)
+    text = _friendly_error_from_exception(exc, full=True)
     lower = str(exc or "").lower()
     class_name = exc.__class__.__name__
     module_name = exc.__class__.__module__
@@ -621,8 +625,6 @@ def _query_rows(
         else:
             result = session.client.query(query, **({"settings": settings} if settings is not None else {}))
             raw_rows = getattr(result, "result_rows", None)
-            if raw_rows is None:
-                raw_rows = []
     except Exception as exc:
         if expired is not None and expired.is_set():
             disconnect = getattr(session.client, "disconnect", None)
@@ -632,15 +634,19 @@ def _query_rows(
                 except Exception:
                     pass
             return None, "discover_time"
-        return None, _friendly_error_from_exception(exc)
+        return None, _friendly_error_from_exception(exc, full=True)
 
+    if not isinstance(raw_rows, Sequence) or isinstance(raw_rows, (str, bytes, bytearray)):
+        return None, "invalid query result matrix"
     rows: list[list[Any]] = []
-    if isinstance(raw_rows, list):
-        for row in raw_rows:
-            if isinstance(row, (list, tuple)):
-                rows.append(list(row))
-            else:
-                rows.append([row])
+    invalid = False
+    for row in raw_rows:
+        if not isinstance(row, Sequence) or isinstance(row, (str, bytes, bytearray)):
+            invalid = True
+            continue
+        rows.append(list(row))
+    if invalid:
+        return (rows if rows else None), "invalid query result row"
     return rows, None
 
 
@@ -726,7 +732,7 @@ def _build_credential_candidates(
     seen: set[tuple[str, str]] = set()
 
     if password is not None:
-        user = str(username or "default").strip() or "default"
+        user = str(username or "default")
         pair = (user, password)
         candidates.append((user, password, "provided"))
         seen.add(pair)
@@ -777,7 +783,7 @@ def _normalize_credential_candidates(
         raw_password = candidate.get("password")
         if raw_username is None and raw_password is None:
             continue
-        effective_username = str(raw_username or "default").strip() or "default"
+        effective_username = str(raw_username or "default")
         effective_password = "" if raw_password is None else str(raw_password)
         source = str(candidate.get("source") or "provided")
         if source == "anonymous":
@@ -937,24 +943,38 @@ def _query_database_names(
         session,
         "SELECT name FROM system.databases ORDER BY name" + _server_limit_clause(limit),
     )
-    if error:
-        return None, error
+    if not isinstance(rows, list):
+        return None, error or "invalid database catalogue response"
     names: list[str] = []
-    for row in rows or []:
-        if not row:
+    invalid = False
+    for row in rows:
+        if (
+            not isinstance(row, (list, tuple))
+            or len(row) != 1
+            or any(not isinstance(value, str) or not value for value in row)
+        ):
+            invalid = True
             continue
-        names.append(str(row[0]))
-    return names, None
+        names.append(row[0])
+    if invalid:
+        error = "; ".join(reason for reason in (error, "invalid database catalogue row") if reason)
+    return (names if names or not error else None), error
 
 
 def _query_database_count(session: _ChSession) -> tuple[int | None, str | None]:
     rows, error = _query_rows(session, "SELECT count() FROM system.databases")
     if error:
         return None, error
-    try:
-        return int((rows or [[None]])[0][0]), None
-    except (IndexError, TypeError, ValueError):
+    if (
+        not isinstance(rows, list)
+        or len(rows) != 1
+        or not isinstance(rows[0], (list, tuple))
+        or len(rows[0]) != 1
+        or type(rows[0][0]) is not int
+        or rows[0][0] < 0
+    ):
         return None, "invalid database count response"
+    return rows[0][0], None
 
 
 def _query_visible_tables(
@@ -969,16 +989,22 @@ def _query_visible_tables(
             "ORDER BY database, name" + _server_limit_clause(limit)
         ),
     )
-    if error:
-        return None, error
-
+    if not isinstance(rows, list):
+        return None, error or "invalid table catalogue response"
     tables: list[str] = []
-    for row in rows or []:
-        if len(row) < 2:
+    invalid = False
+    for row in rows:
+        if (
+            not isinstance(row, (list, tuple))
+            or len(row) != 2
+            or any(not isinstance(value, str) or not value for value in row)
+        ):
+            invalid = True
             continue
-        parts = [str(row[0]), str(row[1])]
-        tables.append(".".join(part if _CH_IDENT_RE.fullmatch(part) else _quote_ident(part) for part in parts))
-    return tables, None
+        tables.append(".".join(part if _CH_IDENT_RE.fullmatch(part) else _quote_ident(part) for part in row))
+    if invalid:
+        error = "; ".join(reason for reason in (error, "invalid table catalogue row") if reason)
+    return (tables if tables or not error else None), error
 
 
 def _is_access_denied_error(error: Any) -> bool:
@@ -997,10 +1023,17 @@ def _check_table_read_access(
     if session.check_grant_supported is not False:
         rows, error = _query_rows(session, f"CHECK GRANT SELECT ON {table_ref}")
         if error is None:
+            if (
+                not isinstance(rows, list)
+                or len(rows) != 1
+                or not isinstance(rows[0], (list, tuple))
+                or len(rows[0]) != 1
+                or type(rows[0][0]) is not int
+                or rows[0][0] not in (0, 1)
+            ):
+                return None, "invalid CHECK GRANT response"
             session.check_grant_supported = True
-            if rows and rows[0]:
-                return bool(rows[0][0]), None
-            return True, None
+            return rows[0][0] == 1, None
         if _is_access_denied_error(error):
             session.check_grant_supported = True
             return False, None
@@ -1022,14 +1055,14 @@ def _query_readable_tables_result(
     limit: int | None = None,
 ) -> tuple[list[str] | None, list[dict[str, Any]], bool, list[str]]:
     visible, error = _query_visible_tables(session, limit)
-    if error:
-        return None, [], False, [error]
+    if visible is None:
+        return None, [], False, [error or "invalid table catalogue response"]
     raw_visible = list(visible or [])
     truncated = isinstance(limit, int) and len(raw_visible) > limit
     checked = raw_visible[:limit] if isinstance(limit, int) else raw_visible
     readable: list[str] = []
     access: list[dict[str, Any]] = []
-    errors: list[str] = []
+    errors: list[str] = [error] if error else []
     for full_name in checked:
         db_name, table_name = _split_table_name(full_name, session.database)
         if db_name is None or table_name is None:
@@ -1070,19 +1103,24 @@ def _query_table_columns(
         f"{_quote_literal(db_name)} AND table = {_quote_literal(table_name)} ORDER BY position"
     )
     rows, error = _query_rows(session, sql)
-    if error:
-        return None, error
-
-    allowed = set(only_columns or [])
+    if not isinstance(rows, list):
+        return None, error or "invalid column catalogue response"
     columns: list[str] = []
-    for row in rows or []:
-        if not row:
+    invalid = False
+    allowed = set(only_columns or [])
+    for row in rows:
+        if (
+            not isinstance(row, (list, tuple))
+            or len(row) != 1
+            or any(not isinstance(value, str) or not value for value in row)
+        ):
+            invalid = True
             continue
-        name = str(row[0])
-        if allowed and name not in allowed:
-            continue
-        columns.append(name)
-    return columns, None
+        if not allowed or row[0] in allowed:
+            columns.append(row[0])
+    if invalid:
+        error = "; ".join(reason for reason in (error, "invalid column catalogue row") if reason)
+    return (columns if columns or not error else None), error
 
 
 def _row_text(values: list[Any]) -> str:
@@ -1132,17 +1170,147 @@ def _query_table_rows(
 
 def _query_show_grants(session: _ChSession) -> tuple[list[str] | None, str | None]:
     rows, error = _query_rows(session, "SHOW GRANTS")
-    if error:
-        return None, error
+    if not isinstance(rows, list):
+        return None, error or "invalid SHOW GRANTS response"
     grants: list[str] = []
-    for row in rows or []:
-        if not row:
+    invalid = False
+    for row in rows:
+        if (
+            not isinstance(row, (list, tuple))
+            or len(row) != 1
+            or any(not isinstance(value, str) or not value for value in row)
+        ):
+            invalid = True
             continue
-        grants.append(" ".join(str(item) for item in row if item is not None))
-    return grants, None
+        grants.append(row[0])
+    if invalid:
+        error = "; ".join(reason for reason in (error, "invalid SHOW GRANTS row") if reason)
+    return (grants if grants or not error else None), error
 
 
-def _parse_clickhouse_grants(grants: list[str]) -> tuple[bool, bool]:
+def _grant_tokens(text: str) -> list[str] | None:
+    """Split canonical SHOW GRANTS outside quoted identifiers and columns."""
+    tokens: list[str] = []
+    pending: list[str] = []
+    quote: str | None = None
+    depth = 0
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote is not None:
+            pending.append(char)
+            if char == "\\" and index + 1 < len(text):
+                index += 1
+                pending.append(text[index])
+            elif char == quote:
+                if index + 1 < len(text) and text[index + 1] == quote:
+                    index += 1
+                    pending.append(text[index])
+                else:
+                    quote = None
+        elif char in {"`", '"', "'"}:
+            quote = char
+            pending.append(char)
+        elif char == "(":
+            depth += 1
+            pending.append(char)
+        elif char == ")":
+            depth -= 1
+            if depth < 0:
+                return None
+            pending.append(char)
+        elif depth == 0 and (char.isspace() or char == ","):
+            if pending:
+                tokens.append("".join(pending))
+                pending = []
+            if char == ",":
+                tokens.append(char)
+        else:
+            pending.append(char)
+        index += 1
+    if quote is not None or depth:
+        return None
+    if pending:
+        tokens.append("".join(pending))
+    return tokens
+
+
+def _is_role_grant(text: str) -> bool:
+    tokens = _grant_tokens(text)
+    if not tokens or tokens[0].upper() != "GRANT":
+        return False
+    keywords = [token.upper() for token in tokens]
+    if "ON" in keywords or "TO" not in keywords:
+        return False
+    end = keywords.index("TO")
+    if end < 2 or end + 1 >= len(tokens):
+        return False
+    names = tokens[1:end]
+    if len(names) % 2 == 0:
+        return False
+    identifier = r"""(?:`(?:``|\\.|[^`\\])+`|"(?:""|\\.|[^"\\])+"|'(?:''|\\.|[^'\\])+'|[A-Za-z_][A-Za-z_0-9]*)"""
+    recipient = tokens[end + 1 :]
+    if re.fullmatch(identifier, recipient[0]) is None or [token.upper() for token in recipient[1:]] not in (
+        [],
+        ["WITH", "ADMIN", "OPTION"],
+    ):
+        return False
+    return all(token == "," if i % 2 else re.fullmatch(identifier, token) is not None for i, token in enumerate(names))
+
+
+def _query_effective_role_grants(session: _ChSession, grants: list[str]) -> tuple[list[str], str | None]:
+    """Resolve only enabled roles, including nested ones, in this same session.
+
+    SHOW GRANTS lists assignments, which may be inactive. SHOW ENABLED ROLES
+    supplies the effective closure; querying every assigned role would invent
+    rights. Failed lookups retain unresolved assignments alongside known proof.
+    """
+    assignments = [grant for grant in grants if _is_role_grant(grant)]
+    if not assignments:
+        return grants, None
+    rows, error = _query_rows(session, "SHOW ENABLED ROLES")
+    if error:
+        return grants, "SHOW ENABLED ROLES: " + error
+    if not isinstance(rows, list) or any(
+        not isinstance(row, (list, tuple))
+        or len(row) < 4
+        or not isinstance(row[0], str)
+        or not row[0]
+        or any(type(value) not in (bool, int) or value not in (0, 1) for value in row[1:4])
+        for row in rows
+    ):
+        return grants, "SHOW ENABLED ROLES: malformed effective-role catalogue"
+
+    effective = [grant for grant in grants if not _is_role_grant(grant)]
+    errors: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        role = row[0]
+        if role in seen:
+            continue
+        seen.add(role)
+        # Escape both backslash and quote, including names returned by a server.
+        sql = "SHOW GRANTS FOR " + _quote_ident(role.replace("\\", "\\\\"))
+        role_rows, role_error = _query_rows(session, sql)
+        if role_error:
+            errors.append(sql + ": " + role_error)
+            continue
+        if not isinstance(role_rows, list):
+            errors.append(sql + ": malformed role grants")
+            continue
+        for item in role_rows:
+            if not isinstance(item, (list, tuple)) or len(item) != 1 or not isinstance(item[0], str) or not item[0]:
+                errors.append(sql + ": malformed role grant row")
+            elif not _is_role_grant(item[0]):
+                # Nested role assignments are already represented by the full
+                # enabled-role catalogue; no recursive queries or SET ROLE.
+                effective.append(item[0])
+    if errors:
+        effective.extend(assignments)
+    return effective, "; ".join(errors) or None
+
+
+def _parse_clickhouse_grants(grants: list[str]) -> tuple[bool | None, bool | None]:
     """Return (user_data_read, administrative) from structured GRANT parts.
 
     Privileges are parsed only from the segment between GRANT and ON.  This is
@@ -1152,28 +1320,58 @@ def _parse_clickhouse_grants(grants: list[str]) -> tuple[bool, bool]:
 
     can_read_user_data = False
     administrative = False
+    unresolved = False
+    revocation = False
     for raw in grants:
-        text = " ".join(str(raw or "").strip().upper().split())
-        match = re.match(r"^GRANT\s+(.+?)\s+ON\s+(.+?)(?:\s+TO\s+|$)", text)
-        if not match:
+        tokens = _grant_tokens(str(raw or "").strip())
+        if tokens and tokens[0].upper() == "REVOKE":
+            revocation = True
+        if not tokens or tokens[0].upper() != "GRANT":
+            unresolved = True
             continue
-        privilege_text, scope = match.groups()
-        privileges = [item.strip() for item in privilege_text.split(",") if item.strip()]
-        scope_name = re.sub(r"[`\"]", "", scope.strip())
-        scope_name = re.sub(r"\s*\.\s*", ".", scope_name)
-        system_only = scope_name == "SYSTEM" or scope_name.startswith("SYSTEM.")
+        keywords = [token.upper() for token in tokens]
+        if "ON" not in keywords:
+            unresolved = True  # A role name does not reveal its effective rights.
+            continue
+        on = keywords.index("ON")
+        to = keywords.index("TO", on + 1) if "TO" in keywords[on + 1 :] else len(tokens)
+        scope_name = "".join(tokens[on + 1 : to])
+        scope = re.fullmatch(r'(?:`((?:``|[^`])+)`|"((?:""|[^"])+)"|([^.`"\s]+))(?:\..+)?', scope_name)
+        if on <= 1 or scope is None:
+            unresolved = True
+            continue
+        database = next(value for value in scope.groups() if value is not None)
+        system_only = database == "system"
         global_scope = scope_name in {"*", "*.*"}
+        privileges: list[str] = []
+        current: list[str] = []
+        for token in tokens[1:on]:
+            if token == ",":
+                privileges.append(" ".join(current))
+                current = []
+            else:
+                current.append(token)
+        privileges.append(" ".join(current))
         for privilege in privileges:
-            normalized = privilege.removesuffix(" WITH GRANT OPTION").strip()
+            normalized = privilege.upper().removesuffix(" WITH GRANT OPTION").strip()
             if (
-                normalized in {"ACCESS MANAGEMENT", "ROLE ADMIN"}
+                normalized in {"ACCESS MANAGEMENT", "ROLE ADMIN", "SYSTEM"}
                 or normalized.startswith("SYSTEM ")
                 or (normalized in {"ALL", "ALL PRIVILEGES"} and global_scope)
             ):
                 administrative = True
-            if normalized in {"ALL", "ALL PRIVILEGES", "SELECT", "READ"} and not system_only:
+            read = (
+                normalized in {"ALL", "ALL PRIVILEGES", "SELECT", "READ"}
+                or re.fullmatch(r"(?:SELECT|READ)\s*\(.+\)", normalized) is not None
+            )
+            if read and not system_only:
                 can_read_user_data = True
-    return can_read_user_data, administrative
+    if revocation:
+        return None, None
+    return (
+        True if can_read_user_data else None if unresolved else False,
+        True if administrative else None if unresolved else False,
+    )
 
 
 def _collect_capabilities(
@@ -1184,7 +1382,7 @@ def _collect_capabilities(
 ) -> tuple[bool | None, bool | None, bool | None, int | None, list[str] | None, str | None]:
     if include_database_names:
         db_names, db_error = _query_database_names(session)
-        db_count = len(db_names) if isinstance(db_names, list) else None
+        db_count = len(db_names) if isinstance(db_names, list) and not db_error else None
     else:
         db_count, db_error = _query_database_count(session)
         db_names = None
@@ -1195,7 +1393,17 @@ def _collect_capabilities(
     admin_cap: bool | None = None
 
     if isinstance(grants, list):
+        grants, role_error = _query_effective_role_grants(session, grants)
+        if role_error:
+            grants_error = "; ".join(error for error in (grants_error, role_error) if error)
         read_cap, admin_cap = _parse_clickhouse_grants(grants)
+        if grants_error:
+            # A completed positive survives an unread grant; missing rows do
+            # not prove the absence of another privilege in this same session.
+            read_cap = None if read_cap is False else read_cap
+            admin_cap = None if admin_cap is False else admin_cap
+        if read_cap is None or admin_cap is None:
+            grants_error = grants_error or "effective privileges are unresolved: role or unsupported SHOW GRANTS syntax"
     else:
         read_cap = None
 
@@ -1226,12 +1434,25 @@ def _collect_capabilities(
     exec_error = None
     execute_cap = None
     if probe_execute:
-        exec_output, exec_error = _run_execute_command(session, "echo redposture_exec_probe")
-    if probe_execute and exec_error is None:
-        execute_cap = True
-    elif probe_execute:
+        marker = "redposture_exec_probe_" + secrets.token_hex(12)
+        command_result = _run_execute_command_bytes(session, f"printf '%s' {marker}", max_bytes=4096)
+        verified = (
+            command_result.error is None
+            and type(command_result.exit_code) is int
+            and command_result.exit_code == 0
+            and not command_result.outcome_unknown
+            and not command_result.truncated
+            and marker.encode() in command_result.stdout.splitlines()
+        )
+        if verified:
+            execute_cap = True
+        else:
+            exec_error = (
+                command_result.error or "active command completion did not contain the expected successful marker"
+            )
+    if probe_execute and exec_error is not None:
         lowered_exec_error = str(exec_error).lower()
-        if (
+        if not command_result.outcome_unknown and (
             _is_auth_error(exec_error)
             or "not enough privileges" in lowered_exec_error
             or "required grant" in lowered_exec_error
@@ -1286,7 +1507,7 @@ def _run_sql_query(
             output.append(_row_text(values))
         return output, None
     except Exception as exc:
-        return output, _friendly_error_from_exception(exc)
+        return output, _friendly_error_from_exception(exc, full=True)
     finally:
         if stream_owner is not None and hasattr(stream_owner, "__exit__"):
             try:
@@ -1557,15 +1778,18 @@ def _run_clickhouse_actions_on_session(
             capability_error = "; ".join(table_errors)
         if table_names:
             read_capability = True
-        elif (
-            table_access
-            and not tables_truncated
-            and not table_errors
-            and all(item.get("readable") is False for item in table_access)
-        ):
-            read_capability = False
-        elif table_access or table_errors or tables_truncated:
-            read_capability = None
+        elif read_capability is not True:
+            # A full-table CHECK GRANT does not negate SELECT(column) already
+            # established by this same operational session's direct grants.
+            if (
+                table_access
+                and not tables_truncated
+                and not table_errors
+                and all(item.get("readable") is False for item in table_access)
+            ):
+                read_capability = False
+            elif table_access or table_errors or tables_truncated:
+                read_capability = None
 
     normalized_targets: list[str] = []
     normalized_target_pairs: list[tuple[str, str]] = []
@@ -2089,7 +2313,7 @@ def authenticate_clickhouse(
             "username": username,
             "password": password,
             "source": source,
-            "ok": ok,
+            "ok": True if ok else False if definitive_rejection else None,
             "error": str(error or ""),
             "credential_capabilities": capability_evidence,
         }
@@ -2284,27 +2508,84 @@ def collect_clickhouse_data(
                     discover_sessions.append(extra_session)
                 if getattr(ctx, "debug_emit", None) is not None:
                     ctx.debug_emit(f"{ctx.host}:{ctx.port} clickhouse discover workers={len(discover_sessions)}")
+                discovery_checkpoint: DiscoveryCheckpoint | None = None
+                publisher = getattr(ctx, "publish_completed_frontier", None)
+                opener = getattr(ctx, "open_completed_data_checkpoint", None)
+                if callable(publisher) and callable(opener):
+                    proof = actor_proof(ctx, payload, session, tls_config, proxy)
+                    for field_name in ("read_capability", "execute_capability", "admin_capability", "database_count"):
+                        proof[field_name] = action_result.get(field_name)
+                    if not publisher(proof):
+                        from ...scheduler import NestedSchedulerCancelled
+
+                        raise NestedSchedulerCancelled("ClickHouse cancelled before discovery checkpoint")
+                    resource = opener(
+                        proof,
+                        lambda stopped: DiscoveryCheckpoint(
+                            proof,
+                            cancelled=stopped,
+                            verify_actor=lambda: actor_descriptor_digest(ctx, payload, session, tls_config, proxy),
+                        ),
+                    )
+                    if not isinstance(resource, DiscoveryCheckpoint):
+                        from ...scheduler import NestedSchedulerCancelled
+
+                        raise NestedSchedulerCancelled("ClickHouse discovery checkpoint not admitted")
+                    discovery_checkpoint = resource
                 live_discover_emit = getattr(ctx, "live_emit", None)
+                live_ack = getattr(ctx, "live_emit_ack", None)
+                disk_ack = getattr(ctx, "live_discovery_value_ack", None)
+                if discovery_checkpoint is not None:
+                    discovery_checkpoint.legacy_live(
+                        callable(live_discover_emit) and not (callable(live_ack) and callable(disk_ack))
+                    )
 
                 def on_chunk_findings(_chunk: Any, discovered: list[dict[str, Any]]) -> None:
-                    if live_discover_emit is not None:
-                        for item in discovered:
-                            value = item.get("value")
-                            if isinstance(value, DiskBackedText):
-                                disk_emit = getattr(ctx, "live_discovery_value", None)
-                                if callable(disk_emit):
-                                    disk_emit(
-                                        "CLICKHOUSE",
-                                        ctx.host,
-                                        ctx.port,
-                                        finding_type=item.get("type"),
-                                        value=value,
-                                        place=_clickhouse_discovery_place(item),
-                                    )
-                            else:
-                                live_discover_emit(
-                                    [_format_discover_finding_line({"host": ctx.host, "port": ctx.port}, item)]
+                    if live_discover_emit is None:
+                        return
+                    for item in discovered:
+                        value = item.get("value")
+                        if isinstance(value, DiskBackedText):
+                            disk_emit = getattr(ctx, "live_discovery_value", None)
+                            if not callable(disk_emit):
+                                continue
+
+                            def accepted_disk(item: dict[str, Any] = item, value: DiskBackedText = value) -> bool:
+                                assert callable(disk_ack)
+                                return disk_ack(
+                                    "CLICKHOUSE",
+                                    ctx.host,
+                                    ctx.port,
+                                    finding_type=item.get("type"),
+                                    value=value,
+                                    place=_clickhouse_discovery_place(item),
                                 )
+
+                            if discovery_checkpoint is not None and callable(disk_ack):
+                                from ...secret_detection import fingerprint
+
+                                discovery_checkpoint.emit("value:" + fingerprint(value), accepted_disk)
+                            else:
+                                disk_emit(
+                                    "CLICKHOUSE",
+                                    ctx.host,
+                                    ctx.port,
+                                    finding_type=item.get("type"),
+                                    value=value,
+                                    place=_clickhouse_discovery_place(item),
+                                )
+                        elif isinstance(value, str):
+                            line = _format_discover_finding_line({"host": ctx.host, "port": ctx.port}, item)
+                            if discovery_checkpoint is not None and callable(live_ack):
+                                from ...secret_detection import fingerprint
+
+                                def accepted_line(line: str = line) -> bool:
+                                    assert callable(live_ack)
+                                    return live_ack([line])
+
+                                discovery_checkpoint.emit("value:" + fingerprint(value), accepted_line)
+                            else:
+                                live_discover_emit([line])
 
                 discover_report = run_discovery(
                     session,
@@ -2348,6 +2629,10 @@ def collect_clickhouse_data(
                     scheduler_key=("clickhouse-discover", ctx.host, ctx.port),
                     on_chunk_findings=on_chunk_findings if live_discover_emit is not None else None,
                     started_at=discover_started_at,
+                    completed_checkpoint=discovery_checkpoint,
+                    on_configuration_findings=(
+                        (lambda rows: on_chunk_findings(None, rows)) if live_discover_emit is not None else None
+                    ),
                 )
             except (OSError, ValueError) as exc:
                 discover_report = {
@@ -2568,7 +2853,7 @@ def _audit_clickhouse_host_on_protocol_legacy(
                     "username": cand_user,
                     "password": cand_pass,
                     "source": source,
-                    "ok": bool(ok),
+                    "ok": True if ok else False if _is_auth_error(cred_error) else None,
                     "error": str(cred_error or ""),
                     "credential_capabilities": _credential_capabilities(cred_session)
                     if cred_session is not None
@@ -3051,9 +3336,18 @@ def _caps_suffix(record: dict[str, Any]) -> str:
     execute_text = _bool_text(record.get("execute_capability"))
     admin_text = _bool_text(record.get("admin_capability"))
     db_count = record.get("database_count")
-    if not isinstance(db_count, int):
+    if type(db_count) is not int or db_count < 0:
+        db_count = None
         db_names = record.get("database_names")
-        db_count = len(db_names) if isinstance(db_names, list) else None
+        actions = record.get("action_statuses")
+        database_status = actions.get("databases") if isinstance(actions, dict) else None
+        if (
+            database_status in {None, "ok"}
+            and not record.get("partial")
+            and isinstance(db_names, list)
+            and all(isinstance(name, str) and name for name in db_names)
+        ):
+            db_count = len(db_names)
     db_count_text = format_count_value(db_count)
     return f"(read:{read_text}) (rce:{execute_text}) (admin:{admin_text}) (DBs:{db_count_text})"
 
@@ -3165,7 +3459,7 @@ def _format_auth_attempt_detail_records(record: dict[str, Any], output_format: s
         user = str(attempt.get("username") or "default")
         raw_password = attempt.get("password")
         password = _password_text("" if raw_password is None else raw_password)
-        if bool(attempt.get("ok")):
+        if attempt.get("ok") is True:
             selected = (
                 effective_username is not None
                 and user == str(effective_username)
@@ -3178,8 +3472,10 @@ def _format_auth_attempt_detail_records(record: dict[str, Any], output_format: s
             )
             suffix = f" {_caps_suffix(attempt_capabilities(record, attempt, selected=selected))}"
             lines.append(f"{prefix} [+] {user}:{password}{suffix}")
-        else:
+        elif attempt.get("ok") is False:
             lines.append(f"{prefix} [-] {user}:{password}")
+        else:
+            lines.append(f"{prefix} [*] {user}:{password} (unverified:credential check unavailable)")
     return lines
 
 
@@ -3532,7 +3828,19 @@ def _clickhouse_discovery_place(finding: dict[str, Any]) -> str | DiskBackedText
     first_location = locations[0] if isinstance(locations, list) and locations else {}
     if not isinstance(first_location, dict):
         first_location = {}
-    location = ".".join(str(first_location.get(key) or "?") for key in ("database", "table", "column"))
+    source_kind = first_location.get("source_kind")
+    if source_kind in {"table_configuration", "dictionary_source"}:
+        location = (
+            str(source_kind)
+            + ":"
+            + str(first_location.get("database") or "?")
+            + "."
+            + str(first_location.get("table") or "?")
+            + "/"
+            + str(first_location.get("configuration_field") or "?")
+        )
+    else:
+        location = ".".join(str(first_location.get(key) or "?") for key in ("database", "table", "column"))
     object_path = first_location.get("object_path") or "$"
     return concat_discovery_text(location, object_path if isinstance(object_path, DiskBackedText) else str(object_path))
 
@@ -3600,6 +3908,7 @@ def _render_colored_clickhouse_line(console: Console, line: str) -> bool:
         console,
         line,
         tag="CLICKHOUSE",
+        literals=(("(unverified:credential check unavailable)", "orange"),),
         booleans=(
             BooleanColorRule("read", unknown_color="orange"),
             BooleanColorRule("rce", unknown_color="orange"),

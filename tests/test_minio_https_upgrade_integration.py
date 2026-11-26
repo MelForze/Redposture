@@ -6,10 +6,14 @@ import ssl
 import subprocess
 import sys
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import cast
+from urllib.parse import urlsplit
 
 import pytest
+
+from redposture_core.clients.s3_sigv4 import EMPTY_PAYLOAD_HASH, sign_request
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -112,6 +116,21 @@ class DualProtocolMinioHandler(socketserver.BaseRequestHandler):
             path = raw_path.partition("?")[0]
             authorization = headers.get("authorization", "")
             server.tls_requests.append((path, authorization))
+            if authorization and "Credential=minioadmin/" in authorization:
+                parsed = urlsplit(raw_path)
+                expected = sign_request(
+                    method="GET",
+                    host=headers["host"],
+                    path=parsed.path,
+                    query=parsed.query,
+                    payload_hash=EMPTY_PAYLOAD_HASH,
+                    access_key="minioadmin",
+                    secret_key="minioadmin",
+                    timestamp=datetime.strptime(headers["x-amz-date"], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc),
+                )
+                if authorization != expected["Authorization"]:
+                    self._reply(conn, 403, b"<Error><Code>SignatureDoesNotMatch</Code></Error>")
+                    return
             if path == "/minio/health/live":
                 self._reply(conn, 200, b"", {"Server": "MinIO"})
             elif path == "/" and authorization and "Credential=minioadmin/" in authorization:

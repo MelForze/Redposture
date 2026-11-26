@@ -14,6 +14,14 @@ from ..http_headers import merge_custom_http_headers
 from .http_session import HttpSessionPool
 
 
+class WebSocketHandshakeError(ConnectionError):
+    """A rejected upgrade, retaining the actual HTTP response status."""
+
+    def __init__(self, http_status: int):
+        self.http_status = http_status
+        super().__init__(f"WebSocket handshake HTTP {http_status}")
+
+
 class WebSocket:
     """One non-replayed stream; pool shutdown interrupts its active socket."""
 
@@ -80,8 +88,11 @@ class WebSocket:
             raw, rest = bytes(self.buffer).split(b"\r\n\r\n", 1)
             self.buffer = bytearray(rest)
             rows = raw.decode("latin1").split("\r\n")
-            if len(rows[0].split()) < 2 or rows[0].split()[1] != "101":
-                raise ConnectionError(f"WebSocket handshake HTTP {rows[0].split()[1:2]}")
+            status_parts = rows[0].split()
+            if len(status_parts) < 2 or not status_parts[1].isdecimal():
+                raise ConnectionError("invalid WebSocket handshake status")
+            if status_parts[1] != "101":
+                raise WebSocketHandshakeError(int(status_parts[1]))
             response = {k.strip().lower(): v.strip() for row in rows[1:] if ":" in row for k, v in [row.split(":", 1)]}
             accept = base64.b64encode(
                 hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()

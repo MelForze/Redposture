@@ -108,6 +108,26 @@ def test_q2_planned_token_mapping_is_complete_but_requires_executed_evidence(tmp
         + "</testsuite></testsuites>"
     )
     executed = matrix.build_coverage_report(script, status_file=status)
+    # Existing token/API proofs do not exercise the new explicit Elastic API
+    # body/capability flags. Their own full CLI suite is required separately.
+    assert set(executed["missing_actions"]) == {"elastic"}
+    import xml.etree.ElementTree as ET
+
+    proof = tmp_path / "focused-token-apis.xml"
+    tree = ET.parse(proof)
+    suite = next(tree.getroot().iter("testsuite"))
+    for name in (
+        "test_real_cli_manual_dump_discover_uses_single_response_and_never_accepts_rejected_pair[False-json]",
+        "test_real_cli_manual_dump_discover_uses_single_response_and_never_accepts_rejected_pair[False-txt]",
+        "test_real_cli_manual_dump_discover_uses_single_response_and_never_accepts_rejected_pair[True-json]",
+        "test_real_cli_manual_dump_discover_uses_single_response_and_never_accepts_rejected_pair[True-txt]",
+        "test_real_cli_anonymous_show_capabilities_is_explicit_and_owned",
+        "test_large_manual_secret_is_emitted_once_before_final_footer_with_full_value[json]",
+        "test_large_manual_secret_is_emitted_once_before_final_footer_with_full_value[txt]",
+    ):
+        ET.SubElement(suite, "testcase", {"classname": "tests.test_elastic_manual_endpoint_cli_runtime", "name": name})
+    tree.write(proof)
+    executed = matrix.build_coverage_report(script, status_file=status)
     assert executed["missing_actions"] == {}
 
 

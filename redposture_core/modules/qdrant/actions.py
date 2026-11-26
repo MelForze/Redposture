@@ -10,12 +10,13 @@ import threading
 import time
 import urllib.error
 import urllib.parse
-from collections.abc import Callable
+import uuid
+from collections.abc import Callable, Mapping
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from itertools import count
+from itertools import count, islice
 from typing import Any
 
 from ...clients.http_api import (
@@ -27,21 +28,26 @@ from ...clients.http_api import (
     http_scheme_candidates,
     resolve_http_scheme,
 )
+from ...clients.http_redirects import is_redirect_policy_error
 from ...clients.http_session import HttpSessionPool
 from ...console import Console
 from ...detection_io import DetectCall, DetectDelay, HttpRead, run_sync
 from ...discovery_frontier import DiscoveryFrontier
 from ...discovery_paths import Text, concat_discovery_text
 from ...discovery_sources import SourceRead
+from ...discovery_spool import SpoolingStrings
 from ...discovery_values import DiskBackedText
+from ...http_headers import HttpAuthHeaderContext, http_auth_header_context
 from ...json_stream import JSONPath, JSONScalarStream
 from ...rendering import (
+    BooleanColorRule,
     CountColorRule,
     RegexColorRule,
     format_count_value,
     render_colored_marker_line,
     render_tagged_detail_line,
 )
+from ...scheduler import NestedSchedulerCancelled
 from ...servers import server_listen_port
 from ...stage_runtime import (
     StageTelemetryBuilder,
@@ -84,8 +90,25 @@ class QdrantLifecycleState:
     host: str | None = None
     port: int | None = None
     origin_resolved: bool = False
+    active_discovery_collector: DiscoveryCollector | None = None
+    active_discovery_record: dict[str, Any] | None = None
+    discover_enabled: bool = False
+    discover_started_at: float | None = None
+    discover_deadline: float | None = None
+    discovery_cancelled: Callable[[], bool] | None = None
+    reader_nonce: str = field(default_factory=lambda: uuid.uuid4().hex)
+    response_receipts: dict[str, Any] = field(default_factory=dict)
+    readonly_discovery: bool = False
+    catalogue_discovery_error: str | None = None
+    catalogue_discovery_bytes: int = 0
+    closed: bool = False
 
     def close(self) -> None:
+        self.closed = True
+        self.response_receipts.clear()
+        self.discovery_cancelled = None
+        self.active_discovery_collector = None
+        self.active_discovery_record = None
         if self.http is not None:
             self.http.close()
             self.http = None
@@ -111,6 +134,22 @@ def qdrant_lifecycle_state_factory(ctx: Any) -> QdrantLifecycleState:
 
 def _activate_qdrant_transport(state: QdrantLifecycleState) -> None:
     _THREAD_LOCAL_TRANSPORT.state = state
+
+
+def _configure_qdrant_discovery(ctx: Any) -> None:
+    state = ctx.lifecycle_state
+    if not isinstance(state, QdrantLifecycleState) or not bool(getattr(ctx.args, "discover", False)):
+        return
+    state.discover_enabled = True
+    if state.discover_started_at is None:
+        from ...discovery_options import DEFAULT_DISCOVER_TIME
+
+        started = getattr(ctx, "discovery_started_at", None)
+        state.discover_started_at = time.monotonic() if started is None else float(started)
+        state.discover_deadline = state.discover_started_at + float(
+            getattr(ctx.args, "discover_time", None) or DEFAULT_DISCOVER_TIME
+        )
+    state.discovery_cancelled = getattr(ctx, "cancelled", None)
 
 
 def _clip(text: str, width: int = 80) -> str:
@@ -208,10 +247,15 @@ def _http_json_request_steps(
         req_headers["Content-Type"] = "application/json"
 
     state = getattr(_THREAD_LOCAL_TRANSPORT, "state", None)
+    if isinstance(state, QdrantLifecycleState) and state.closed and state.discover_enabled:
+        return 0, None, "Qdrant discovery session is closed"
     cap = _DETECT_RESPONSE_CAP if path.partition("?")[0] in {"/", "/collections"} else 10 * 1024 * 1024
     if response_size_cap is not None:
         cap = min(cap, max(0, int(response_size_cap)))
     if isinstance(state, QdrantLifecycleState) and state.http is not None:
+        bound_discovery_request = state.discover_enabled and (
+            path == "/collections" or path.startswith("/collections/") or bool(headers)
+        )
         request_host = state.host or str(host)
         request_port = state.port or int(port)
         schemes = (
@@ -228,24 +272,55 @@ def _http_json_request_steps(
                 default_scheme=str(scheme),
                 override_bound_scheme=True,
             )
-            response = yield HttpRead(
-                state.http,
-                method,
-                url,
-                {"headers": req_headers, "body": body_bytes, "timeout": timeout, "response_size_cap": cap},
+            http_options: dict[str, Any] = {
+                "headers": req_headers,
+                "body": body_bytes,
+                "timeout": timeout,
+                "response_size_cap": cap,
+            }
+            if bound_discovery_request:
+                http_options["allow_cross_origin_redirects"] = False
+            response = yield HttpRead(state.http, method, url, http_options)
+            if bound_discovery_request and is_redirect_policy_error(response):
+                return 0, None, str(response.error)
+            discovery_size_boundary = (
+                state.discover_enabled
+                and method.upper() == "GET"
+                and (path == "/collections" or path.startswith("/collections/") and path.count("/") == 2)
+                and response.status == 200
+                and response.truncated
+                and response.error == "decompressed HTTP response exceeds limit"
             )
-            if response.error is None and not (
+            if (response.error is None or discovery_size_boundary) and not (
                 scheme == "http"
                 and http_response_requires_https(
                     response.status, getattr(response, "body", getattr(response, "text", ""))
                 )
             ):
-                state.scheme, state.host, state.port = http_response_origin(
+                observed_origin = http_response_origin(
                     response,
                     fallback_scheme=str(scheme),
                     fallback_host=request_host,
                     fallback_port=request_port,
                 )
+                if state.discover_enabled:
+                    requested = urllib.parse.urlsplit(url)
+                    requested_origin = (
+                        requested.scheme,
+                        requested.hostname,
+                        requested.port or (443 if requested.scheme == "https" else 80),
+                    )
+                    public_tls_upgrade = (
+                        path in {"/", "/service/info"}
+                        and not headers
+                        and requested_origin[0] == "http"
+                        and observed_origin[0] == "https"
+                        and observed_origin[1] == requested_origin[1]
+                    )
+                    if observed_origin != requested_origin and not public_tls_upgrade:
+                        state.response_receipts.clear()
+                        return 0, None, "cross-origin Qdrant discovery response cannot select a credential endpoint"
+                state.scheme, state.host, state.port = observed_origin
                 state.origin_resolved = True
                 break
         assert response is not None
@@ -257,6 +332,13 @@ def _http_json_request_steps(
             (method, url),
             {"headers": req_headers, "body": body_bytes, "timeout": timeout},
         )
+    if isinstance(state, QdrantLifecycleState) and state.discover_enabled:
+        from .response_reader import ResponseReceipt, remember
+
+        remember(state, method, path, url, req_headers, response)
+        receipt = state.response_receipts.get("info")
+        if isinstance(receipt, ResponseReceipt) and receipt.path == path and method.upper() == "GET":
+            return response.status, receipt, None
     if bool(getattr(response, "truncated", False)):
         return 0, None, "byte_budget" if response_size_cap is not None else "HTTP response exceeds limit"
     if response.error:
@@ -357,28 +439,126 @@ def _qdrant_error_text(payload: Any, *, fallback_status: int | None = None) -> s
 
 
 def _qdrant_collections_from_payload(payload: Any) -> list[str] | None:
-    if not isinstance(payload, dict):
+    if not isinstance(payload, Mapping):
+        return None
+    if "status" in payload and payload["status"] != "ok":
         return None
     result = payload.get("result")
-    if not isinstance(result, dict):
+    if not isinstance(result, Mapping):
         return None
     items = result.get("collections")
     if not isinstance(items, list):
         return None
+    from ...discovery_containers import DiskContainer
+    from ...discovery_spool import SpoolingStrings
+
+    if isinstance(payload, DiskContainer):
+        names_disk = SpoolingStrings()
+        try:
+            with DiscoveryFrontier() as seen_disk:
+                for item in items:
+                    if not isinstance(item, Mapping):
+                        return None
+                    name = item.get("name")
+                    if not isinstance(name, str) or not name:
+                        return None
+                    if seen_disk.claim(name):
+                        names_disk.append(name)
+            names_disk.finish()
+            return names_disk
+        except BaseException:
+            names_disk.finish()
+            raise
     names: list[str] = []
     seen: set[str] = set()
     for item in items:
         if not isinstance(item, dict):
-            continue
+            return None
         raw_name = item.get("name")
-        if not isinstance(raw_name, str):
-            continue
-        name = raw_name.strip()
-        if not name or name in seen:
+        if not isinstance(raw_name, str) or not raw_name:
+            return None
+        name = raw_name
+        if name in seen:
             continue
         seen.add(name)
         names.append(name)
     return names
+
+
+def _qdrant_names_view(names: list[str] | None) -> list[str]:
+    from ...discovery_spool import SpoolingStrings
+
+    return names if isinstance(names, SpoolingStrings) else list(names or [])
+
+
+def _qdrant_same_names(first: list[str], second: list[str]) -> bool:
+    if len(first) != len(second):
+        return False
+    with DiscoveryFrontier() as known:
+        for name in first:
+            known.claim(name)
+        return all(not known.claim(name) for name in second)
+
+
+def _qdrant_full_catalogue(ctx: Any, headers: dict[str, str] | None, *, selected: bool) -> Any:
+    """A capped response is a continuation witness, never an auth verdict."""
+    state = ctx.lifecycle_state
+    if not isinstance(state, QdrantLifecycleState) or not state.discover_enabled:
+        return None
+    from .response_reader import decode_response, take
+
+    receipt = take(state, "/collections", headers)
+    if receipt is None:
+        return None
+    state.readonly_discovery = True
+    if selected:
+        # The user's collection selector must not cause a new full catalogue
+        # GET merely to unlock its read-only information/scroll requests.
+        state.catalogue_discovery_error = "oversized catalogue not expanded for selected collection"
+        return receipt.response.status, None, state.catalogue_discovery_error, True
+    status, reply, error = decode_response(state, receipt, headers, float(getattr(ctx.args, "timeout", 5)))
+    state.catalogue_discovery_bytes = reply.bytes_read
+    state.catalogue_discovery_error = error
+    return status, reply.value, error, True
+
+
+def _qdrant_complete_anonymous_catalogue(ctx: Any, record: dict[str, Any], *, selected: bool) -> bool:
+    completed = _qdrant_full_catalogue(ctx, None, selected=selected)
+    if completed is None:
+        return False
+    status, payload, error, _owned = completed
+    names = _qdrant_collections_from_payload(payload)
+    if names is None:
+        return False
+    state = ctx.lifecycle_state
+    custom = bool(http_auth_header_context().custom_header_names)
+    complete = status == 200 and error is None
+    record.update(
+        collections=names,
+        collections_count=len(names) if complete else None,
+        collections_list_error=error,
+        collections_source="custom_headers" if custom else "anonymous",
+        status="open_no_auth" if complete and not custom else "unknown_auth",
+    )
+    if complete:
+        record.update(anonymous_access=None if custom else True, auth_required=None if custom else False)
+    state.action_headers = None
+    state.action_source = "custom_headers" if custom else "anonymous"
+    return True
+
+
+def _qdrant_key_rejected(status: int, payload: Any, error: str | None) -> bool:
+    return (
+        error is None
+        and status in {401, 403}
+        and str(_qdrant_error_text(payload) or "").casefold() == "invalid api key or jwt"
+    )
+
+
+def _qdrant_key_unknown_reason(status: int, detail: str | None) -> str:
+    return f"API-key proof unavailable; observed /collections status={status}; " + (
+        detail or "no complete independently protected collection response"
+    )
 
 
 def _qdrant_looks_like_response(payload: Any) -> bool:
@@ -457,12 +637,17 @@ def _qdrant_get_collection_info(
     response_meter: Callable[[int], bool] | None = None,
 ) -> tuple[int, Any, str | None]:
     encoded_name = urllib.parse.quote(collection_name, safe="")
+    state = getattr(_THREAD_LOCAL_TRANSPORT, "state", None)
+    if isinstance(state, QdrantLifecycleState) and state.discover_enabled:
+        # Scanning/spooling a full info object can outlive server keep-alive.
+        # Close this response rather than replaying the following scroll POST.
+        headers = {**dict(headers or {}), "Connection": "close"}
     budget_options: dict[str, Any] = {}
     if response_size_cap is not None:
         budget_options["response_size_cap"] = response_size_cap
     if response_meter is not None:
         budget_options["response_meter"] = response_meter
-    return _http_json_request(
+    result = _http_json_request(
         host,
         port,
         "GET",
@@ -471,6 +656,25 @@ def _qdrant_get_collection_info(
         headers=headers,
         **budget_options,
     )
+    if isinstance(state, QdrantLifecycleState) and state.discover_enabled:
+        from .response_reader import ResponseReceipt, decode_response, take
+
+        if isinstance(result[1], ResponseReceipt):
+            receipt = take(state, f"/collections/{encoded_name}", headers)
+            if receipt is not result[1]:
+                raise ValueError("Qdrant info receipt was replaced")
+            collector = state.active_discovery_collector
+            return decode_response(
+                state,
+                receipt,
+                headers,
+                timeout,
+                meter=response_meter,
+                on_complete_info=(lambda value: _qdrant_scan_cached_collection_info(collector, collection_name, value))
+                if collector is not None
+                else None,
+            )
+    return result
 
 
 def _qdrant_scroll_payloads(
@@ -501,7 +705,7 @@ def _qdrant_scroll_payloads(
                 source_evidence=evidence,
             )
             if not partial:
-                evidence.accept()
+                evidence.accept(count=0)
             return points, partial
 
 
@@ -767,6 +971,8 @@ def _qdrant_scroll_payloads_inner(
                 collector.partial(f"collection.{collection_name}", stream_error)
                 return points, True
             collector.mark_accessible_source()
+            if source_evidence is not None:
+                source_evidence.count = 1
             if streamed_point is not None:
                 if len(points) < 1000:
                     points.append(streamed_point)
@@ -805,6 +1011,10 @@ def _qdrant_scroll_payloads_inner(
         else:
             if not collector.add(f"collection.{collection_name}.page.{page_number + 1}", selected, charge=False):
                 return points, True
+            if source_evidence is not None and (selected or not page_points):
+                # One selected collection has completed content, even if a
+                # later scroll page is cancelled. Final completeness is separate.
+                source_evidence.count = 1
         if collector is not None:
             points.extend({"id": point["id"], "payload": None} for point in selected[: max(0, 1000 - len(points))])
         else:
@@ -1373,6 +1583,9 @@ def _audit_qdrant_host(
     attempts = max(1, retries + 1)
     last_error: str | None = None
     auth_headers = _qdrant_headers(api_key)
+    anonymous_header_context = http_auth_header_context()
+    credential_header_context = http_auth_header_context(auth_headers)
+    custom_auth = bool(anonymous_header_context.custom_header_names)
     ssrf_targets = list(ssrf_urls or [])
 
     for attempt in range(attempts):
@@ -1410,6 +1623,8 @@ def _audit_qdrant_host(
 
             anon_names = _qdrant_collections_from_payload(anon_col_payload) if anon_col_error is None else None
             anon_collections_ok = anon_col_status == 200 and isinstance(anon_names, list)
+            access_status = anon_col_status
+            access_read_ok = anon_collections_ok
 
             is_qdrant = False
             if _qdrant_is_root_payload(root_payload) or _qdrant_is_root_payload(root_auth_payload):
@@ -1451,45 +1666,52 @@ def _audit_qdrant_host(
             if anon_col_error is not None:
                 record["collections_list_error"] = anon_col_error
             elif anon_collections_ok:
-                anonymous_access = True
-                auth_required = False
+                anonymous_access = None if custom_auth else True
+                auth_required = None if custom_auth else False
                 collections = list(anon_names or [])
-                collections_source = "anonymous"
+                collections_source = "custom_headers" if custom_auth else "anonymous"
                 action_headers = None
-                action_source = "anonymous"
+                action_source = "custom_headers" if custom_auth else "anonymous"
                 record["collections_list_error"] = None
             elif anon_col_status in {401, 403}:
-                anonymous_access = False
-                auth_required = True
+                anonymous_access = None if custom_auth else False
+                auth_required = None if custom_auth else True
                 record["collections_list_error"] = _qdrant_error_text(anon_col_payload, fallback_status=anon_col_status)
                 if auth_headers:
                     auth_col_status, auth_col_payload, auth_col_error = _qdrant_get_collections(
                         host, port, timeout, headers=auth_headers
                     )
+                    access_status = auth_col_status
+                    access_read_ok = (
+                        auth_col_error is None
+                        and auth_col_status == 200
+                        and isinstance(_qdrant_collections_from_payload(auth_col_payload), list)
+                    )
                     if auth_col_error:
-                        api_key_access = False
+                        api_key_access = None
                         record["collections_list_error"] = auth_col_error
-                        if "invalid api key or jwt" in str(auth_col_error).lower():
-                            credential_state = "invalid"
                     else:
                         auth_names = _qdrant_collections_from_payload(auth_col_payload)
                         if auth_col_status == 200 and isinstance(auth_names, list):
-                            api_key_access = True
-                            credential_state = "valid"
+                            api_key_access = True if anonymous_access is False else None
+                            credential_state = "valid" if anonymous_access is False else "unverified"
                             collections = list(auth_names)
-                            collections_source = "api_key"
+                            collections_source = "custom_headers" if custom_auth else "api_key"
                             action_headers = auth_headers
-                            action_source = "api_key"
+                            action_source = "custom_headers" if custom_auth else "api_key"
                             record["collections_list_error"] = None
                         elif auth_col_status in {401, 403}:
-                            api_key_access = False
+                            api_key_access = False if credential_header_context.matches_intended_credentials else None
                             record["collections_list_error"] = _qdrant_error_text(
                                 auth_col_payload, fallback_status=auth_col_status
                             )
-                            if "invalid api key or jwt" in str(record["collections_list_error"]).lower():
+                            if (
+                                _qdrant_key_rejected(auth_col_status, auth_col_payload, auth_col_error)
+                                and credential_header_context.matches_intended_credentials
+                            ):
                                 credential_state = "invalid"
                         else:
-                            api_key_access = False
+                            api_key_access = None
                             record["collections_list_error"] = _qdrant_error_text(
                                 auth_col_payload, fallback_status=auth_col_status
                             )
@@ -1500,42 +1722,63 @@ def _audit_qdrant_host(
                     auth_col_status, auth_col_payload, auth_col_error = _qdrant_get_collections(
                         host, port, timeout, headers=auth_headers
                     )
+                    access_status = auth_col_status
+                    access_read_ok = (
+                        auth_col_error is None
+                        and auth_col_status == 200
+                        and isinstance(_qdrant_collections_from_payload(auth_col_payload), list)
+                    )
                     if auth_col_error:
-                        api_key_access = False
-                        if "invalid api key or jwt" in str(auth_col_error).lower():
-                            credential_state = "invalid"
+                        api_key_access = None
+                        record["collections_list_error"] = auth_col_error
                     else:
                         auth_names = _qdrant_collections_from_payload(auth_col_payload)
                         if auth_col_status == 200 and isinstance(auth_names, list):
-                            api_key_access = True
-                            credential_state = "valid"
+                            api_key_access = None
+                            credential_state = "unverified"
                             collections = list(auth_names)
-                            collections_source = "api_key"
+                            collections_source = "custom_headers" if custom_auth else "api_key"
                             action_headers = auth_headers
-                            action_source = "api_key"
+                            action_source = "custom_headers" if custom_auth else "api_key"
                             if anonymous_access is None:
                                 auth_required = None
                             record["collections_list_error"] = None
                         elif auth_col_status in {401, 403}:
-                            api_key_access = False
+                            api_key_access = False if credential_header_context.matches_intended_credentials else None
                             record["collections_list_error"] = _qdrant_error_text(
                                 auth_col_payload, fallback_status=auth_col_status
                             )
-                            if "invalid api key or jwt" in str(record["collections_list_error"]).lower():
+                            if (
+                                _qdrant_key_rejected(auth_col_status, auth_col_payload, auth_col_error)
+                                and credential_header_context.matches_intended_credentials
+                            ):
                                 credential_state = "invalid"
                         else:
-                            api_key_access = False
+                            api_key_access = None
                             record["collections_list_error"] = _qdrant_error_text(
                                 auth_col_payload, fallback_status=auth_col_status
                             )
 
             record["anonymous_access"] = anonymous_access
             record["auth_required"] = auth_required
+            record.update(
+                _qdrant_header_evidence(
+                    credential_header_context if auth_headers else anonymous_header_context,
+                    status=access_status,
+                    read_ok=access_read_ok,
+                    supplied=bool(auth_headers),
+                    verification_complete=credential_state in {"valid", "invalid"},
+                )
+            )
             record["api_key_access"] = api_key_access
-            record["credential_state"] = credential_state if auth_headers else None
+            record["credential_state"] = (credential_state or "unverified") if auth_headers else None
             record["provided_credentials_ok"] = (
                 True if credential_state == "valid" else False if credential_state == "invalid" else None
             )
+            if auth_headers and record["provided_credentials_ok"] is None:
+                reason = _qdrant_key_unknown_reason(access_status, record.get("collections_list_error"))
+                prior_reason = record.get("credential_verification_reason")
+                record["credential_verification_reason"] = f"{prior_reason}; {reason}" if prior_reason else reason
             record["collections"] = collections
             record["collections_source"] = collections_source
             record["collections_count"] = len(collections) if isinstance(collections, list) else None
@@ -1706,13 +1949,31 @@ def _format_record(record: dict[str, Any], output_format: str) -> str:
     err = _clip(str(record.get("error") or "-"), 96)
     collections_count = record.get("collections_count")
     collections_text = format_count_value(collections_count)
+    verdict = record.get("provided_credentials_ok")
+    if record.get("is_qdrant") is not False and (
+        record.get("api_key_provided") is True or verdict is True or verdict is False or status == "open_auth"
+    ):
+        if verdict is True:
+            return f"{prefix} [+] API key accepted (collections:{collections_text})"
+        if verdict is False:
+            return f"{prefix} [-] API key rejected"
+        reason = "custom HTTP authentication headers" if record.get("http_auth_context") else "verification unavailable"
+        if record.get("anonymous_access") is True and not record.get("http_auth_context"):
+            reason = "public endpoint"
+        return f"{prefix} [*] API key unverified (reason:{reason})"
     if status == "open_no_auth":
         return ""
-    if status == "open_auth":
-        return f"{prefix} [+] API key accepted (collections:{collections_text})"
     if status == "auth_required":
         return ""
     if status == "unknown_auth":
+        if record.get("http_auth_context"):
+            if record.get("provided_credentials_ok") is False:
+                return f"{prefix} [-] API key rejected"
+            return (
+                f"{prefix} [*] API key unverified (reason:custom HTTP authentication headers)"
+                if record.get("api_key_provided")
+                else ""
+            )
         line = f"{prefix} [!] auth status unknown"
         detail = str(record.get("collections_list_error") or "").strip()
         if detail:
@@ -1726,11 +1987,15 @@ def _format_record(record: dict[str, Any], output_format: str) -> str:
 
 
 def _format_detail_records(record: dict[str, Any], output_format: str, *, debug: bool = False) -> list[str]:
+    if output_format == "txt" and record.get("_qdrant_views_streamed"):
+        return []
     show_collections = bool(record.get("show_collections"))
-    dump_requested = bool(record.get("dump"))
     collection_selector = str(record.get("collection_name") or "").strip()
     collections = record.get("collections")
     collection_dump_items = record.get("collection_dump_items")
+    dump_requested = bool(record.get("dump")) and (
+        collection_dump_items is not None or record.get("collection_dump_error") is not None
+    )
     edit_probe = record.get("edit_probe")
     logger_probe = record.get("logger_probe")
     ghsa_check = record.get("ghsa_f632_vm87_2m2f")
@@ -1855,7 +2120,11 @@ def _format_detail_records(record: dict[str, Any], output_format: str, *, debug:
         if dump_requested and dump_items:
             selector_suffix = f" (name:{collection_selector})" if collection_selector else ""
             lines.append(f"{prefix} [*] Collections Dump{selector_suffix}")
-        if isinstance(collections, list):
+        if isinstance(collections, SpoolingStrings):
+            # Auth/detect phase output is a bounded summary. The data hook or
+            # cancellation materializer owns the full streamed catalogue.
+            pass
+        elif isinstance(collections, list):
             if not collections:
                 lines.append(f"{prefix} <no collections>")
             for name in collections:
@@ -1988,10 +2257,19 @@ def _render_colored_qdrant_line(console: Console, line: str) -> bool:
         console,
         line,
         tag=_QDRANT_TAG,
+        include_auth_required=False,
+        booleans=(
+            BooleanColorRule(
+                "auth required", true_color="bright_green", false_color="true_red", unknown_color="orange"
+            ),
+        ),
         regexes=(
             RegexColorRule(r"(?i)\(idor:true\)", "true_red"),
             RegexColorRule(r"API key accepted", "true_red"),
             RegexColorRule(r"RCE:potential", "orange"),
+            RegexColorRule(r"API key unverified", "orange"),
+            RegexColorRule(r"API key rejected", "white"),
+            RegexColorRule(r"\(reason:([^)]*)\)", "orange", 1),
         ),
         counts=(
             CountColorRule("collections", "true_red", unknown_color="orange", zero_color="bright_green"),
@@ -2055,7 +2333,13 @@ def _call_audit_qdrant_host_with_stage_debug(
     telemetry.stage(_STAGE_DETECT_PROTOCOL, detect_result, detect_error, 0)
 
     auth_result = "ok" if is_qdrant and status in _QDRANT_DEEP_STATUSES.union({"auth_required"}) else detect_result
-    telemetry.stage(_STAGE_AUTH_INFERENCE, auth_result, detect_error if auth_result == "error" else None, 0)
+    auth_error = detect_error if auth_result == "error" else None
+    if is_qdrant and result.get("auth_inference_error"):
+        auth_result, auth_error = "partial", str(result["auth_inference_error"])
+    if is_qdrant and result.get("credential_verification_reason") and result.get("provided_credentials_ok") is None:
+        auth_result, auth_error = "partial", str(result["credential_verification_reason"])
+        telemetry.debug("API key verification unavailable reason=" + auth_error)
+    telemetry.stage(_STAGE_AUTH_INFERENCE, auth_result, auth_error, 0)
 
     if run_deep_checks and status in _QDRANT_DEEP_STATUSES:
         telemetry.stage(_STAGE_ACCESS_CAPABILITIES, "ok", None, 0)
@@ -2088,6 +2372,40 @@ def _merge_stage2_record(detect_record: dict[str, Any], deep_record: dict[str, A
     return merge_stage_records(detect_record, deep_record)
 
 
+def _qdrant_header_evidence(
+    context: HttpAuthHeaderContext,
+    *,
+    status: int,
+    read_ok: bool,
+    supplied: bool,
+    verification_complete: bool = False,
+    debug_emit: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    if not context.custom_header_names:
+        return {}
+    reason = (
+        "submitted API key is replaced or confounded by custom HTTP authentication headers: "
+        if supplied and not context.matches_intended_credentials
+        else "anonymous control carries custom HTTP authentication headers: "
+    ) + ", ".join(context.custom_header_names)
+    event = "http_auth_context source=custom_headers reason=" + reason
+    if debug_emit is not None:
+        debug_emit(event)
+    return {
+        "http_auth_context": {
+            "source": "custom_headers",
+            "header_names": list(context.custom_header_names),
+            "replaced_header_names": list(context.replaced_header_names),
+            "request_access": "allowed" if read_ok else "denied" if status in {401, 403} else "unknown",
+            "reason": reason,
+        },
+        "auth_inference_error": reason,
+        "debug_events": [event],
+        "debug_events_streamed": debug_emit is not None,
+        **({"credential_verification_reason": reason} if supplied and not verification_complete else {}),
+    }
+
+
 def detect_qdrant(ctx: Any, options: dict[str, Any]) -> dict[str, Any]:
     return run_sync(_detect_qdrant_steps(ctx, options))
 
@@ -2097,6 +2415,7 @@ def _detect_qdrant_steps(ctx: Any, options: dict[str, Any]) -> Any:
     if not isinstance(state, QdrantLifecycleState):
         raise TypeError("qdrant lifecycle state is unavailable")
     _activate_qdrant_transport(state)
+    _configure_qdrant_discovery(ctx)
     attempts = max(1, int(getattr(ctx.args, "retries", 0) or 0) + 1)
     last_error: str | None = None
     record = _empty_qdrant_record(
@@ -2143,33 +2462,55 @@ def _detect_qdrant_steps(ctx: Any, options: dict[str, Any]) -> Any:
             is_qdrant = info_error is None and info_status == 200 and _qdrant_looks_like_response(info_payload)
         if is_qdrant:
             anonymous_ok = col_status == 200 and isinstance(names, list)
+            header_context = http_auth_header_context()
+            custom_auth = bool(header_context.custom_header_names)
+            source = "custom_headers" if custom_auth else "anonymous"
             record.update(
                 {
                     "timestamp": utc_now_iso(),
                     "is_qdrant": True,
                     "status": (
                         "open_no_auth"
-                        if anonymous_ok
+                        if anonymous_ok and not custom_auth
                         else "auth_required"
-                        if col_status in {401, 403}
+                        if col_status in {401, 403} and not custom_auth
                         else "unknown_auth"
                     ),
-                    "auth_required": False if anonymous_ok else True if col_status in {401, 403} else None,
-                    "anonymous_access": True if anonymous_ok else False if col_status in {401, 403} else None,
+                    "auth_required": None
+                    if custom_auth
+                    else False
+                    if anonymous_ok
+                    else True
+                    if col_status in {401, 403}
+                    else None,
+                    "anonymous_access": None
+                    if custom_auth
+                    else True
+                    if anonymous_ok
+                    else False
+                    if col_status in {401, 403}
+                    else None,
                     "version": _qdrant_extract_version(root_payload),
-                    "collections": list(names or []) if anonymous_ok else None,
+                    "collections": _qdrant_names_view(names) if anonymous_ok else None,
                     "collections_count": len(names or []) if anonymous_ok else None,
-                    "collections_source": "anonymous" if anonymous_ok else None,
+                    "collections_source": source if anonymous_ok else None,
                     "collections_list_error": (
                         None
                         if anonymous_ok
                         else col_error or _qdrant_error_text(col_payload, fallback_status=col_status)
                     ),
                     "error": None,
+                    **_qdrant_header_evidence(
+                        header_context,
+                        status=col_status,
+                        read_ok=anonymous_ok,
+                        supplied=False,
+                        debug_emit=getattr(ctx, "debug_emit", None),
+                    ),
                 }
             )
             state.action_headers = None
-            state.action_source = "anonymous" if anonymous_ok else None
+            state.action_source = source if anonymous_ok else None
             break
         last_error = col_error or root_error
         if last_error is None:
@@ -2193,28 +2534,47 @@ def authenticate_qdrant(ctx: Any, detect_record: Any, _options: dict[str, Any]) 
     if not isinstance(state, QdrantLifecycleState):
         raise TypeError("qdrant lifecycle state is unavailable")
     _activate_qdrant_transport(state)
+    _configure_qdrant_discovery(ctx)
     record = dict(detect_record.to_dict() if hasattr(detect_record, "to_dict") else detect_record)
     api_key = str(ctx.credential.token or "").strip()
     if not api_key:
         return record
     headers = _qdrant_headers(api_key)
+    header_context = http_auth_header_context(headers)
+    custom_auth = bool(header_context.custom_header_names)
+    source = "custom_headers" if custom_auth else "api_key"
     status, payload, error = _qdrant_get_collections(
         str(ctx.host),
         int(ctx.port),
         float(getattr(ctx.args, "timeout", 5.0)),
         headers=headers,
     )
+    owned_continuation = _qdrant_full_catalogue(ctx, headers, selected=bool(_options.get("collection_name")))
+    partial_names: list[str] | None = None
+    if owned_continuation is not None:
+        status, payload, error, _owned = owned_continuation
+        if error is not None:
+            partial_names = _qdrant_collections_from_payload(payload)
+        # A previously oversized public catalogue must not become proof of a
+        # supplied key. Resolve that independent control only on this new
+        # continuation or when the supplied key cannot open the old gate.
+        _qdrant_complete_anonymous_catalogue(ctx, record, selected=bool(_options.get("collection_name")))
+    elif error is not None or status in {401, 403}:
+        _qdrant_complete_anonymous_catalogue(ctx, record, selected=bool(_options.get("collection_name")))
     names = _qdrant_collections_from_payload(payload) if error is None else None
     ok = status == 200 and isinstance(names, list)
-    rejected = (
-        status in {401, 403}
-        and "invalid api key or jwt" in str(error or _qdrant_error_text(payload, fallback_status=status)).lower()
-    )
+    rejected = _qdrant_key_rejected(status, payload, error) and header_context.matches_intended_credentials
     record.update(
         {
             "timestamp": utc_now_iso(),
             "api_key_provided": True,
-            "api_key_access": bool(ok),
+            "api_key_access": (
+                True
+                if ok and record.get("anonymous_access") is False
+                else False
+                if status in {401, 403} and header_context.matches_intended_credentials
+                else None
+            ),
             # A public collection list is no evidence that the supplied key
             # was checked. A shaped response after anonymous denial is.
             "provided_credentials_ok": (
@@ -2225,17 +2585,54 @@ def authenticate_qdrant(ctx: Any, detect_record: Any, _options: dict[str, Any]) 
             else "invalid"
             if rejected
             else "unverified",
+            **_qdrant_header_evidence(
+                header_context,
+                status=status,
+                read_ok=ok,
+                supplied=True,
+                verification_complete=rejected or ok and record.get("anonymous_access") is False,
+                debug_emit=getattr(ctx, "debug_emit", None),
+            ),
         }
     )
+    if record["provided_credentials_ok"] is None:
+        detail = (
+            error or _qdrant_error_text(payload, fallback_status=status)
+            if not ok
+            else (
+                "public catalogue does not verify API key"
+                if record.get("anonymous_access") is True
+                else "anonymous collection access was not proven denied"
+            )
+        )
+        reason = _qdrant_key_unknown_reason(status, detail)
+        prior_reason = record.get("credential_verification_reason")
+        record["credential_verification_reason"] = f"{prior_reason}; {reason}" if prior_reason else reason
+        debug = getattr(ctx, "debug_emit", None)
+        if callable(debug):
+            debug("API key verification unavailable reason=" + record["credential_verification_reason"])
     if ok:
         state.action_headers = headers
-        state.action_source = "api_key"
+        state.action_source = source
         record.update(
             {
-                "status": "open_auth" if record.get("anonymous_access") is not True else "open_no_auth",
-                "collections": list(names or []),
+                "status": "unknown_auth"
+                if custom_auth
+                else "open_auth"
+                if record.get("provided_credentials_ok") is True
+                else "open_no_auth"
+                if record.get("anonymous_access") is True
+                else "unknown_auth",
+                "collections": _qdrant_names_view(names),
                 "collections_count": len(names or []),
-                "collections_source": "api_key",
+                "collections_source": source
+                if custom_auth
+                else "anonymous"
+                if record.get("anonymous_access") is True
+                and isinstance(record.get("collections"), list)
+                and all(isinstance(name, str) for name in record["collections"])
+                and _qdrant_same_names(record["collections"], names or [])
+                else "api_key",
                 "collections_list_error": None,
                 "error": None,
             }
@@ -2243,52 +2640,148 @@ def authenticate_qdrant(ctx: Any, detect_record: Any, _options: dict[str, Any]) 
     elif record.get("anonymous_access") is not True:
         record.update(
             {
-                "status": "auth_required",
+                "status": "unknown_auth" if custom_auth else "auth_required",
                 "collections_list_error": error or _qdrant_error_text(payload, fallback_status=status),
             }
         )
+        if (
+            owned_continuation is not None
+            and status == 200
+            and (partial_names is not None or bool(_options.get("collection_name")))
+        ):
+            record.update(
+                status="unknown_auth", collections=partial_names, collections_count=None, collections_source=source
+            )
+            state.action_headers = headers
+            state.action_source = source
     return record
+
+
+def _qdrant_scan_cached_collection_info(
+    collector: DiscoveryCollector, collection_name: str, payload: Any
+) -> str | None:
+    """Scan a retained successful response, without another request or byte charge."""
+    if (
+        not isinstance(payload, Mapping)
+        or ("status" in payload and payload["status"] != "ok")
+        or not isinstance(payload.get("result"), Mapping)
+    ):
+        return "invalid_collection_info"
+    result = payload["result"]
+    config = result.get("config")
+    optimizer_status = result.get("optimizer_status")
+    if (
+        result.get("status") not in ("green", "yellow", "grey", "red")
+        or type(result.get("segments_count")) is not int
+        or result["segments_count"] < 0
+        or not isinstance(result.get("payload_schema"), Mapping)
+        or not isinstance(config, Mapping)
+        or any(not isinstance(config.get(key), Mapping) for key in ("params", "hnsw_config", "optimizer_config"))
+        or not (
+            optimizer_status == "ok"
+            or isinstance(optimizer_status, Mapping)
+            and isinstance(optimizer_status.get("error"), (str, DiskBackedText))
+        )
+    ):
+        return "invalid_collection_info"
+    complete = collector.add(
+        f"collection.{collection_name}.info",
+        result,
+        charge=False,
+        prefer_specific=True,
+        location={
+            "source_kind": "collection_configuration",
+            "object": "/collections/" + urllib.parse.quote(collection_name, safe=""),
+            "collection": collection_name,
+        },
+    )
+    return None if complete else "collection_info_scan_incomplete"
 
 
 def collect_qdrant_data(ctx: Any, source_record: Any, options: dict[str, Any]) -> dict[str, Any]:
     state = ctx.lifecycle_state
+    try:
+        return _collect_qdrant_data_inner(ctx, source_record, options)
+    except NestedSchedulerCancelled as exc:
+        if not isinstance(state, QdrantLifecycleState):
+            raise
+        collector = state.active_discovery_collector
+        record = state.active_discovery_record
+        if collector is None or record is None or collector.source_manifest is None:
+            raise
+        completed_content = bool(collector.findings) or any(
+            row["id"] in {"qdrant.collection_info", "qdrant.point_payloads"} and row["read"] > 0
+            for row in collector.source_manifest.result()
+        )
+        if not completed_content:
+            raise
+        reason = str(exc) or "Qdrant discovery cancelled"
+        record.update(cancelled=True, error=reason, payload_discovery_partial=True)
+        record.setdefault("payload_discovery_errors", []).append({"error": reason})
+        collector.partial("discovery", "cancelled")
+        record["content_discovery"] = collector.result()
+        state.deep_record = record
+        return record
+    finally:
+        if isinstance(state, QdrantLifecycleState):
+            state.active_discovery_collector = None
+            state.active_discovery_record = None
+
+
+def _collect_qdrant_data_inner(ctx: Any, source_record: Any, options: dict[str, Any]) -> dict[str, Any]:
+    state = ctx.lifecycle_state
     if not isinstance(state, QdrantLifecycleState):
         raise TypeError("qdrant lifecycle state is unavailable")
     _activate_qdrant_transport(state)
+    _configure_qdrant_discovery(ctx)
     if state.deep_record is not None:
         return state.deep_record
     record = dict(source_record.to_dict() if hasattr(source_record, "to_dict") else source_record)
+    if record.get("collections") is None and state.action_headers is None:
+        _qdrant_complete_anonymous_catalogue(ctx, record, selected=bool(options.get("collection_name")))
     headers = state.action_headers
     action_source = state.action_source or ("anonymous" if headers is None else "api_key")
     collections = record.get("collections")
     collection_name = options["collection_name"]
     timeout = float(getattr(ctx.args, "timeout", 5.0))
     host, port = str(ctx.host), int(ctx.port)
-    discovery_collector = (
-        DiscoveryCollector("qdrant", ctx, record) if bool(getattr(ctx.args, "discover", False)) else None
-    )
+    from .completed_discovery import build_collector
+
+    discovery_collector = build_collector(ctx, record, state) if bool(getattr(ctx.args, "discover", False)) else None
+    state.active_discovery_collector = discovery_collector
+    state.active_discovery_record = record
 
     if discovery_collector is not None:
+        if state.discover_deadline is not None:
+            discovery_collector.deadline = min(discovery_collector.deadline, state.discover_deadline)
         discovery_collector.declare_sources("collection_catalog", "collection_info", "point_payloads")
+        for offset in range(0, state.catalogue_discovery_bytes, 65_536):
+            if not discovery_collector.charge(min(65_536, state.catalogue_discovery_bytes - offset)):
+                break
         if not collection_name:
             with discovery_collector.source_attempt(
                 "qdrant.collection_catalog", scope="selected_identity_cached_validated_collection_names"
             ) as evidence:
                 if isinstance(collections, list) and not record.get("collections_list_error"):
                     evidence.accept()
+                if state.catalogue_discovery_error:
+                    discovery_collector.partial("collection_catalog", state.catalogue_discovery_error)
 
     if bool(options["dump_requested"]):
-        dump_targets = [collection_name] if collection_name else list(collections or [])
+        from ...discovery_spool import SpoolingRecords
+
+        dump_targets = [collection_name] if collection_name else (collections or [])
+        target_count = len(dump_targets)
         if options["dump_limit"] is not None:
-            dump_targets = dump_targets[: int(options["dump_limit"])]
-        record["collection_dump_items"] = []
-        if not dump_targets:
+            target_count = min(target_count, int(options["dump_limit"]))
+        record["collection_dump_items"] = SpoolingRecords() if discovery_collector is not None else []
+        if not target_count:
             record["collection_dump_error"] = (
                 "authentication required for collection dump"
                 if str(record.get("status") or "") == "auth_required"
                 else "no collections available for dump"
             )
-        for name in dump_targets:
+        for name in islice(dump_targets, target_count):
             info_options: dict[str, Any] = {}
             info_timeout = timeout
             if discovery_collector is not None:
@@ -2308,10 +2801,12 @@ def collect_qdrant_data(ctx: Any, source_record: Any, options: dict[str, Any]) -
                 status, payload, error = _qdrant_get_collection_info(
                     host, port, info_timeout, str(name), headers=headers, **info_options
                 )
-                if evidence is not None:
-                    evidence.status = status
-                    if status == 200 and error is None:
-                        evidence.accept()
+                from .response_reader import DiscoveryResponse, compact
+
+                streamed = payload if isinstance(payload, DiscoveryResponse) else None
+                if streamed is not None:
+                    payload = streamed.value
+                info_scan_error = None
                 record["collection_dump_items"].append(
                     {
                         "name": str(name),
@@ -2319,38 +2814,78 @@ def collect_qdrant_data(ctx: Any, source_record: Any, options: dict[str, Any]) -
                         "status": status,
                         "error": error
                         or (None if status == 200 else _qdrant_error_text(payload, fallback_status=status)),
-                        "info_raw": _json_compact(payload) if error is None and status == 200 else None,
+                        "info_raw": compact(payload)
+                        if streamed is not None and error is None and status == 200
+                        else _json_compact(payload)
+                        if error is None and status == 200
+                        else None,
                     }
                 )
+                if evidence is not None:
+                    evidence.status = status
+                    if status == 200 and (error is None or streamed is not None):
+                        assert discovery_collector is not None
+                        info_scan_error = (
+                            streamed.scan_error
+                            if streamed is not None and streamed.scanned
+                            else _qdrant_scan_cached_collection_info(discovery_collector, str(name), payload)
+                        )
+                        if info_scan_error is None and error is None:
+                            evidence.accept()
             if bool(getattr(ctx.args, "discover", False)):
-                if error is not None or status != 200:
+                if error is not None or status != 200 or info_scan_error is not None:
                     record["payload_discovery_partial"] = True
                     record.setdefault("payload_discovery_errors", []).append(
                         {
                             "collection": str(name),
-                            "error": error or _qdrant_error_text(payload, fallback_status=status),
+                            "error": error or info_scan_error or _qdrant_error_text(payload, fallback_status=status),
                         }
                     )
                     if discovery_collector is not None:
                         discovery_collector.partial(
                             f"collection.{name}",
                             error
+                            or info_scan_error
                             or _qdrant_error_text(payload, fallback_status=status)
                             or "collection info unavailable",
                         )
-                points, partial = _qdrant_scroll_payloads(
-                    host, port, timeout, str(name), headers=headers, collector=discovery_collector
-                )
+                try:
+                    points, partial = _qdrant_scroll_payloads(
+                        host, port, timeout, str(name), headers=headers, collector=discovery_collector
+                    )
+                except NestedSchedulerCancelled as exc:
+                    if discovery_collector is None or discovery_collector.source_manifest is None:
+                        raise
+                    completed_content = any(
+                        source["id"] in {"qdrant.collection_info", "qdrant.point_payloads"} and source["read"] > 0
+                        for source in discovery_collector.source_manifest.result()
+                    )
+                    if not completed_content:
+                        raise
+                    reason = str(exc) or "collection point discovery cancelled"
+                    record["cancelled"] = True
+                    record["error"] = reason
+                    record["payload_discovery_partial"] = True
+                    record.setdefault("payload_discovery_errors", []).append({"collection": str(name), "error": reason})
+                    discovery_collector.partial(f"collection.{name}", "cancelled")
+                    record["content_discovery"] = discovery_collector.result()
+                    state.deep_record = record
+                    return record
                 record["payload_discovery_partial"] = bool(record.get("payload_discovery_partial") or partial)
-                record.setdefault("payload_discovery_items", []).append({"collection": str(name), "points": points})
+                if "payload_discovery_items" not in record:
+                    record["payload_discovery_items"] = SpoolingRecords() if discovery_collector is not None else []
+                record["payload_discovery_items"].append({"collection": str(name), "points": points})
                 if discovery_collector is not None and not discovery_collector.allowed():
                     break
         if discovery_collector is not None:
-            if not dump_targets and isinstance(collections, list):
+            if not target_count and isinstance(collections, list):
                 discovery_collector.mark_accessible_source()
             record["content_discovery"] = discovery_collector.result()
 
     edit_target = collection_name or (str(collections[0]) if isinstance(collections, list) and collections else None)
+    if state.readonly_discovery:
+        state.deep_record = record
+        return record
     if edit_target:
         edit_probe = _qdrant_edit_probe_empty_patch(host, port, timeout, edit_target, headers=headers)
         edit_probe["source"] = action_source
