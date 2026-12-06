@@ -180,7 +180,7 @@ def test_rabbitmq_generic_denial_and_embedded_title_do_not_confirm(monkeypatch, 
     root = SimpleNamespace(status=200, body=body.encode(), headers={}, error=None)
     client = SimpleNamespace(
         base_url="http://qa",
-        get=lambda path: root if path == "/" else api,
+        get=lambda path, *, accept=None: root if path == "/" else api,
         collection=lambda *args, **kwargs: SimpleNamespace(status="denied", items=[]),
     )
     monkeypatch.setattr(rabbitmq, "_state", lambda ctx: SimpleNamespace(resolve=lambda: api, client=lambda: client))

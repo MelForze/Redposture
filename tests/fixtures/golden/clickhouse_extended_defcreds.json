@@ -153,7 +153,7 @@
     "credential_attempts": [
       {
         "credential_capabilities": {},
-        "error": "Code: 516.\nDB::Exception: admin: Authentication failed: password is incorrect, or there is no user with such name.. Stack trace:\n\n0. DB::Exception::Exception(DB::Exception::Mess...",
+        "error": "Code: 516.\nDB::Exception: admin: Authentication failed: password is incorrect, or there is no user with such name.. Stack trace:\n\n0. DB::Exception::Exception(DB::Exception::MessageMasked&&, int, bool) @ 0x000000000bc5ad84\n1. DB::Exception::Exception(PreformattedMessage&&, int) @ 0x000000000759e65c\n2. DB::AccessControl::authenticate(DB::Credentials const&, Poco::Net::IPAddress const&, String const&) const @ 0x000000000e69bac4\n3. DB::Session::authenticate(DB::Credentials const&, Poco::Net::SocketAddress const&) @ 0x000000000f4acb40\n4. DB::TCPHandler::receiveHello() @ 0x00000000105cc4c4\n5. DB::TCPHandler::runImpl() @ 0x00000000105c2bf0\n6. DB::TCPHandler::run() @ 0x00000000105da408\n7. Poco::Net::TCPServerConnection::start() @ 0x0000000012d5ad18\n8. Poco::Net::TCPServerDispatcher::run() @ 0x0000000012d5b1f4\n9. Poco::PooledThread::run() @ 0x0000000012d26234\n10. Poco::ThreadImpl::runnableEntry(void*) @ 0x0000000012d24670\n11. start_thread @ 0x0000000000007624\n12. ? @ 0x00000000000d162c",
         "ok": false,
         "password": "admin",
         "source": "default",
@@ -162,7 +162,7 @@
       },
       {
         "credential_capabilities": {},
-        "error": "Code: 516.\nDB::Exception: admin: Authentication failed: password is incorrect, or there is no user with such name.. Stack trace:\n\n0. DB::Exception::Exception(DB::Exception::Mess...",
+        "error": "Code: 516.\nDB::Exception: admin: Authentication failed: password is incorrect, or there is no user with such name.. Stack trace:\n\n0. DB::Exception::Exception(DB::Exception::MessageMasked&&, int, bool) @ 0x000000000bc5ad84\n1. DB::Exception::Exception(PreformattedMessage&&, int) @ 0x000000000759e65c\n2. DB::AccessControl::authenticate(DB::Credentials const&, Poco::Net::IPAddress const&, String const&) const @ 0x000000000e69bac4\n3. DB::Session::authenticate(DB::Credentials const&, Poco::Net::SocketAddress const&) @ 0x000000000f4acb40\n4. DB::TCPHandler::receiveHello() @ 0x00000000105cc4c4\n5. DB::TCPHandler::runImpl() @ 0x00000000105c2bf0\n6. DB::TCPHandler::run() @ 0x00000000105da408\n7. Poco::Net::TCPServerConnection::start() @ 0x0000000012d5ad18\n8. Poco::Net::TCPServerDispatcher::run() @ 0x0000000012d5b1f4\n9. Poco::PooledThread::run() @ 0x0000000012d26234\n10. Poco::ThreadImpl::runnableEntry(void*) @ 0x0000000012d24670\n11. start_thread @ 0x0000000000007624\n12. ? @ 0x00000000000d162c",
         "ok": false,
         "password": "changeme",
         "source": "default",
@@ -171,7 +171,7 @@
       },
       {
         "credential_capabilities": {},
-        "error": "Code: 516.\nDB::Exception: admin: Authentication failed: password is incorrect, or there is no user with such name.. Stack trace:\n\n0. DB::Exception::Exception(DB::Exception::Mess...",
+        "error": "Code: 516.\nDB::Exception: admin: Authentication failed: password is incorrect, or there is no user with such name.. Stack trace:\n\n0. DB::Exception::Exception(DB::Exception::MessageMasked&&, int, bool) @ 0x000000000bc5ad84\n1. DB::Exception::Exception(PreformattedMessage&&, int) @ 0x000000000759e65c\n2. DB::AccessControl::authenticate(DB::Credentials const&, Poco::Net::IPAddress const&, String const&) const @ 0x000000000e69bac4\n3. DB::Session::authenticate(DB::Credentials const&, Poco::Net::SocketAddress const&) @ 0x000000000f4acb40\n4. DB::TCPHandler::receiveHello() @ 0x00000000105cc4c4\n5. DB::TCPHandler::runImpl() @ 0x00000000105c2bf0\n6. DB::TCPHandler::run() @ 0x00000000105da408\n7. Poco::Net::TCPServerConnection::start() @ 0x0000000012d5ad18\n8. Poco::Net::TCPServerDispatcher::run() @ 0x0000000012d5b1f4\n9. Poco::PooledThread::run() @ 0x0000000012d26234\n10. Poco::ThreadImpl::runnableEntry(void*) @ 0x0000000012d24670\n11. start_thread @ 0x0000000000007624\n12. ? @ 0x00000000000d162c",
         "ok": false,
         "password": "password",
         "source": "default",
@@ -180,7 +180,7 @@
       },
       {
         "credential_capabilities": {},
-        "error": "Code: 516.\nDB::Exception: clickhouse: Authentication failed: password is incorrect, or there is no user with such name.. Stack trace:\n\n0. DB::Exception::Exception(DB::Exception:...",
+        "error": "Code: 516.\nDB::Exception: clickhouse: Authentication failed: password is incorrect, or there is no user with such name.. Stack trace:\n\n0. DB::Exception::Exception(DB::Exception::MessageMasked&&, int, bool) @ 0x000000000bc5ad84\n1. DB::Exception::Exception(PreformattedMessage&&, int) @ 0x000000000759e65c\n2. DB::AccessControl::authenticate(DB::Credentials const&, Poco::Net::IPAddress const&, String const&) const @ 0x000000000e69bac4\n3. DB::Session::authenticate(DB::Credentials const&, Poco::Net::SocketAddress const&) @ 0x000000000f4acb40\n4. DB::TCPHandler::receiveHello() @ 0x00000000105cc4c4\n5. DB::TCPHandler::runImpl() @ 0x00000000105c2bf0\n6. DB::TCPHandler::run() @ 0x00000000105da408\n7. Poco::Net::TCPServerConnection::start() @ 0x0000000012d5ad18\n8. Poco::Net::TCPServerDispatcher::run() @ 0x0000000012d5b1f4\n9. Poco::PooledThread::run() @ 0x0000000012d26234\n10. Poco::ThreadImpl::runnableEntry(void*) @ 0x0000000012d24670\n11. start_thread @ 0x0000000000007624\n12. ? @ 0x00000000000d162c",
         "ok": false,
         "password": "clickhouse",
         "source": "default",
@@ -189,7 +189,7 @@
       },
       {
         "credential_capabilities": {},
-        "error": "Code: 516.\nDB::Exception: clickhouse: Authentication failed: password is incorrect, or there is no user with such name.. Stack trace:\n\n0. DB::Exception::Exception(DB::Exception:...",
+        "error": "Code: 516.\nDB::Exception: clickhouse: Authentication failed: password is incorrect, or there is no user with such name.. Stack trace:\n\n0. DB::Exception::Exception(DB::Exception::MessageMasked&&, int, bool) @ 0x000000000bc5ad84\n1. DB::Exception::Exception(PreformattedMessage&&, int) @ 0x000000000759e65c\n2. DB::AccessControl::authenticate(DB::Credentials const&, Poco::Net::IPAddress const&, String const&) const @ 0x000000000e69bac4\n3. DB::Session::authenticate(DB::Credentials const&, Poco::Net::SocketAddress const&) @ 0x000000000f4acb40\n4. DB::TCPHandler::receiveHello() @ 0x00000000105cc4c4\n5. DB::TCPHandler::runImpl() @ 0x00000000105c2bf0\n6. DB::TCPHandler::run() @ 0x00000000105da408\n7. Poco::Net::TCPServerConnection::start() @ 0x0000000012d5ad18\n8. Poco::Net::TCPServerDispatcher::run() @ 0x0000000012d5b1f4\n9. Poco::PooledThread::run() @ 0x0000000012d26234\n10. Poco::ThreadImpl::runnableEntry(void*) @ 0x0000000012d24670\n11. start_thread @ 0x0000000000007624\n12. ? @ 0x00000000000d162c",
         "ok": false,
         "password": "password",
         "source": "default",
@@ -219,7 +219,7 @@
       },
       {
         "credential_capabilities": {},
-        "error": "Code: 516.\nDB::Exception: default: Authentication failed: password is incorrect, or there is no user with such name.\n\nIf you have installed ClickHouse and forgot password you ca...",
+        "error": "Code: 516.\nDB::Exception: default: Authentication failed: password is incorrect, or there is no user with such name.\n\nIf you have installed ClickHouse and forgot password you can reset it in the configuration file.\nThe password for default user is typically located at /etc/clickhouse-server/users.d/default-password.xml\nand deleting this file will reset the password.\nSee also /etc/clickhouse-server/users.xml on the server where ClickHouse is installed.\n\n. Stack trace:\n\n0. DB::Exception::Exception(DB::Exception::MessageMasked&&, int, bool) @ 0x000000000bc5ad84\n1. DB::Exception::Exception(PreformattedMessage&&, int) @ 0x000000000759e65c\n2. DB::AccessControl::authenticate(DB::Credentials const&, Poco::Net::IPAddress const&, String const&) const @ 0x000000000e69bac4\n3. DB::Session::authenticate(DB::Credentials const&, Poco::Net::SocketAddress const&) @ 0x000000000f4acb40\n4. DB::TCPHandler::receiveHello() @ 0x00000000105cc4c4\n5. DB::TCPHandler::runImpl() @ 0x00000000105c2bf0\n6. DB::TCPHandler::run() @ 0x00000000105da408\n7. Poco::Net::TCPServerConnection::start() @ 0x0000000012d5ad18\n8. Poco::Net::TCPServerDispatcher::run() @ 0x0000000012d5b1f4\n9. Poco::PooledThread::run() @ 0x0000000012d26234\n10. Poco::ThreadImpl::runnableEntry(void*) @ 0x0000000012d24670\n11. start_thread @ 0x0000000000007624\n12. ? @ 0x00000000000d162c",
         "ok": false,
         "password": "12345678",
         "source": "default",
@@ -228,7 +228,7 @@
       },
       {
         "credential_capabilities": {},
-        "error": "Code: 516.\nDB::Exception: default: Authentication failed: password is incorrect, or there is no user with such name.\n\nIf you have installed ClickHouse and forgot password you ca...",
+        "error": "Code: 516.\nDB::Exception: default: Authentication failed: password is incorrect, or there is no user with such name.\n\nIf you have installed ClickHouse and forgot password you can reset it in the configuration file.\nThe password for default user is typically located at /etc/clickhouse-server/users.d/default-password.xml\nand deleting this file will reset the password.\nSee also /etc/clickhouse-server/users.xml on the server where ClickHouse is installed.\n\n. Stack trace:\n\n0. DB::Exception::Exception(DB::Exception::MessageMasked&&, int, bool) @ 0x000000000bc5ad84\n1. DB::Exception::Exception(PreformattedMessage&&, int) @ 0x000000000759e65c\n2. DB::AccessControl::authenticate(DB::Credentials const&, Poco::Net::IPAddress const&, String const&) const @ 0x000000000e69bac4\n3. DB::Session::authenticate(DB::Credentials const&, Poco::Net::SocketAddress const&) @ 0x000000000f4acb40\n4. DB::TCPHandler::receiveHello() @ 0x00000000105cc4c4\n5. DB::TCPHandler::runImpl() @ 0x00000000105c2bf0\n6. DB::TCPHandler::run() @ 0x00000000105da408\n7. Poco::Net::TCPServerConnection::start() @ 0x0000000012d5ad18\n8. Poco::Net::TCPServerDispatcher::run() @ 0x0000000012d5b1f4\n9. Poco::PooledThread::run() @ 0x0000000012d26234\n10. Poco::ThreadImpl::runnableEntry(void*) @ 0x0000000012d24670\n11. start_thread @ 0x0000000000007624\n12. ? @ 0x00000000000d162c",
         "ok": false,
         "password": "changeme",
         "source": "default",
@@ -237,7 +237,7 @@
       },
       {
         "credential_capabilities": {},
-        "error": "Code: 516.\nDB::Exception: default: Authentication failed: password is incorrect, or there is no user with such name.\n\nIf you have installed ClickHouse and forgot password you ca...",
+        "error": "Code: 516.\nDB::Exception: default: Authentication failed: password is incorrect, or there is no user with such name.\n\nIf you have installed ClickHouse and forgot password you can reset it in the configuration file.\nThe password for default user is typically located at /etc/clickhouse-server/users.d/default-password.xml\nand deleting this file will reset the password.\nSee also /etc/clickhouse-server/users.xml on the server where ClickHouse is installed.\n\n. Stack trace:\n\n0. DB::Exception::Exception(DB::Exception::MessageMasked&&, int, bool) @ 0x000000000bc5ad84\n1. DB::Exception::Exception(PreformattedMessage&&, int) @ 0x000000000759e65c\n2. DB::AccessControl::authenticate(DB::Credentials const&, Poco::Net::IPAddress const&, String const&) const @ 0x000000000e69bac4\n3. DB::Session::authenticate(DB::Credentials const&, Poco::Net::SocketAddress const&) @ 0x000000000f4acb40\n4. DB::TCPHandler::receiveHello() @ 0x00000000105cc4c4\n5. DB::TCPHandler::runImpl() @ 0x00000000105c2bf0\n6. DB::TCPHandler::run() @ 0x00000000105da408\n7. Poco::Net::TCPServerConnection::start() @ 0x0000000012d5ad18\n8. Poco::Net::TCPServerDispatcher::run() @ 0x0000000012d5b1f4\n9. Poco::PooledThread::run() @ 0x0000000012d26234\n10. Poco::ThreadImpl::runnableEntry(void*) @ 0x0000000012d24670\n11. start_thread @ 0x0000000000007624\n12. ? @ 0x00000000000d162c",
         "ok": false,
         "password": "clickhouse",
         "source": "default",
@@ -246,7 +246,7 @@
       },
       {
         "credential_capabilities": {},
-        "error": "Code: 516.\nDB::Exception: default: Authentication failed: password is incorrect, or there is no user with such name.\n\nIf you have installed ClickHouse and forgot password you ca...",
+        "error": "Code: 516.\nDB::Exception: default: Authentication failed: password is incorrect, or there is no user with such name.\n\nIf you have installed ClickHouse and forgot password you can reset it in the configuration file.\nThe password for default user is typically located at /etc/clickhouse-server/users.d/default-password.xml\nand deleting this file will reset the password.\nSee also /etc/clickhouse-server/users.xml on the server where ClickHouse is installed.\n\n. Stack trace:\n\n0. DB::Exception::Exception(DB::Exception::MessageMasked&&, int, bool) @ 0x000000000bc5ad84\n1. DB::Exception::Exception(PreformattedMessage&&, int) @ 0x000000000759e65c\n2. DB::AccessControl::authenticate(DB::Credentials const&, Poco::Net::IPAddress const&, String const&) const @ 0x000000000e69bac4\n3. DB::Session::authenticate(DB::Credentials const&, Poco::Net::SocketAddress const&) @ 0x000000000f4acb40\n4. DB::TCPHandler::receiveHello() @ 0x00000000105cc4c4\n5. DB::TCPHandler::runImpl() @ 0x00000000105c2bf0\n6. DB::TCPHandler::run() @ 0x00000000105da408\n7. Poco::Net::TCPServerConnection::start() @ 0x0000000012d5ad18\n8. Poco::Net::TCPServerDispatcher::run() @ 0x0000000012d5b1f4\n9. Poco::PooledThread::run() @ 0x0000000012d26234\n10. Poco::ThreadImpl::runnableEntry(void*) @ 0x0000000012d24670\n11. start_thread @ 0x0000000000007624\n12. ? @ 0x00000000000d162c",
         "ok": false,
         "password": "default",
         "source": "default",
@@ -255,7 +255,7 @@
       },
       {
         "credential_capabilities": {},
-        "error": "Code: 516.\nDB::Exception: default: Authentication failed: password is incorrect, or there is no user with such name.\n\nIf you have installed ClickHouse and forgot password you ca...",
+        "error": "Code: 516.\nDB::Exception: default: Authentication failed: password is incorrect, or there is no user with such name.\n\nIf you have installed ClickHouse and forgot password you can reset it in the configuration file.\nThe password for default user is typically located at /etc/clickhouse-server/users.d/default-password.xml\nand deleting this file will reset the password.\nSee also /etc/clickhouse-server/users.xml on the server where ClickHouse is installed.\n\n. Stack trace:\n\n0. DB::Exception::Exception(DB::Exception::MessageMasked&&, int, bool) @ 0x000000000bc5ad84\n1. DB::Exception::Exception(PreformattedMessage&&, int) @ 0x000000000759e65c\n2. DB::AccessControl::authenticate(DB::Credentials const&, Poco::Net::IPAddress const&, String const&) const @ 0x000000000e69bac4\n3. DB::Session::authenticate(DB::Credentials const&, Poco::Net::SocketAddress const&) @ 0x000000000f4acb40\n4. DB::TCPHandler::receiveHello() @ 0x00000000105cc4c4\n5. DB::TCPHandler::runImpl() @ 0x00000000105c2bf0\n6. DB::TCPHandler::run() @ 0x00000000105da408\n7. Poco::Net::TCPServerConnection::start() @ 0x0000000012d5ad18\n8. Poco::Net::TCPServerDispatcher::run() @ 0x0000000012d5b1f4\n9. Poco::PooledThread::run() @ 0x0000000012d26234\n10. Poco::ThreadImpl::runnableEntry(void*) @ 0x0000000012d24670\n11. start_thread @ 0x0000000000007624\n12. ? @ 0x00000000000d162c",
         "ok": false,
         "password": "password",
         "source": "default",
@@ -264,7 +264,7 @@
       },
       {
         "credential_capabilities": {},
-        "error": "Code: 516.\nDB::Exception: root: Authentication failed: password is incorrect, or there is no user with such name.. Stack trace:\n\n0. DB::Exception::Exception(DB::Exception::Messa...",
+        "error": "Code: 516.\nDB::Exception: root: Authentication failed: password is incorrect, or there is no user with such name.. Stack trace:\n\n0. DB::Exception::Exception(DB::Exception::MessageMasked&&, int, bool) @ 0x000000000bc5ad84\n1. DB::Exception::Exception(PreformattedMessage&&, int) @ 0x000000000759e65c\n2. DB::AccessControl::authenticate(DB::Credentials const&, Poco::Net::IPAddress const&, String const&) const @ 0x000000000e69bac4\n3. DB::Session::authenticate(DB::Credentials const&, Poco::Net::SocketAddress const&) @ 0x000000000f4acb40\n4. DB::TCPHandler::receiveHello() @ 0x00000000105cc4c4\n5. DB::TCPHandler::runImpl() @ 0x00000000105c2bf0\n6. DB::TCPHandler::run() @ 0x00000000105da408\n7. Poco::Net::TCPServerConnection::start() @ 0x0000000012d5ad18\n8. Poco::Net::TCPServerDispatcher::run() @ 0x0000000012d5b1f4\n9. Poco::PooledThread::run() @ 0x0000000012d26234\n10. Poco::ThreadImpl::runnableEntry(void*) @ 0x0000000012d24670\n11. start_thread @ 0x0000000000007624\n12. ? @ 0x00000000000d162c",
         "ok": false,
         "password": "password",
         "source": "default",
@@ -273,7 +273,7 @@
       },
       {
         "credential_capabilities": {},
-        "error": "Code: 516.\nDB::Exception: root: Authentication failed: password is incorrect, or there is no user with such name.. Stack trace:\n\n0. DB::Exception::Exception(DB::Exception::Messa...",
+        "error": "Code: 516.\nDB::Exception: root: Authentication failed: password is incorrect, or there is no user with such name.. Stack trace:\n\n0. DB::Exception::Exception(DB::Exception::MessageMasked&&, int, bool) @ 0x000000000bc5ad84\n1. DB::Exception::Exception(PreformattedMessage&&, int) @ 0x000000000759e65c\n2. DB::AccessControl::authenticate(DB::Credentials const&, Poco::Net::IPAddress const&, String const&) const @ 0x000000000e69bac4\n3. DB::Session::authenticate(DB::Credentials const&, Poco::Net::SocketAddress const&) @ 0x000000000f4acb40\n4. DB::TCPHandler::receiveHello() @ 0x00000000105cc4c4\n5. DB::TCPHandler::runImpl() @ 0x00000000105c2bf0\n6. DB::TCPHandler::run() @ 0x00000000105da408\n7. Poco::Net::TCPServerConnection::start() @ 0x0000000012d5ad18\n8. Poco::Net::TCPServerDispatcher::run() @ 0x0000000012d5b1f4\n9. Poco::PooledThread::run() @ 0x0000000012d26234\n10. Poco::ThreadImpl::runnableEntry(void*) @ 0x0000000012d24670\n11. start_thread @ 0x0000000000007624\n12. ? @ 0x00000000000d162c",
         "ok": false,
         "password": "root",
         "source": "default",
@@ -282,7 +282,7 @@
       },
       {
         "credential_capabilities": {},
-        "error": "Code: 516.\nDB::Exception: user: Authentication failed: password is incorrect, or there is no user with such name.. Stack trace:\n\n0. DB::Exception::Exception(DB::Exception::Messa...",
+        "error": "Code: 516.\nDB::Exception: user: Authentication failed: password is incorrect, or there is no user with such name.. Stack trace:\n\n0. DB::Exception::Exception(DB::Exception::MessageMasked&&, int, bool) @ 0x000000000bc5ad84\n1. DB::Exception::Exception(PreformattedMessage&&, int) @ 0x000000000759e65c\n2. DB::AccessControl::authenticate(DB::Credentials const&, Poco::Net::IPAddress const&, String const&) const @ 0x000000000e69bac4\n3. DB::Session::authenticate(DB::Credentials const&, Poco::Net::SocketAddress const&) @ 0x000000000f4acb40\n4. DB::TCPHandler::receiveHello() @ 0x00000000105cc4c4\n5. DB::TCPHandler::runImpl() @ 0x00000000105c2bf0\n6. DB::TCPHandler::run() @ 0x00000000105da408\n7. Poco::Net::TCPServerConnection::start() @ 0x0000000012d5ad18\n8. Poco::Net::TCPServerDispatcher::run() @ 0x0000000012d5b1f4\n9. Poco::PooledThread::run() @ 0x0000000012d26234\n10. Poco::ThreadImpl::runnableEntry(void*) @ 0x0000000012d24670\n11. start_thread @ 0x0000000000007624\n12. ? @ 0x00000000000d162c",
         "ok": false,
         "password": "password",
         "source": "default",
@@ -291,7 +291,7 @@
       },
       {
         "credential_capabilities": {},
-        "error": "Code: 516.\nDB::Exception: user: Authentication failed: password is incorrect, or there is no user with such name.. Stack trace:\n\n0. DB::Exception::Exception(DB::Exception::Messa...",
+        "error": "Code: 516.\nDB::Exception: user: Authentication failed: password is incorrect, or there is no user with such name.. Stack trace:\n\n0. DB::Exception::Exception(DB::Exception::MessageMasked&&, int, bool) @ 0x000000000bc5ad84\n1. DB::Exception::Exception(PreformattedMessage&&, int) @ 0x000000000759e65c\n2. DB::AccessControl::authenticate(DB::Credentials const&, Poco::Net::IPAddress const&, String const&) const @ 0x000000000e69bac4\n3. DB::Session::authenticate(DB::Credentials const&, Poco::Net::SocketAddress const&) @ 0x000000000f4acb40\n4. DB::TCPHandler::receiveHello() @ 0x00000000105cc4c4\n5. DB::TCPHandler::runImpl() @ 0x00000000105c2bf0\n6. DB::TCPHandler::run() @ 0x00000000105da408\n7. Poco::Net::TCPServerConnection::start() @ 0x0000000012d5ad18\n8. Poco::Net::TCPServerDispatcher::run() @ 0x0000000012d5b1f4\n9. Poco::PooledThread::run() @ 0x0000000012d26234\n10. Poco::ThreadImpl::runnableEntry(void*) @ 0x0000000012d24670\n11. start_thread @ 0x0000000000007624\n12. ? @ 0x00000000000d162c",
         "ok": false,
         "password": "user",
         "source": "default",
@@ -328,6 +328,17 @@
     ],
     "default_credentials": true,
     "defcreds_enabled": true,
+    "detect_retry_evidence": {
+      "counts": {},
+      "module": "clickhouse",
+      "observation_complete": false,
+      "opaque_reasons": [
+        "clickhouse_sdk_internal_attempts"
+      ],
+      "operations": {},
+      "source": "typed_transport_failures",
+      "timeout_seen": false
+    },
     "detection_error_kind": null,
     "detection_signals": [
       "clickhouse.probe",
@@ -337,6 +348,8 @@
     "discover_report": {
       "bytes_scanned": 333764,
       "checkpoint": "<OUT_DIR>/clickhouse-discover.checkpoint.json",
+      "configuration_bytes_scanned": 2634,
+      "configuration_diagnostics": [],
       "coverage": {
         "analytics.orders.amount": {
           "bytes_scanned": 0,
@@ -27347,6 +27360,44 @@
           "read": 12,
           "requested": 12,
           "scope": "fresh_data_chunk_attempts_excluding_checkpoint_reuse",
+          "unsupported": false
+        },
+        {
+          "complete": false,
+          "denied": 0,
+          "id": "clickhouse.configuration_schema",
+          "implemented": true,
+          "read": 0,
+          "requested": 0,
+          "unsupported": false
+        },
+        {
+          "complete": true,
+          "denied": 0,
+          "id": "clickhouse.table_configuration",
+          "implemented": true,
+          "read": 1,
+          "requested": 1,
+          "scope": "fresh_configuration_query_responses",
+          "unsupported": false
+        },
+        {
+          "complete": true,
+          "denied": 0,
+          "id": "clickhouse.dictionary_catalog",
+          "implemented": true,
+          "read": 1,
+          "requested": 1,
+          "scope": "fresh_configuration_query_responses",
+          "unsupported": false
+        },
+        {
+          "complete": false,
+          "denied": 0,
+          "id": "clickhouse.dictionary_sources",
+          "implemented": true,
+          "read": 0,
+          "requested": 0,
           "unsupported": false
         },
         {

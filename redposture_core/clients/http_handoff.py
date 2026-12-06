@@ -14,6 +14,7 @@ from ..detect_backoff import retain_detect_slot
 from .async_http_detect import AsyncDetectionHttp
 from .async_retained_socket import RetainedSocketIO
 from .http_session import HttpSessionPool
+from .native_http_tls import NativeHttpIO
 
 
 class HttpHandoffBudget:
@@ -45,7 +46,7 @@ class HttpHandoffBudget:
 
 
 class _SocketStream:
-    """No asyncio transport/read-ahead buffer; TLS stays in the same SSLSocket."""
+    """No asyncio read-ahead; handoff preserves the socket and its TLS engine."""
 
     def __init__(self, io: RetainedSocketIO, sock: socket.socket) -> None:
         self.io, self.sock = io, sock
@@ -88,6 +89,9 @@ class RetainedDetectionHttp(AsyncDetectionHttp):
         self._anonymous = True
         self._pinned: tuple[tuple[str, str, int], HttpSessionPool] | None = None
 
+    def socket_free(self) -> bool:
+        return super().socket_free() and (self._io is None or all(sock.fileno() < 0 for sock in self._io.sockets))
+
     def pin_pool(self, pool: HttpSessionPool) -> None:
         """Preserve an already confirmed surface while checking another one."""
         if self._connection is not None and self._anonymous:
@@ -107,7 +111,7 @@ class RetainedDetectionHttp(AsyncDetectionHttp):
         self, address: str, port: int, tls: ssl.SSLContext | None, timeout: float, *, server_hostname: str
     ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         if self._io is None:
-            self._io = RetainedSocketIO()
+            self._io = NativeHttpIO()
             self._io.check_supported()
         sock = await self._io.open((address, port), timeout)
         if tls is not None:

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sys
 import threading
 from collections import deque
 from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator
@@ -125,6 +126,7 @@ class AsyncDetectScheduler(Generic[T, D, R]):
         detect_children: Callable[[T, D], Iterable[T]] | None = None,
         prioritize_children: Callable[[T, R], bool] | None = None,
         finish_steps: Callable[[T, D], Generator[WorkPause, None, R]] | None = None,
+        detect_cleanup: Callable[[], Awaitable[None]] | None = None,
     ) -> Iterator[tuple[T, R]]:
         source = iter(items)
 
@@ -361,6 +363,16 @@ class AsyncDetectScheduler(Generic[T, D, R]):
                 if watcher is not None:
                     watcher.cancel()
                     await asyncio.gather(watcher, return_exceptions=True)
+                if detect_cleanup is not None:
+                    # Command-owned native resources must be closed on their
+                    # original loop, after all detect tasks drained/cancelled.
+                    # A cleanup failure must not hide the primary job error.
+                    primary_error = sys.exception()
+                    try:
+                        await detect_cleanup()
+                    except BaseException:
+                        if primary_error is None:
+                            raise
 
         def background() -> None:
             try:

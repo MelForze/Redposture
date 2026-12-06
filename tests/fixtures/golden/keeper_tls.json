@@ -24,6 +24,19 @@
     "ddl_access_identity": "anonymous",
     "ddl_access_scope": "/clickhouse/task_queue/ddl",
     "defcreds_enabled": false,
+    "detect_retry_evidence": {
+      "counts": {
+        "opaque": 1
+      },
+      "module": "keeper",
+      "observation_complete": false,
+      "opaque_reasons": [],
+      "operations": {
+        "plaintext_connect": 1
+      },
+      "source": "typed_transport_failures",
+      "timeout_seen": false
+    },
     "dump": true,
     "dump_error": null,
     "dump_limit": 10,

@@ -199,6 +199,41 @@ def test_four_letter_exchange_handles_partial_reads_and_closes(monkeypatch: pyte
     assert sock.closed is True
 
 
+def test_conf_is_an_explicitly_supported_read_only_four_letter_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    class FakeSocket:
+        def __init__(self) -> None:
+            self.chunks = [b"clientPort=2181\nquorum.auth.enableSasl=true\n", b""]
+            self.sent = b""
+            self.closed = False
+
+        def sendall(self, payload: bytes) -> None:
+            self.sent += payload
+
+        def shutdown(self, _how: int) -> None:
+            return
+
+        def recv(self, _size: int) -> bytes:
+            return self.chunks.pop(0)
+
+        def close(self) -> None:
+            self.closed = True
+
+    sock = FakeSocket()
+    monkeypatch.setattr(zk_client, "_open_zk_socket", lambda *_args, **_kwargs: sock)
+    result = query_four_letter_word(
+        "zk-lab",
+        2181,
+        1.0,
+        "conf",
+        transport="plaintext",
+        config=ZkTransportConfig(mode="plaintext"),
+    )
+    assert result.error is None
+    assert result.response == "clientPort=2181\nquorum.auth.enableSasl=true"
+    assert sock.sent == b"conf"
+    assert sock.closed is True
+
+
 def test_auto_transport_falls_back_on_protocol_mismatch_but_not_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -1,7 +1,7 @@
 [
   {
     "auth_required": true,
-    "banner": "Oracle AI Database 26ai Free Release 23.26.3.0.0 - Develop, Learn, and Run for Free\nVersion 23.26.3.0.0",
+    "banner": "Oracle AI Database 26ai Free Release 23.26.4.0.0 - Develop, Learn, and Run for Free\nVersion 23.26.4.0.0",
     "capabilities": {
       "can_list_dblinks": null,
       "can_list_tables": null,
@@ -88,7 +88,7 @@
       },
       {
         "error": "account locked",
-        "ok": false,
+        "ok": null,
         "password": "dbsnmp",
         "source": "default",
         "token": null,
@@ -112,7 +112,7 @@
       },
       {
         "error": "account locked",
-        "ok": false,
+        "ok": null,
         "password": "outln",
         "source": "default",
         "token": null,
@@ -159,7 +159,7 @@
       },
       {
         "error": "ORA-28009: connection as SYS should be as SYSDBA or SYSOPER\nHelp: https://docs.oracle.com/error-help/db/ora-28009/",
-        "ok": false,
+        "ok": null,
         "password": "change_on_install",
         "source": "default",
         "token": null,
@@ -167,7 +167,7 @@
       },
       {
         "error": "ORA-28009: connection as SYS should be as SYSDBA or SYSOPER\nHelp: https://docs.oracle.com/error-help/db/ora-28009/",
-        "ok": false,
+        "ok": null,
         "password": "oracle",
         "source": "default",
         "token": null,
@@ -175,7 +175,7 @@
       },
       {
         "error": "ORA-28009: connection as SYS should be as SYSDBA or SYSOPER\nHelp: https://docs.oracle.com/error-help/db/ora-28009/",
-        "ok": false,
+        "ok": null,
         "password": "sys",
         "source": "default",
         "token": null,

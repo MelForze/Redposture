@@ -1,0 +1,195 @@
+{
+  "openapi": "3.0.1",
+  "info": {
+    "title": "Veeam Backup & Replication REST API",
+    "version": "1.3-rev2"
+  },
+  "paths": {
+    "/api/v1/serverInfo": {
+      "get": {
+        "operationId": "GetServerInfo",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerInfoModel"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/serverTime": {
+      "get": {
+        "operationId": "GetServerTime",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerTimeModel"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/oauth2/token": {
+      "post": {
+        "operationId": "CreateToken",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenModel"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/backups": {
+      "get": {
+        "operationId": "GetAllBackups",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupsResult"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "security": [
+    {
+      "Bearer": []
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "Bearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Access token specified in the following format&#58; `Bearer <access token>`. In the Swagger UI, provide only the token itself."
+      }
+    },
+    "schemas": {
+      "ServerInfoModel": {
+        "type": "object",
+        "properties": {
+          "vbrId": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "buildVersion": {
+            "type": "string"
+          },
+          "patches": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "databaseVendor": {
+            "type": "string"
+          },
+          "sqlServerEdition": {
+            "type": "string"
+          },
+          "sqlServerVersion": {
+            "type": "string"
+          },
+          "databaseSchemaVersion": {
+            "type": "string"
+          },
+          "databaseContentVersion": {
+            "type": "string"
+          },
+          "veeamRegistration": {
+            "$ref": "#/components/schemas/VeeamRegistrationInfo"
+          },
+          "platform": {
+            "$ref": "#/components/schemas/EVBRServerPlatform"
+          }
+        }
+      },
+      "ServerTimeModel": {
+        "type": "object",
+        "properties": {
+          "serverTime": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "timeZone": {
+            "type": "string"
+          },
+          "ianaTimeZoneId": {
+            "type": "string"
+          }
+        }
+      },
+      "TokenModel": {
+        "type": "object",
+        "properties": {
+          "access_token": {
+            "type": "string"
+          },
+          "token_type": {
+            "type": "string"
+          },
+          "refresh_token": {
+            "type": "string"
+          },
+          "expires_in": {
+            "type": "integer",
+            "format": "int32"
+          },
+          ".issued": {
+            "type": "string",
+            "format": "date-time"
+          },
+          ".expires": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "BackupsResult": {
+        "type": "object",
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BackupModel"
+            }
+          },
+          "pagination": {
+            "$ref": "#/components/schemas/PaginationResult"
+          }
+        }
+      }
+    }
+  },
+  "_fixture_provenance": {
+    "description": "Projection of official Veeam v13 rev2 OpenAPI. Descriptions/examples and unrelated endpoints omitted; never an observed live service response.",
+    "source": "https://helpcenter.veeam.com/references/vbr/13/rest/1.3-rev2/tag/SectionAbout/index.html",
+    "reviewed_at": "2026-12-03",
+    "full_extracted_schema_sha256": "6c682eb32f1071a105acb30ea806a4929291f5e3e90a664279cb9b49632f96bf"
+  }
+}

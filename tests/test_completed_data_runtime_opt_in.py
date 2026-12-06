@@ -10,9 +10,9 @@ from tests.test_state_evidence_runtime_lifecycle import make_runner
 
 
 @pytest.mark.parametrize("module", AUDIT_MODULE_NAMES)
-def test_actual_specs_only_mongodb_can_open_completed_data_resources(module):
+def test_only_opted_in_specs_can_open_completed_data_resources(module):
     runner = make_runner(module, 1234)
-    enabled = module == "mongodb"
+    enabled = module in {"jenkins", "mongodb"}
     assert callable(runner.spec.materialize_completed_data_checkpoint) is enabled
     assert callable(runner.spec.close_completed_data_checkpoint) is enabled
     detect = runner._ctx(

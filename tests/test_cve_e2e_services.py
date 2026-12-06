@@ -19,7 +19,9 @@ from tests.application_markup import application_page
 
 
 @contextmanager
-def _http_service(kind: str, version: str, *, renderer_version: str | None = None) -> Iterator[int]:
+def _http_service(
+    kind: str, version: str, *, renderer_version: str | None = None, nexus_realms: list[str] | None = None
+) -> Iterator[int]:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -51,6 +53,9 @@ def _http_service(kind: str, version: str, *, renderer_version: str | None = Non
                 elif self.path.startswith("/service/rest/v1/repositories"):
                     status = 200
                     body = b"[]"
+                elif self.path == "/service/rest/v1/security/realms/active" and nexus_realms is not None:
+                    status = 200
+                    body = json.dumps(nexus_realms).encode()
             elif kind == "nexus2":
                 if self.path == "/service/local/status":
                     status = 200
@@ -205,6 +210,18 @@ def _audit_text(module: str, port: int, *extra: str) -> list[str]:
         emit_line=lines.append,
     ).run_plan(getattr(stage, f"build_{module}_plan")(args))
     return lines
+
+
+@pytest.mark.parametrize("realms,expected", [(["NexusAuthenticatingRealm", "NuGetApiKey"], True), ([], False)])
+def test_nexus_selected_anonymous_realm_reader_is_wired_through_runtime(realms: list[str], expected: bool) -> None:
+    with _http_service("nexus", "3.90.0", nexus_realms=realms) as port:
+        record = _audit_json("nexus", port)
+    observation = record["cve_condition_observations"]["nexus.format_api_key_realm_enabled"]
+    assert observation["value"] is expected
+    assert observation["host"] == "127.0.0.1" and observation["port"] == port
+    assert observation["scope"] == "selected_nexus_instance_active_realms"
+    assert "nexus.target_user_has_active_api_key" not in record["cve_condition_observations"]
+    assert not any(row["applicability"]["vulnerability_confirmed"] for row in record["cve_enumeration"]["assessments"])
 
 
 @pytest.mark.parametrize(("version", "affected"), [("11.0.0", True), ("11.0.5", False)])

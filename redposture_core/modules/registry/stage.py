@@ -9,6 +9,10 @@ from ...audit_config import AuditConfig
 from ...audit_models import AuditRecord
 from ...clients.http_api import http_target_context
 from ...console import Console
+from ...cve_collectors import collect_harbor_cves, collect_nexus_cves
+from ...cve_enrichment import CveCollectorChain
+from ...cve_readonly_gitlab_nexus import collect_nexus_additional_cves
+from ...cve_readonly_nexus_permissions import collect_nexus_permission_cves
 from ...detection_io import with_async_io_detection
 from ...scheduler import NestedSchedulerCancelled
 from ...stage_runtime import (
@@ -230,6 +234,15 @@ def build_registry_spec(args: Any, *, product: str = "registry") -> ModuleAuditS
         skip_credentials_without_verifier=bool(getattr(args, "defcreds", False)),
         continue_after_credential_error=bool(getattr(args, "defcreds", False)),
         continue_after_credential_success=bool(getattr(args, "defcreds", False)),
+        cve_collect=(
+            collect_harbor_cves
+            if product == "harbor"
+            else CveCollectorChain(
+                CveCollectorChain(collect_nexus_cves, collect_nexus_additional_cves), collect_nexus_permission_cves
+            )
+            if product == "nexus"
+            else None
+        ),
     )
 
     return with_async_io_detection(

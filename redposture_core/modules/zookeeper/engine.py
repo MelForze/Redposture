@@ -181,6 +181,26 @@ def detect_zookeeper_implementation(ctx: Any, options: Mapping[str, Any]) -> dic
     return _run_detect_sync(_detect_zookeeper_implementation_detect_steps(ctx, options))
 
 
+def _proxy_detection_only(ctx: Any, options: Mapping[str, Any], state: ZooKeeperImplementationLifecycleState) -> bool:
+    """Release only when no requested later phase can consume the session."""
+    if getattr(ctx, "phase", None) != "detect" or bool(getattr(ctx, "run_deep_checks", True)):
+        return False
+    if any(options.get(key) for key in ("show_znodes", "dump", "query_znode", "probe_write")):
+        return False
+    if bool(getattr(ctx.args, "discover", False)) or bool(getattr(ctx.args, "defcreds", False)):
+        return False
+    if any(getattr(ctx.args, name, None) is not None for name in ("username", "password")):
+        return False
+    credential = getattr(ctx, "credential", None)
+    if credential is None or any(
+        getattr(candidate, field, None) is not None
+        for candidate in (credential, *(getattr(ctx, "credential_runs", ()) or ()))
+        for field in ("username", "password", "token")
+    ):
+        return False
+    return not state.zookeeper_state.credential_clients
+
+
 def _detect_zookeeper_implementation_detect_steps(ctx: Any, options: Mapping[str, Any]):
     state = ctx.lifecycle_state
     if not isinstance(state, ZooKeeperImplementationLifecycleState):
@@ -208,6 +228,15 @@ def _detect_zookeeper_implementation_detect_steps(ctx: Any, options: Mapping[str
         if selected_config is not None and selected_config.mode in {"plaintext", "tls"}
         else "plaintext"
     )
+    # Scan and ordinary detect-only proxy commands need no session handoff.
+    # Release their tunnel before opening independent four-letter probes.
+    released_client = None
+    if getattr(ctx.args, "_proxy_config", None) and (
+        getattr(ctx.args, "_scan_target_count", None) is not None or _proxy_detection_only(ctx, options, state)
+    ):
+        released_client = state.zookeeper_state.anonymous_client
+        if released_client is not None:
+            yield _DetectCall(released_client.close, (), {})
     fingerprint = yield _DetectCall(
         _fingerprint_cached,
         (
@@ -233,6 +262,8 @@ def _detect_zookeeper_implementation_detect_steps(ctx: Any, options: Mapping[str
     virtual_probe: ZkKeeperVirtualProbe | None = None
     if fingerprint.is_keeper is None and state.zookeeper_state.anonymous_client is not None:
         try:
+            if released_client is not None:
+                yield _DetectCall(released_client.connect, (), {})
             virtual_probe = yield _DetectCall(state.zookeeper_state.anonymous_client.probe_keeper_virtual_nodes, (), {})
         except (TimeoutError, ConnectionError, OSError, ValueError) as exc:
             virtual_probe = ZkKeeperVirtualProbe(confirmed=False, reason=str(exc).strip() or exc.__class__.__name__)

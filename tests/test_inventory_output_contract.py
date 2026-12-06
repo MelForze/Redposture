@@ -225,7 +225,9 @@ def test_other_modules_do_not_print_unverified_pairs_as_credential_results() -> 
         ],
     }
     rabbit_lines = rabbitmq._format_credential_attempts_records(rabbit_record, "txt")
-    assert len(rabbit_lines) == 1 and "[-] admin:bad" in rabbit_lines[0]
+    assert len(rabbit_lines) == 2
+    assert "[*] guest:guest (unverified:" in rabbit_lines[0]
+    assert "[-] admin:bad" in rabbit_lines[1]
 
     zoo_record = {
         "host": "127.0.0.1",
@@ -267,7 +269,15 @@ def test_grpc_auth_attempt_records_only_definitive_verdicts(
     monkeypatch: pytest.MonkeyPatch, grpc_status: int | None, expected: str
 ) -> None:
     response = {"grpc_status": grpc_status, "call": {"is_grpc": grpc_status is not None}}
-    monkeypatch.setattr(grpc, "_health_check_call", lambda *_args, **_kwargs: response)
+    candidate = {"type": "basic", "username": "admin", "password": "secret", "source": "provided"}
+    valid_header = grpc._credential_auth_header(candidate)
+
+    def health(*_args, authorization=None, **_kwargs):
+        if grpc_status == 0 and authorization != valid_header:
+            return {"grpc_status": 16, "call": {"is_grpc": True}}
+        return response
+
+    monkeypatch.setattr(grpc, "_health_check_call", health)
     monkeypatch.setattr(grpc, "_reflection_capability_call", lambda *_args, **_kwargs: response)
     _ok, _candidate, history = grpc._try_credentials(
         "127.0.0.1",
@@ -275,7 +285,7 @@ def test_grpc_auth_attempt_records_only_definitive_verdicts(
         timeout=1.0,
         use_tls=False,
         protocol_flavor="grpc",
-        candidates=[{"type": "basic", "username": "admin", "password": "secret", "source": "default"}],
+        candidates=[candidate],
         required_capability="health",
     )
     assert history is not None

@@ -1110,6 +1110,70 @@ def _looks_like_kube_api_versions(payload: Any) -> bool:
     return isinstance(versions, list) and "v1" in versions
 
 
+def _looks_like_kube_discovery_groups(payload: Any) -> bool:
+    if not isinstance(payload, dict) or payload.get("kind") != "APIGroupList" or payload.get("apiVersion") != "v1":
+        return False
+    groups = payload.get("groups")
+    if not isinstance(groups, list):
+        return False
+    confirmed = set()
+    for group in groups:
+        if (
+            not isinstance(group, dict)
+            or not isinstance(group.get("name"), str)
+            or group["name"] not in {"apps", "authentication.k8s.io"}
+        ):
+            continue
+        name, versions = group["name"], group.get("versions")
+        if not isinstance(versions, list) or not versions:
+            return False
+        for version in versions:
+            if (
+                not isinstance(version, dict)
+                or not isinstance(version.get("version"), str)
+                or re.fullmatch(r"v[0-9]+(?:(?:alpha|beta)[0-9]+)?", version["version"]) is None
+                or version.get("groupVersion") != name + "/" + version["version"]
+            ):
+                return False
+        if group.get("preferredVersion") not in versions:
+            return False
+        confirmed.add(name)
+    return confirmed == {"apps", "authentication.k8s.io"}
+
+
+def _looks_like_kube_core_resources(payload: Any) -> bool:
+    if (
+        not isinstance(payload, dict)
+        or payload.get("kind") != "APIResourceList"
+        or payload.get("apiVersion") != "v1"
+        or payload.get("groupVersion") != "v1"
+        or not isinstance(payload.get("resources"), list)
+    ):
+        return False
+    expected = {"namespaces": ("Namespace", False), "pods": ("Pod", True)}
+    confirmed = set()
+    for resource in payload["resources"]:
+        if (
+            not isinstance(resource, dict)
+            or not isinstance(resource.get("name"), str)
+            or resource["name"] not in expected
+        ):
+            continue
+        name = resource["name"]
+        kind, namespaced = expected[name]
+        verbs = resource.get("verbs")
+        if (
+            resource.get("kind") != kind
+            or resource.get("namespaced") is not namespaced
+            or not isinstance(verbs, list)
+            or not all(isinstance(verb, str) for verb in verbs)
+            or not {"get", "list"}.issubset(verbs)
+        ):
+            return False
+        confirmed.add(name)
+    return confirmed == set(expected)
+
+
 def _looks_like_kube_auth_status(status: int, payload: Any) -> bool:
     if status not in {401, 403} or not isinstance(payload, dict):
         return False
@@ -3368,9 +3432,30 @@ def detect_kubeapi_steps(ctx: Any, options: dict[str, Any]) -> Steps[dict[str, A
     api_auth_status = _looks_like_kube_auth_status(api_status, api_payload)
     auth_status_confirmed = version_auth_status and api_auth_status
     is_kubeapi = version_confirmed or api_confirmed or auth_status_confirmed
+    # A gateway may hide version/core discovery while leaving public typed
+    # discovery available. Require two independent coherent schemas, never a
+    # realm/header/title, and keep resource authorization probes separate.
+    discovery_errors: list[str] = []
+    opaque_gate = not is_kubeapi and (version_status in {401, 403} or api_status in {401, 403})
+    hidden_discovery = not is_kubeapi and version_status == api_status == 404
+    if (opaque_gate or hidden_discovery) and not version_error and not api_error:
+        groups_status, groups, _headers, groups_error = yield DetectCall(
+            _lifecycle_get_json_with_retries, (ctx, state, "/apis"), {"response_size_cap": _KUBE_DETECT_RESPONSE_CAP}
+        )
+        if groups_error:
+            discovery_errors.append(str(groups_error))
+        if groups_status == 200 and _looks_like_kube_discovery_groups(groups):
+            resources_status, resources, _headers, resources_error = yield DetectCall(
+                _lifecycle_get_json_with_retries,
+                (ctx, state, "/api/v1"),
+                {"response_size_cap": _KUBE_DETECT_RESPONSE_CAP},
+            )
+            if resources_error:
+                discovery_errors.append(str(resources_error))
+            is_kubeapi = resources_status == 200 and _looks_like_kube_core_resources(resources)
     version = _kube_version_text(version_payload) if version_confirmed else None
     if not is_kubeapi:
-        errors = [str(value) for value in (version_error, api_error) if value]
+        errors = [str(value) for value in (version_error, api_error, *discovery_errors) if value]
         last_error = "; ".join(errors) or None
         return {
             "timestamp": utc_now_iso(),
@@ -3380,7 +3465,7 @@ def detect_kubeapi_steps(ctx: Any, options: dict[str, Any]) -> Steps[dict[str, A
             "insecure_effective": state.insecure,
             "tls_auto_insecure": state.tls_auto_insecure,
             "is_kubeapi": False,
-            "status": "fail" if last_error else "not_kubeapi",
+            "status": "unverified" if opaque_gate else "fail" if last_error else "not_kubeapi",
             "version": version,
             "auth_required": None,
             "anonymous_access": "unknown",

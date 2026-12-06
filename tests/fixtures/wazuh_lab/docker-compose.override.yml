@@ -1,0 +1,21 @@
+# Apply only to the official Wazuh v4.14.11 single-node compose project.
+# Confirm service names against that pinned upstream compose before use.
+services:
+  wazuh.manager:
+    image: wazuh/wazuh-manager:4.14.11
+    ports: !override
+      - "127.0.0.1:55000:55000"
+    cpus: 1.0
+    mem_limit: 1536m
+  wazuh.indexer:
+    image: wazuh/wazuh-indexer:4.14.11
+    ports: !override
+      - "127.0.0.1:9200:9200"
+    cpus: 1.0
+    mem_limit: 2g
+  wazuh.dashboard:
+    image: wazuh/wazuh-dashboard:4.14.11
+    ports: !override
+      - "127.0.0.1:8443:5601"
+    cpus: 0.75
+    mem_limit: 1g

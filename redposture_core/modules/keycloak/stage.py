@@ -10,6 +10,7 @@ from ...audit_models import AuditRecord
 from ...clients.http_session import HttpSessionPool
 from ...clients.scoped_http import HttpLifecycleState
 from ...console import Console
+from ...cve_collectors import collect_keycloak_cves
 from ...detection_steps import with_async_http_detection
 from ...stage_runtime import AuditCommandPlan, ModuleAuditSpec, build_basic_audit_plan, run_basic_host_audit
 from . import actions, policy, render
@@ -68,6 +69,7 @@ def build_keycloak_spec(args: Any) -> ModuleAuditSpec:
         structured_output_redact_fields=("attempted_credentials", "credential_results"),
         defer_detect_output_until_auth=True,
         live_phase_output=True,
+        cve_collect=collect_keycloak_cves,
     )
 
     return with_async_http_detection(spec, actions, api_prefixes=())

@@ -7,6 +7,8 @@ from ...audit_config import AuditConfig
 from ...audit_models import AuditRecord
 from ...clients.http_api import http_target_context
 from ...console import Console
+from ...cve_enrichment import CveCollectorChain
+from ...cve_readonly_platform_services import collect_yarn_additional_cves
 from ...detection_steps import with_async_http_detection
 from ...stage_runtime import run_basic_host_audit
 from ..token_api import build_plan, build_spec
@@ -30,6 +32,7 @@ def build_yarn_spec(args: Any) -> Any:
         detect=lambda ctx: phase(ctx, actions.detect_record),
         auth=lambda ctx, rec: phase(ctx, actions.auth_record, rec),
         data=lambda ctx, rec: phase(ctx, _data_record, rec),
+        cve_collect=CveCollectorChain(spec.cve_collect, collect_yarn_additional_cves),
         # An apps-list denial says nothing about nodes, metrics or the
         # explicitly requested allocation endpoint; report each independently.
         deep_gate=lambda rec: (rec.extra.get("is_yarn") is True, "confirmed ResourceManager"),

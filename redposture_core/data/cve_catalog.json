@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "catalog_version": "2026-10-21",
+  "catalog_version": "2026-12-03",
   "entries": [
     {
       "id": "CVE-2017-15720",
@@ -388,10 +388,22 @@
       "vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:H/I:H/A:H",
       "impact": "auth_bypass",
       "affected": [
-        {"introduced": "19.03.0", "fixed": "23.0.15"},
-        {"introduced": "24.0.0", "fixed": "25.0.6"},
-        {"introduced": "26.0.0", "fixed": "26.1.5"},
-        {"introduced": "27.0.0", "fixed": "27.1.1"}
+        {
+          "introduced": "19.03.0",
+          "fixed": "23.0.15"
+        },
+        {
+          "introduced": "24.0.0",
+          "fixed": "25.0.6"
+        },
+        {
+          "introduced": "26.0.0",
+          "fixed": "26.1.5"
+        },
+        {
+          "introduced": "27.0.0",
+          "fixed": "27.1.1"
+        }
       ],
       "references": [
         "https://github.com/moby/moby/security/advisories/GHSA-v23v-6jw2-98fq",
@@ -2660,7 +2672,7 @@
       "impact": "file_read",
       "affected": [
         {
-          "introduced": "8.0.0",
+          "introduced": "8.0.0-beta1",
           "fixed": "8.0.7"
         },
         {
@@ -2681,7 +2693,7 @@
         "https://grafana.com/blog/an-update-on-0day-cve-2021-43798-grafana-directory-traversal/",
         "https://nvd.nist.gov/vuln/detail/CVE-2021-43798"
       ],
-      "verified_at": "2026-09-20"
+      "verified_at": "2026-11-26"
     },
     {
       "id": "CVE-2022-31130",
@@ -2944,6 +2956,11 @@
     {
       "id": "CVE-2025-11539",
       "product": "grafana_image_renderer",
+      "component": {
+        "parent_product": "grafana",
+        "id": "grafana-image-renderer",
+        "kind": "plugin"
+      },
       "title": "Grafana Image Renderer code execution (requires reachable renderer and known/default token)",
       "severity": "CRITICAL",
       "score": 9.9,
@@ -3119,16 +3136,17 @@
       "affected": [
         {
           "scheme": "minio_release",
-          "introduced": "RELEASE.2021-08-31T05-46-54Z",
+          "introduced": "RELEASE.2019-12-17T23-16-33Z",
           "fixed": "RELEASE.2023-03-20T20-16-18Z"
         }
       ],
       "references": [
         "https://github.com/minio/minio/security/advisories/GHSA-6xvq-wj2x-3h3q",
         "https://www.min.io/blog/security-advisory-stackedcves",
-        "https://nvd.nist.gov/vuln/detail/CVE-2023-28432"
+        "https://nvd.nist.gov/vuln/detail/CVE-2023-28432",
+        "https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2023/28xxx/CVE-2023-28432.json"
       ],
-      "verified_at": "2026-09-20"
+      "verified_at": "2026-11-26"
     },
     {
       "id": "CVE-2023-28434",
@@ -3404,13 +3422,34 @@
       "vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H",
       "impact": "data_disclosure",
       "affected": [
-        {"introduced": "4.4.0", "last_affected": "4.4.30"},
-        {"introduced": "5.0.0", "last_affected": "5.0.33"},
-        {"introduced": "6.0.0", "last_affected": "6.0.28"},
-        {"introduced": "7.0.0", "last_affected": "7.0.36"},
-        {"introduced": "8.0.0", "last_affected": "8.0.25"},
-        {"introduced": "8.2.0", "last_affected": "8.2.10"},
-        {"introduced": "8.3.0", "last_affected": "8.3.3"}
+        {
+          "introduced": "4.4.0",
+          "last_affected": "4.4.30"
+        },
+        {
+          "introduced": "5.0.0",
+          "last_affected": "5.0.33"
+        },
+        {
+          "introduced": "6.0.0",
+          "last_affected": "6.0.28"
+        },
+        {
+          "introduced": "7.0.0",
+          "last_affected": "7.0.36"
+        },
+        {
+          "introduced": "8.0.0",
+          "last_affected": "8.0.25"
+        },
+        {
+          "introduced": "8.2.0",
+          "last_affected": "8.2.10"
+        },
+        {
+          "introduced": "8.3.0",
+          "last_affected": "8.3.3"
+        }
       ],
       "references": [
         "https://www.mongodb.com/resources/products/alerts",
@@ -3636,7 +3675,12 @@
       "score": 8.7,
       "vector": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:N/VA:N/SC:N/SI:N/SA:N",
       "impact": "account_takeover",
-      "affected": [{"introduced": "3.0.0", "fixed": "3.93.0"}],
+      "affected": [
+        {
+          "introduced": "3.0.0",
+          "fixed": "3.93.0"
+        }
+      ],
       "references": [
         "https://support.sonatype.com/hc/en-us/articles/52347011450515-CVE-2026-11403-Nexus-Repository-3-Insufficient-Entropy-in-API-Key-Generation-2026-07-14",
         "https://nvd.nist.gov/vuln/detail/CVE-2026-11403"
@@ -5657,9 +5701,17 @@
       "vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N",
       "impact": "auth_bypass",
       "affected": [
-        {"fixed": "26.2.14"},
-        {"introduced": "26.3.0", "fixed": "26.4.10"},
-        {"introduced": "26.5.0", "fixed": "26.5.5"}
+        {
+          "fixed": "26.2.14"
+        },
+        {
+          "introduced": "26.3.0",
+          "fixed": "26.4.10"
+        },
+        {
+          "introduced": "26.5.0",
+          "fixed": "26.5.5"
+        }
       ],
       "references": [
         "https://github.com/keycloak/keycloak/issues/46911",
@@ -5678,9 +5730,17 @@
       "vector": "CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:C/C:H/I:L/A:L",
       "impact": "auth_bypass",
       "affected": [
-        {"last_affected": "26.2.5"},
-        {"introduced": "26.3.0", "last_affected": "26.4.7"},
-        {"introduced": "26.5.0", "fixed": "26.5.5"}
+        {
+          "last_affected": "26.2.5"
+        },
+        {
+          "introduced": "26.3.0",
+          "last_affected": "26.4.7"
+        },
+        {
+          "introduced": "26.5.0",
+          "fixed": "26.5.5"
+        }
       ],
       "references": [
         "https://github.com/keycloak/keycloak/security/advisories/GHSA-794g-x443-36f7",
@@ -5698,9 +5758,17 @@
       "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
       "impact": "file_read",
       "affected": [
-        {"fixed": "2.426.3"},
-        {"introduced": "2.427", "fixed": "2.440.1"},
-        {"introduced": "2.441", "fixed": "2.442"}
+        {
+          "fixed": "2.426.3"
+        },
+        {
+          "introduced": "2.427",
+          "fixed": "2.440.1"
+        },
+        {
+          "introduced": "2.441",
+          "fixed": "2.442"
+        }
       ],
       "references": [
         "https://www.jenkins.io/security/advisory/2024-01-24/#SECURITY-3314",
@@ -5718,8 +5786,13 @@
       "vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H",
       "impact": "rce",
       "affected": [
-        {"fixed": "2.555.3"},
-        {"introduced": "2.556", "fixed": "2.568"}
+        {
+          "fixed": "2.555.3"
+        },
+        {
+          "introduced": "2.556",
+          "fixed": "2.568"
+        }
       ],
       "references": [
         "https://www.jenkins.io/security/advisory/2026-06-10/#SECURITY-3707",
@@ -5731,13 +5804,20 @@
     {
       "id": "CVE-2026-84669",
       "product": "jenkins_plugin_allure",
+      "component": {
+        "parent_product": "jenkins",
+        "id": "allure-jenkins-plugin",
+        "kind": "plugin"
+      },
       "title": "Jenkins Allure Plugin path traversal allowing controller file read",
       "severity": "HIGH",
       "score": 8.8,
       "vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H",
       "impact": "file_read",
       "affected": [
-        {"fixed": "2.36.0"}
+        {
+          "fixed": "2.36.0"
+        }
       ],
       "references": [
         "https://www.jenkins.io/security/advisory/2026-09-02/#SECURITY-3645",
@@ -5749,12 +5829,21 @@
     {
       "id": "CVE-2025-47889",
       "product": "jenkins_plugin_wso2id_oauth",
+      "component": {
+        "parent_product": "jenkins",
+        "id": "wso2id-oauth",
+        "kind": "plugin"
+      },
       "title": "Jenkins WSO2 Oauth Plugin authentication bypass (only if installed and used as the security realm)",
       "severity": "CRITICAL",
       "score": 9.8,
       "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
       "impact": "auth_bypass",
-      "affected": [{"last_affected": "1.0"}],
+      "affected": [
+        {
+          "last_affected": "1.0"
+        }
+      ],
       "references": [
         "https://www.jenkins.io/security/advisory/2025-05-14/#SECURITY-3481",
         "https://nvd.nist.gov/vuln/detail/CVE-2025-47889"
@@ -5771,7 +5860,9 @@
       "vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:H/I:H/A:H",
       "impact": "rce",
       "affected": [
-        {"fixed": "9.2"}
+        {
+          "fixed": "9.2"
+        }
       ],
       "references": [
         "https://www.pgadmin.org/security/",
@@ -5905,8 +5996,7 @@
       ],
       "verified_at": "2026-10-20",
       "published_at": "2026-05-05"
-    }
-,
+    },
     {
       "id": "CVE-2022-33891",
       "product": "apache_spark",
@@ -5983,6 +6073,474 @@
         "https://nvd.nist.gov/vuln/detail/CVE-2026-72533"
       ],
       "verified_at": "2026-10-21"
+    },
+    {
+      "id": "CVE-2024-32038",
+      "product": "wazuh_manager",
+      "title": "Wazuh analysis engine event decoder remote code execution",
+      "severity": "CRITICAL",
+      "score": 9.8,
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+      "impact": "rce",
+      "affected": [
+        {
+          "introduced": "3.8.0",
+          "fixed": "4.7.2"
+        }
+      ],
+      "references": [
+        "https://github.com/wazuh/wazuh/security/advisories/GHSA-fcpw-v3pg-c327",
+        "https://nvd.nist.gov/vuln/detail/CVE-2024-32038"
+      ],
+      "verified_at": "2026-11-29"
+    },
+    {
+      "id": "CVE-2026-112340",
+      "product": "wazuh_dashboard",
+      "title": "Wazuh Dashboard manager proxy authorization override",
+      "severity": "HIGH",
+      "score": 8.2,
+      "vector": "CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:C/C:H/I:H/A:N",
+      "impact": "auth_bypass",
+      "affected": [
+        {
+          "introduced": "4.9.0",
+          "fixed": "4.14.9"
+        }
+      ],
+      "references": [
+        "https://github.com/wazuh/wazuh/security/advisories/GHSA-7rvv-9467-96mc",
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-112340"
+      ],
+      "verified_at": "2026-11-29"
+    },
+    {
+      "id": "CVE-2024-36460",
+      "product": "zabbix",
+      "title": "Zabbix frontend audit-log disclosure",
+      "severity": "HIGH",
+      "score": 8.1,
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N",
+      "impact": "data_disclosure",
+      "affected": [
+        {
+          "introduced": "5.0.0",
+          "fixed": "5.0.43rc1"
+        },
+        {
+          "introduced": "6.0.0",
+          "fixed": "6.0.31rc1"
+        },
+        {
+          "introduced": "6.4.0",
+          "fixed": "6.4.16rc1"
+        },
+        {
+          "introduced": "7.0.0alpha1",
+          "fixed": "7.0.1rc1"
+        }
+      ],
+      "references": [
+        "https://support.zabbix.com/browse/ZBX-25017",
+        "https://nvd.nist.gov/vuln/detail/CVE-2024-36460"
+      ],
+      "verified_at": "2026-11-29"
+    },
+    {
+      "id": "CVE-2026-108142",
+      "product": "veeam",
+      "title": "Veeam Backup & Replication 13 authorization bypass",
+      "severity": "CRITICAL",
+      "score": 9.1,
+      "vector": "CVSS:4.0/AV:N/AC:L/AT:P/PR:N/UI:N/VC:N/VI:H/VA:H/SC:N/SI:H/SA:H",
+      "impact": "auth_bypass",
+      "affected": [
+        {
+          "introduced": "13.0.0",
+          "fixed": "13.0.3.63"
+        },
+        {
+          "introduced": "13.1.0",
+          "fixed": "13.1.2.57"
+        }
+      ],
+      "references": [
+        "https://www.veeam.com/kb4948",
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-108142"
+      ],
+      "verified_at": "2026-11-29"
+    },
+    {
+      "id": "CVE-2026-20253",
+      "product": "splunk",
+      "title": "Splunk Enterprise PostgreSQL sidecar file-write vulnerability",
+      "severity": "CRITICAL",
+      "score": 9.8,
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+      "impact": "file_write",
+      "affected": [
+        {
+          "introduced": "10.0.0",
+          "fixed": "10.0.7"
+        },
+        {
+          "introduced": "10.2.0",
+          "fixed": "10.2.4"
+        }
+      ],
+      "references": [
+        "https://advisory.splunk.com/advisories/SVD-2026-0603",
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-20253"
+      ],
+      "verified_at": "2026-11-29"
+    },
+    {
+      "id": "CVE-2024-24824",
+      "product": "graylog",
+      "title": "Graylog Server cluster configuration vulnerability",
+      "severity": "HIGH",
+      "score": 8.8,
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H",
+      "impact": "file_read",
+      "affected": [
+        {
+          "introduced": "2.0.0",
+          "fixed": "5.1.11"
+        },
+        {
+          "introduced": "5.2.0-alpha.1",
+          "fixed": "5.2.4"
+        }
+      ],
+      "references": [
+        "https://github.com/Graylog2/graylog2-server/security/advisories/GHSA-p6gg-5hf4-4rgj",
+        "https://nvd.nist.gov/vuln/detail/CVE-2024-24824"
+      ],
+      "verified_at": "2026-11-29"
+    },
+    {
+      "id": "CVE-2026-103264",
+      "product": "fleetdm",
+      "title": "Fleet authentication bypass in the iOS and iPadOS device API",
+      "severity": "CRITICAL",
+      "score": 9.3,
+      "vector": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:N/SC:N/SI:N/SA:N",
+      "impact": "auth_bypass",
+      "affected": [
+        {
+          "fixed": "4.87.0"
+        }
+      ],
+      "references": [
+        "https://github.com/fleetdm/fleet/security/advisories/GHSA-vrc8-2wcx-327f",
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-103264"
+      ],
+      "verified_at": "2026-11-29"
+    },
+    {
+      "id": "CVE-2026-29514",
+      "product": "netbox",
+      "published_at": "2026-05-04",
+      "title": "NetBox template environment parameters allow sandbox escape",
+      "severity": "HIGH",
+      "score": 8.8,
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H",
+      "impact": "rce",
+      "affected": [
+        {
+          "introduced": "4.3.5",
+          "last_affected": "4.5.4"
+        },
+        {
+          "introduced": "4.6.0",
+          "fixed": "4.6.1"
+        }
+      ],
+      "references": [
+        "https://github.com/netbox-community/netbox/issues/22079",
+        "https://github.com/netbox-community/netbox/blob/v4.6.0/netbox/extras/models/mixins.py",
+        "https://github.com/netbox-community/netbox/pull/22170",
+        "https://github.com/netbox-community/netbox/releases/tag/v4.6.1",
+        "https://www.vulncheck.com/advisories/netbox-rce-via-rendertemplatemixin",
+        "https://nvd.nist.gov/vuln/detail/CVE-2026-29514"
+      ],
+      "verified_at": "2026-12-03"
+    }
+  ],
+  "product_advisories": [
+    {
+      "verified_at": "2026-12-03",
+      "published_at": "2026-08-06",
+      "id": "CVE-2026-71366",
+      "product": "awx",
+      "title": "AWX notification backend SSRF and cross-host credential disclosure",
+      "severity": "HIGH",
+      "score": 7.7,
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:H/I:N/A:N",
+      "impact": "ssrf",
+      "affected": [
+        {
+          "introduced": "24.6.1",
+          "last_affected": "24.6.1"
+        }
+      ],
+      "advisory_scope": "network",
+      "references": [
+        "https://bugzilla.redhat.com/show_bug.cgi?id=2511902",
+        "https://raw.githubusercontent.com/ansible/awx/24.6.1/awx/main/notifications/webhook_backend.py",
+        "https://access.redhat.com/security/cve/CVE-2026-71366"
+      ],
+      "version_coverage": "reviewed_releases_only"
+    },
+    {
+      "verified_at": "2026-12-03",
+      "published_at": "2026-07-22",
+      "id": "CVE-2026-16544",
+      "product": "awx",
+      "title": "AWX websocket cross-organization job output disclosure",
+      "severity": "MEDIUM",
+      "score": 6.5,
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
+      "impact": "data_disclosure",
+      "affected": [
+        {
+          "introduced": "24.6.1",
+          "last_affected": "24.6.1"
+        }
+      ],
+      "advisory_scope": "network",
+      "references": [
+        "https://bugzilla.redhat.com/show_bug.cgi?id=2506053",
+        "https://access.redhat.com/security/cve/CVE-2026-16544"
+      ],
+      "version_coverage": "reviewed_releases_only"
+    },
+    {
+      "verified_at": "2026-12-03",
+      "published_at": "2026-10-29",
+      "id": "CVE-2026-88941",
+      "product": "ksc",
+      "title": "KSC Administration Server for Windows local component malfunction",
+      "severity": "MEDIUM",
+      "score": 5.2,
+      "vector": "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:C/C:N/I:L/A:L",
+      "impact": "denial_of_service",
+      "affected": [
+        {
+          "introduced": "15.1.0.20748",
+          "last_affected": "15.1.0.20748"
+        },
+        {
+          "introduced": "15.1.0.22239",
+          "last_affected": "15.1.0.22239"
+        }
+      ],
+      "advisory_scope": "local_component",
+      "references": [
+        "https://support.kaspersky.ru/vulnerability/list-of-advisories/12430#291026",
+        "https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2026/88xxx/CVE-2026-88941.json"
+      ],
+      "version_coverage": "reviewed_releases_only",
+      "known_unaffected": [
+        {
+          "introduced": "15.1.0.28509",
+          "last_affected": "15.1.0.28509"
+        }
+      ]
+    },
+    {
+      "verified_at": "2026-12-03",
+      "published_at": "2026-10-29",
+      "id": "CVE-2026-88941",
+      "product": "ksc_network_agent_windows",
+      "title": "KSC Network Agent for Windows local component malfunction",
+      "severity": "MEDIUM",
+      "score": 5.2,
+      "vector": "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:C/C:N/I:L/A:L",
+      "impact": "denial_of_service",
+      "affected": [
+        {
+          "introduced": "16.3.0.1207",
+          "last_affected": "16.3.0.1207"
+        },
+        {
+          "introduced": "16.2.0.1477",
+          "last_affected": "16.2.0.1477"
+        },
+        {
+          "introduced": "16.2.0.1023",
+          "last_affected": "16.2.0.1023"
+        },
+        {
+          "introduced": "16.2.0.917",
+          "last_affected": "16.2.0.917"
+        },
+        {
+          "introduced": "16.1.0.6517",
+          "last_affected": "16.1.0.6517"
+        },
+        {
+          "introduced": "16.0.0.254",
+          "last_affected": "16.0.0.254"
+        },
+        {
+          "introduced": "15.4.0.8952",
+          "last_affected": "15.4.0.8952"
+        },
+        {
+          "introduced": "15.3.0.392",
+          "last_affected": "15.3.0.392"
+        },
+        {
+          "introduced": "15.2.0.442",
+          "last_affected": "15.2.0.442"
+        },
+        {
+          "introduced": "15.1.0.20748",
+          "last_affected": "15.1.0.20748"
+        },
+        {
+          "introduced": "15.1.0.11795",
+          "last_affected": "15.1.0.11795"
+        },
+        {
+          "introduced": "14.0.0.20023",
+          "last_affected": "14.0.0.20023"
+        },
+        {
+          "introduced": "10.5.1781",
+          "last_affected": "10.5.1781"
+        }
+      ],
+      "advisory_scope": "local_component",
+      "references": [
+        "https://support.kaspersky.ru/vulnerability/list-of-advisories/12430#291026",
+        "https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2026/88xxx/CVE-2026-88941.json"
+      ],
+      "component": {
+        "id": "network-agent-windows",
+        "kind": "application",
+        "parent_product": "ksc"
+      },
+      "version_coverage": "reviewed_releases_only",
+      "coverage_note": "EOL and same-build rebuilt XP modules need patch/artifact evidence; do not infer safety from an unlisted version.",
+      "known_unaffected": [
+        {
+          "introduced": "17.0.0.3992",
+          "last_affected": "17.0.0.3992"
+        },
+        {
+          "introduced": "16.2.0.1547",
+          "last_affected": "16.2.0.1547"
+        },
+        {
+          "introduced": "15.1.0.22268",
+          "last_affected": "15.1.0.22268"
+        },
+        {
+          "introduced": "14.0.0.20145",
+          "last_affected": "14.0.0.20145"
+        }
+      ]
+    },
+    {
+      "verified_at": "2026-12-03",
+      "published_at": "2020-09-02",
+      "id": "CVE-2020-25045",
+      "product": "ksc_windows_installer",
+      "title": "KSC Windows installer DLL hijacking during installation",
+      "severity": "HIGH",
+      "score": 7.8,
+      "vector": "CVSS:3.1/AV:L/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:H",
+      "impact": "privilege_escalation",
+      "affected": [
+        {
+          "fixed": "12.0"
+        }
+      ],
+      "advisory_scope": "installer",
+      "references": [
+        "https://support.kaspersky.ru/vulnerability/list-of-advisories/12430#290720",
+        "https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2020/25xxx/CVE-2020-25045.json",
+        "https://services.nvd.nist.gov/rest/json/cves/2.0?cveId=CVE-2020-25045"
+      ],
+      "component": {
+        "id": "administration-server-installer",
+        "kind": "application",
+        "parent_product": "ksc"
+      }
+    },
+    {
+      "verified_at": "2026-12-03",
+      "published_at": "2020-09-02",
+      "id": "CVE-2020-25045",
+      "product": "ksc_web_console",
+      "title": "KSC Web Console Windows installer DLL hijacking during installation",
+      "severity": "HIGH",
+      "score": 7.8,
+      "vector": "CVSS:3.1/AV:L/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:H",
+      "impact": "privilege_escalation",
+      "affected": [
+        {
+          "fixed": "12.0"
+        }
+      ],
+      "advisory_scope": "installer",
+      "references": [
+        "https://support.kaspersky.ru/vulnerability/list-of-advisories/12430#290720",
+        "https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2020/25xxx/CVE-2020-25045.json",
+        "https://services.nvd.nist.gov/rest/json/cves/2.0?cveId=CVE-2020-25045"
+      ],
+      "component": {
+        "id": "web-console",
+        "kind": "application",
+        "parent_product": "ksc"
+      },
+      "version_coverage": "reviewed_releases_only",
+      "coverage_note": "Versions below 12.0 are reviewed affected; 12.0 Patch A requires installer artifact evidence, not a guessed numeric patch."
+    },
+    {
+      "verified_at": "2026-12-03",
+      "published_at": "2026-10-22",
+      "id": "CVE-2026-111497",
+      "product": "ksc_web_console",
+      "title": "KSC Web Console bundled Brotli traffic-processing denial of service",
+      "severity": "CRITICAL",
+      "score": 9.2,
+      "vector": "CVSS:4.0/AV:N/AC:L/AT:P/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
+      "impact": "denial_of_service",
+      "affected": [
+        {
+          "introduced": "17.0.14522",
+          "last_affected": "17.0.14522"
+        },
+        {
+          "introduced": "15.1.1593",
+          "last_affected": "15.1.1593"
+        }
+      ],
+      "advisory_scope": "component_dos",
+      "references": [
+        "https://support.kaspersky.ru/vulnerability/list-of-advisories/12430#111126",
+        "https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2026/111xxx/CVE-2026-111497.json"
+      ],
+      "component": {
+        "id": "web-console",
+        "kind": "application",
+        "parent_product": "ksc"
+      },
+      "version_coverage": "reviewed_releases_only",
+      "score_scope": "upstream_component",
+      "known_unaffected": [
+        {
+          "introduced": "17.0.14734",
+          "last_affected": "17.0.14734"
+        },
+        {
+          "introduced": "15.1.1597",
+          "last_affected": "15.1.1597"
+        }
+      ]
     }
   ]
 }

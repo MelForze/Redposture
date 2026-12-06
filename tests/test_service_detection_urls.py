@@ -14,6 +14,7 @@ from redposture_core.modules.minio import stage as minio_stage
 from redposture_core.modules.rabbitmq import actions as rabbit_actions
 from redposture_core.modules.rabbitmq import stage as rabbit_stage
 from redposture_core.stage_runtime import AuditCommandRunner
+from scripts.performance_http_fixtures import verified_s3_access_key
 from tests.application_markup import application_page
 
 
@@ -117,6 +118,10 @@ def test_minio_defcreds_continue_on_https_after_explicit_http_redirect(monkeypat
             authorization = str(headers.get("Authorization") or "")
             if parsed.path == "/" and authorization:
                 if "Credential=minioadmin/" in authorization:
+                    wire_headers = {key.lower().encode(): str(value).encode() for key, value in headers.items()}
+                    wire_headers.setdefault(b"host", parsed.netloc.encode())
+                    if verified_s3_access_key(method, "/", wire_headers, b"", secret_key="minioadmin") != "minioadmin":
+                        return HttpResponse(403, b"<Error><Code>SignatureDoesNotMatch</Code></Error>", {})
                     return HttpResponse(200, b"<ListAllMyBucketsResult><Buckets/></ListAllMyBucketsResult>", {})
                 return HttpResponse(403, b"<Error><Code>InvalidAccessKeyId</Code></Error>", {"Server": "MinIO"})
             return HttpResponse(403, b"<Error><Code>AccessDenied</Code></Error>", {"Server": "MinIO"})
@@ -155,6 +160,10 @@ def test_minio_defcreds_continue_on_https_after_http_tls_required_response(monke
             authorization = str(headers.get("Authorization") or "")
             if parsed.path == "/" and authorization:
                 if "Credential=minioadmin/" in authorization:
+                    wire_headers = {key.lower().encode(): str(value).encode() for key, value in headers.items()}
+                    wire_headers.setdefault(b"host", parsed.netloc.encode())
+                    if verified_s3_access_key(method, "/", wire_headers, b"", secret_key="minioadmin") != "minioadmin":
+                        return HttpResponse(403, b"<Error><Code>SignatureDoesNotMatch</Code></Error>", {})
                     return HttpResponse(200, b"<ListAllMyBucketsResult><Buckets/></ListAllMyBucketsResult>", {})
                 return HttpResponse(403, b"<Error><Code>InvalidAccessKeyId</Code></Error>", {"Server": "MinIO"})
             return HttpResponse(403, b"<Error><Code>AccessDenied</Code></Error>", {"Server": "MinIO"})

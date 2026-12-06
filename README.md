@@ -9,7 +9,7 @@
 
 # RedPosture
 
-CLI for authorized audits of exposed services. It identifies products, verifies access, reads available inventory, discovers secrets, and checks a bundled offline CVE catalog. Python 3.12+; 32 audit modules plus `spray` and exporter workflows.
+CLI for authorized audits of exposed services. It identifies products, verifies access, reads available inventory, discovers secrets, and checks a bundled offline CVE catalog. Python 3.12+; 32 audit modules plus `scan`, `spray` and exporter workflows.
 
 ## Install
 
@@ -24,11 +24,114 @@ For the current repository code, use `python -m venv .venv`, `source .venv/bin/a
 
 ## Usage
 
+### Service discovery
+
+`scan` identifies services on supplied targets using the selected modules.
+`-t` accepts the same URLs, host:port entries, bare hosts and target files as
+`spray`. Use `--module` with a comma-separated selection or `all`.
+
+```bash
+redposture scan -t targets.txt --module postgres,kafka,redis,grafana --no-color
+redposture scan -t targets.txt --module all -f json -o services.json
+```
+
+Explicit ports are preserved. Bare hosts use each module's existing default
+port plan. The eight inventory API modules, VMware and Wazuh are also selectable.
+Each check uses anonymous product identification. Authenticated-only or
+ambiguous API responses remain `unverified`; a version is reported when the
+detector confirms it. TXT shows confirmed services. `--debug` also shows
+unverified and negative probes with available diagnostic details. JSON retains
+all check results. `unavailable` means the probe could not reach or complete its
+transport (for example refusal, timeout, DNS failure or a blocked proxy), rather
+than a negative product match. API access gates and insufficient fingerprints
+remain `unverified`; a completed foreign fingerprint can be `not_detected`.
+JSON/debug retain concrete causes and bounded per-request diagnostics where
+available; the summary counts `unverified` and `unavailable` separately. Input duplicates and proven backend aliases are
+deduplicated. Existing output files are protected, and interrupted JSON reports
+retain completed results with `complete: false`. Multiple selected modules share a bounded queue
+with rotating target windows, so a slow module does not hold up the entire next
+module. In this shared queue, only one logical probe at a time runs against an
+exact host:port.
+When a detector finds a UI or backend with a supported complementary surface,
+scan also checks that surface. Both confirmed services can be shown; progress
+counts the original target/port/module check once, after its follow-up finishes.
+JSON tags follow-up rows with `check_kind: "complementary"` and counts their
+unverified and unavailable outcomes separately.
+For at least 32 checks per module, supported detectors use the common native async
+runtime and its fixed concurrency/FD limits. Completed native results do not
+wait for synchronous fallback workers. `-w` bounds those workers; modules
+without native detection and smaller plans use the synchronous path.
+Explicit proxies and proxychains4 keep synchronous network probes within the
+shared queue; pending per-origin admission does not occupy a worker.
+`--debug` shows the selected mode and fallback reason.
+For additional API modules, a bare host:port tries HTTP and HTTPS on that same
+port; an explicit URL pins the scheme. `--module-config` also accepts their
+transport settings, for example `{"zabbix":{"tls":true,"ca_file":"qa-ca.pem"}}`.
+Like staged detection, private/self-signed certificates are accepted by default;
+`secure: true` or an explicit CA enables certificate validation.
+TXT runs show a terminal progress bar and ETA for target/port/module checks.
+The bar stays out of saved reports and JSON, and Ctrl+C retains the actual
+completion percentage. Set `REDPOSTURE_NO_PROGRESS=1` to disable it.
+
+Use `redposture vmware -t https://esxi.example --defcreds --enum-cve` to audit server VMware ESXi/ESX or vCenter. Use `-u root -p password` instead of `--defcreds` for a supplied pair. Acceptance requires a verified SOAP Login/currentSession, followed by logout; built-in pairs use independent sessions. `--enum-cve` combines the shared catalog and selected official version/build rules, including versions of visible vCenter hosts. VMware `--discover` and nonserver live selectors are removed from the public CLI. TLS/proxy and TXT/JSON are supported; legacy saved-inventory import remains available.
+
+### Read-only inventory
+
+`zabbix`, `veeam`, `ksc`, `awx`, `splunk`, `graylog`, `netbox` and `fleetdm`
+inspect one explicitly selected product API endpoint. Reports separate product
+identity, version, credential acceptance, permissions and the counts visible to the
+caller. Use the API port and any reverse-proxy base path for your installation.
+
+```bash
+redposture netbox -t https://netbox.example --token-file ./netbox-readonly.token --enum-cve -f json
+redposture zabbix -t https://zabbix.example -u Admin -p zabbix --show-inventory --discover
+redposture splunk -t https://splunk.example:8000 --surface web -u auditor -p password --show-inventory
+redposture veeam -t https://veeam.example:9398 --surface enterprise-manager -u auditor -p password --show-inventory
+redposture ksc -t https://ksc.example:13299 -u auditor -p password --discover --show-inventory
+```
+
+`--token-file` accepts one pre-issued API credential and requires HTTPS.
+`--tls-ca` adds trust for a deployment CA, and `--proxy` sets the transport proxy.
+These modules also accept `-u`/`-p` or `--defcreds`, with a separate
+session and result for each pair. The three credential modes are mutually
+exclusive. `--defcreds` includes weak candidates; it does not imply that a product
+ships with a fixed default password. Credentials require HTTPS. KSC accepts an
+issued session ID or creates and verifies a temporary session for each pair.
+KSC defaults to internal accounts; select `--account-type windows` and optionally
+`--domain DOMAIN` for Windows credentials. KSC requests cleanup for the sessions
+and read cursors it creates and reports unconfirmed cleanup; a pre-issued session
+is never logged out by the command.
+
+`--show-inventory` lists visible IDs, names and types. `--discover` scans readable
+service objects with the shared disk-backed secret engine and a 900-second default
+deadline (`--discover-time`). A denied, malformed, repeated or unfinished page
+keeps earlier results and marks coverage incomplete. Server-masked values remain
+unrecoverable. The current source coverage is:
+
+| Module | Selected API objects |
+|---|---|
+| Zabbix | Hosts, templates and host groups; exposed host/template macro values |
+| Veeam VBR | Repositories and backups through REST revision `1.3-rev2` |
+| Veeam Enterprise Manager | Visible backup-server references through the versioned XML API |
+| KSC | Policy sections from all visible groups and full task settings; no policy/task changes |
+| AWX | Organizations, projects, inventories and job templates |
+| Splunk | Index definitions through the selected management or Web listener |
+| Graylog | Streams, inputs and pipeline definitions |
+| NetBox | Full devices, prefixes and virtual machines, including custom fields, config context and comments |
+| FleetDM | Hosts, visible teams, global policies and Fleet configuration |
+
+Splunk Web uses its same-origin proxy and does not forward credentials to a guessed
+management port. Its tested logout route did not revoke the Web session; reports
+retain `session_cleanup:unconfirmed`. NetBox supports v1/v2 tokens and its Web
+session login, reporting the product release separately from the API version.
+A catalog result of `unsupported` with reason `no_entries_for_product` means
+the offline catalog has no entries for that product.
+
 Run `redposture MODULE -t TARGET`; `TARGET` can be a host, `host:port`, URL, CIDR/range, comma-separated list, or file. Use `redposture MODULE -h` for flags. `-o FILE` saves output; `-f json` selects JSON instead of TXT. `--debug` shows diagnostics. TXT contains confirmed services; unconfirmed detections remain in debug/JSON. Saved files contain no ANSI colors. `-ot, --out-target` removes matching hosts before ports are expanded; for example, `--out-target exclusions.txt`.
 
 Repeated targets are removed while retaining their first occurrence. URL fragments and equivalent root URLs do not create extra jobs. Confirmed aliases of the same product and endpoint share one authentication/action pipeline; different ports, transports, service mounts and meaningful queries remain separate.
 
-All 32 modules, their UI probes, `spray` discovery and exporters `collect/trigger` support native async detection for batches of at least 32 endpoints. Authentication, inventory, discovery and execution keep synchronous workers and the same checks. Exporters collect continuously without waiting for a whole batch to finish.
+All 32 network audit modules, their UI probes, `spray` discovery and exporters `collect/trigger` support native async detection for batches of at least 32 endpoints. Authentication, inventory, discovery and execution keep synchronous workers and the same checks. Exporters collect continuously without waiting for a whole batch to finish.
 
 | Endpoints after port expansion | Async detection limit |
 | --- | ---: |
@@ -92,9 +195,9 @@ duplicates removed from the module catalog:
 
 Kibana and OpenSearch Dashboards verify a matching user identity against an anonymous request and one control request with a random incorrect password. The control adds one authentication attempt for each new username on a target and is reused for that user's subsequent credential pairs during the run. If the control also authenticates, or its result is unavailable, the pair remains unverified. A rate-limited control stops further attempts. Full details are retained in JSON.
 
-## Offline CVE coverage
+## CVE assessment
 
-Every audit command accepts `--enum-cve`, but a confirmed product, suitable version and catalog match are needed for a finding. The bundled catalog contains **218 records** (revision `2026-10-21`):
+Every audit command accepts `--enum-cve`. Version matching uses a bundled offline catalog; supported product checks collect confirmation evidence from the selected target. The catalog contains **226 records** (revision `2026-12-03`):
 
 | Product | CVEs | Product | CVEs |
 | --- | ---: | --- | ---: |
@@ -116,9 +219,33 @@ Every audit command accepts `--enum-cve`, but a confirmed product, suitable vers
 | Vault / Vault Enterprise | 1 / 1 | Nomad / Nomad Enterprise | 1 / 1 |
 | Jupyter Server | 1 | Apache Spark | 1 |
 | Hadoop YARN ResourceManager | 1 | Portainer | 1 |
-| **Total** | **218** | | |
+| Wazuh Manager | 1 | Wazuh Dashboard plugin | 1 |
+| Zabbix frontend | 1 | Veeam Backup & Replication | 1 |
+| Splunk Enterprise | 1 | Graylog Server | 1 |
+| Fleet | 1 | NetBox | 1 |
+| **Total** | **226** | | |
+
+AWX and KSC additionally use a separate **7-record product advisory section**
+(5 distinct CVEs). It includes reviewed upstream AWX 24.6.1 issues and KSC
+Windows local, installer and Web Console component advisories. This does not
+relax the main catalog's High/Critical network policy. Unreviewed AWX releases
+remain unknown; Automation Controller RPM versions are not mapped to AWX.
+An API account does not prove local OS access. Installer artifacts, Network
+Agent and Web Console require their own observed versions and conditions;
+GetStaticInfo's server version never supplies them. The current KSC server API
+does not provide this independent package inventory: missing evidence remains
+visible in JSON as `coverage_incomplete`, not a claim that the components are
+safe. Web Console Brotli CVSS is the upstream component score; the product
+advisory describes DoS, not confirmed network RCE. No exploit, installation,
+notification test or resource-changing request is performed by these checks.
 
 Known-version matches mean *potentially affected*, not confirmed exploitability; backports and configuration matter. With an unknown version, catalogued CVEs from the last four years appear as yellow speculative findings. The window uses publication dates or a conservative CVE-year fallback. `PR:L` requires verified anonymous access or explicit credentials, not merely `--defcreds`; elevated-permission entries are omitted when the version is unknown. Some Nexus, Grafana and Keycloak entries have additional prerequisites that version matching does not prove. The catalog focuses on High/Critical network issues other than pure DoS. Generic Docker Registry and gRPC have no product match; Kafka broker lacks an exact release and Keeper has no entries. UI-only targets use their own product/version. JSON includes ranges, fixes, CVSS and references.
+
+Jenkins and Grafana retain visible plugin inventories for CVE assessment, including each component's own version and activation evidence. Jenkins CVE inventory retains entries beyond the normal display limit. Returned Elasticsearch/OpenSearch plugin inventories remain node-scoped. Missing or denied inventory is recorded explicitly; a plugin never inherits its server's version, and an unmapped component is not declared safe. Grafana lists are scoped to the selected organization and role.
+
+Additional checks read normal component/API metadata on the selected product origin, using the lifecycle's transport/TLS/proxy and URL prefix. They create no resources, execute no commands and perform no exploitation probes. For example, Grafana reads plugin metadata, while MinIO reuses already returned Admin API facts about the deployment.
+
+JSON separates `version_status`, `assessment` and `verification`, with full reasons and component sources. Establishing advisory conditions does not prove exploitability. Timeout, denied access, malformed or ambiguous responses remain unverified; an unavailable check does not prove absence. A version outside the advisory range is recorded separately from a dynamic negative check. Renderer tokens, a configured WSO2 security realm and elevated permissions are independent prerequisites; a valid product login does not establish them. Full component/check diagnostics are also available in `--debug`.
 
 ## Web UI coverage
 
@@ -226,6 +353,27 @@ redposture kafka -t http://kafka-ui.example:8080 --execute 'id'
 ```
 
 ## Module examples
+
+### Wazuh
+
+Use `wazuh --surface manager`, `--surface indexer` or `--surface dashboard` with the
+endpoint you administer and a dedicated audit account. Select the surface explicitly
+when it requires authentication before revealing the product. `auto` checks
+Manager and Dashboard on the given origin, with HTTPS port 443 as its default.
+The report shows the verified
+caller and available inventory, such as the visible agent count for Manager and
+cluster health for Indexer. Use `--tls-ca` to trust your deployment's CA and
+`--enum-cve` for advisory matching. The JSON report carries both product and engine
+version evidence. Indexer can report the OpenSearch compatibility version, and the
+Dashboard status API can report the host's OpenSearch Dashboards version. Wazuh
+package versions remain unknown unless the component provides explicit evidence.
+
+`--defcreds` checks each candidate in a separate context; `--show-inventory` lists
+visible agents, indices or Dashboard API-host metadata. `--discover` reads Manager
+configuration, Indexer settings/pipelines/repositories, or Dashboard setup and API
+hosts on the selected surface. Dashboard's host API omits saved passwords; this
+is reported as partial coverage. Returned host addresses are not followed.
+
 
 Replace example targets and credentials. Add `--defcreds` or `--enum-cve` where supported. Modules with `--discover` have no cumulative byte limit and use 15 minutes per target by default; incomplete runs are marked `partial`.
 

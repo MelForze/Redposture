@@ -23,6 +23,7 @@ from tests.test_stage_etcd import _etcd_args
         ("v2", False, 1, None),
         ("v3", False, 4, None),
         ("auth", True, None, None),
+        ("status_unauthorized", True, None, None),
         ("negative", None, None, None),
         ("range_html", None, None, "invalid JSON"),
         ("range_empty_object", None, None, "missing range evidence"),
@@ -51,7 +52,12 @@ def test_readonly_detect_record_and_exact_requests_match(monkeypatch, case, auth
             if path == "/v2/keys" and case == "v2":
                 code, data = 200, {"action": "get", "node": {"dir": True, "nodes": [{"key": "/qa", "value": "yes"}]}}
             if path.endswith("/auth/status"):
-                code, data = (503, {}) if case.startswith("range_") else (200, {"enabled": case == "auth"})
+                if case.startswith("range_"):
+                    code, data = 503, {}
+                elif case == "status_unauthorized":
+                    code, data = 401, {"message": "Unauthorized"}
+                else:
+                    code, data = 200, {"enabled": case == "auth"}
             if path.endswith("/kv/range"):
                 if case == "range_html":
                     return HttpResponse(200, b"<html>proxy page</html>", {}, request_url=url, final_url=url)
@@ -73,6 +79,9 @@ def test_readonly_detect_record_and_exact_requests_match(monkeypatch, case, auth
     args = _etcd_args()
     spec = stage.build_etcd_spec(args)
     assert spec.detect is None
+    lifecycle = actions._EtcdHttpLifecycle(
+        pool=HttpSessionPool(timeout=1, insecure=True), scheme="http", host="127.0.0.1", port=2379
+    )
     ctx = AuditHookContext(
         host="127.0.0.1",
         port=2379,
@@ -80,6 +89,7 @@ def test_readonly_detect_record_and_exact_requests_match(monkeypatch, case, auth
         logger=None,
         credential=AuditCredentialRun(source="anonymous"),
         phase="detect",
+        lifecycle_state=lifecycle,
     )
     actions._ETCD_V3_PREFIX_CACHE.clear()
     expected = _invoke_host_stage(spec.host_stage, module="etcd", ctx=ctx, run_deep_checks=False).to_dict()
@@ -112,9 +122,12 @@ def test_readonly_detect_record_and_exact_requests_match(monkeypatch, case, auth
     assert got["is_etcd"] is (case != "negative")
     assert got["auth_required"] is auth_required
     assert got["key_count"] == key_count
+    expected_status_auth = {"auth": True, "v3": False}.get(case)
+    assert lifecycle.auth_status_enabled is expected_status_auth
     if error is not None:
         assert got["status"] == "unknown_auth"
         assert got["api_auth_required"]["v3"] is None
         assert got["api_has_access"]["v3"] is None
         assert error in got["error"]
     assert all("auth/authenticate" not in call[1] for call in calls)
+    lifecycle.close()

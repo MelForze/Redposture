@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import threading
@@ -31,6 +32,33 @@ from redposture_core.modules.keycloak.actions import (
 )
 from redposture_core.modules.keycloak.policy import validate_args
 from redposture_core.modules.keycloak.render import _render_colored_keycloak_line
+
+
+def _keycloak_test_jwt(claims: dict[str, Any]) -> str:
+    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    return f"header.{payload}.signature"
+
+
+@pytest.mark.parametrize(
+    ("issuer", "roles", "expected"),
+    [
+        ("https://sso.invalid/realms/master", ["admin"], True),
+        ("https://sso.invalid/realms/tenant", ["admin"], False),
+        ("https://sso.invalid/realms/master/extra", ["admin"], False),
+        ("https://sso.invalid/realms/master?tenant=other", ["admin"], False),
+        ("https://[", ["admin"], False),
+        ("https://sso.invalid/realms/master", ["realm-admin"], False),
+        ("https://sso.invalid/realms/master", [], False),
+    ],
+)
+def test_keycloak_server_admin_scope_requires_master_admin_role(issuer, roles, expected):
+    token = _keycloak_test_jwt({"iss": issuer, "realm_access": {"roles": roles}})
+    assert keycloak_actions._token_has_master_admin_role(token) is expected
+
+
+def test_keycloak_server_admin_scope_rejects_opaque_and_malformed_tokens():
+    assert keycloak_actions._token_has_master_admin_role("opaque") is False
+    assert keycloak_actions._token_has_master_admin_role("header.%%%.signature") is False
 
 
 @pytest.mark.parametrize(

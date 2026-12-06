@@ -6,6 +6,7 @@ from typing import Any
 
 from ...audit_config import AuditConfig
 from ...console import Console
+from ...cve_collectors import collect_redis_cves
 from ...stage_runtime import (
     AuditCommandPlan,
     AuditCredentialRun,
@@ -89,6 +90,7 @@ def build_redis_spec(args: Any) -> ModuleAuditSpec:
             "server_implementation",
             "implementation_probe_error",
         ),
+        cve_collect=collect_redis_cves if use_lifecycle_hooks else None,
     )
 
 

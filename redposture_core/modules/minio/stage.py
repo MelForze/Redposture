@@ -8,6 +8,7 @@ from typing import Any
 from ...audit_config import AuditConfig
 from ...audit_models import AuditRecord
 from ...console import Console
+from ...cve_collectors import collect_minio_cves
 from ...detection_io import with_async_io_detection
 from ...stage_runtime import (
     AuditCommandPlan,
@@ -79,6 +80,7 @@ def build_minio_spec(args: Any) -> ModuleAuditSpec:
         auth=_auth,
         capabilities=_capabilities,
         data=_data,
+        cve_collect=collect_minio_cves,
         lifecycle_state_factory=actions.minio_lifecycle_state_factory,
         lifecycle_state_close=lambda state: state.close(),
         render_module=render,

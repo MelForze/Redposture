@@ -3,6 +3,8 @@ from __future__ import annotations
 import runpy
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -25,3 +27,41 @@ def test_real_cve_matrix_has_vulnerable_and_fixed_vendor_versions() -> None:
             assert {case.affected for case in boundary_cases} == {False, True}, cve
             assert len({case.version for case in boundary_cases}) >= 2, cve
     assert all(case.username and case.password for case in by_module["postgres"])
+
+
+@pytest.mark.parametrize("version_affected", [True, False])
+@pytest.mark.parametrize("fault", [None, "range", "unknown", "present", "missing", "finding"])
+def test_postgres_matrix_checks_version_and_proved_component_absence(version_affected, fault):
+    from scripts import verify_real_cve_matrix as matrix
+
+    case = next(c for c in matrix.CASES if c.module == "postgres" and c.affected is version_affected)
+    condition = {"id": "postgres.plperl_extension_present", "status": "not_met"}
+    applicability = {
+        "status": "not_applicable",
+        "reason": "required_condition_not_met" if version_affected else "version_outside_range",
+        "requirements": [condition],
+    }
+    assessment = {
+        "id": case.cve,
+        "version_status": "affected_range" if version_affected else "outside_affected_range",
+        "applicability": applicability,
+    }
+    record = {
+        "server_version": case.version,
+        "cve_enumeration": {"assessments": [assessment], "findings": []},
+    }
+    if fault == "range":
+        assessment["version_status"] = "unknown"
+    elif fault == "unknown":
+        condition["status"] = "unknown"
+    elif fault == "present":
+        condition["status"] = "met"
+    elif fault == "missing":
+        applicability["requirements"] = []
+    elif fault == "finding":
+        record["cve_enumeration"]["findings"] = [{"id": case.cve}]
+    if fault is not None:
+        with pytest.raises(AssertionError):
+            matrix._verify_case(case, record)
+    else:
+        assert "component absent" in matrix._verify_case(case, record)

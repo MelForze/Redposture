@@ -22,6 +22,7 @@ _AUTH_HEADER_NAMES = frozenset(
         "x-vault-token",
         "x-consul-token",
         "x-nomad-token",
+        "x-ksc-session",
     }
 )
 

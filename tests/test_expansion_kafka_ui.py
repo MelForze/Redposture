@@ -138,7 +138,11 @@ def test_login_outcomes_require_identity_and_keep_default_credentials_separate(
 
         def request(self, method: str, url: str, **kwargs: Any) -> HttpResponse:
             calls.append((method, url))
-            assert kwargs["headers"]["Cookie"] == "sid=1"
+            cookie = kwargs["headers"].get("Cookie")
+            if not cookie:
+                assert url.endswith("/api/authorization")
+                return response({}, status=401)
+            assert cookie == "sid=1"
             return (
                 response(identity)
                 if url.endswith("/api/authorization")
@@ -156,8 +160,44 @@ def test_login_outcomes_require_identity_and_keep_default_credentials_separate(
     assert result["is_kafka"] is False
     assert result["credential_attempts"][0]["default"] is (source == "default")
     assert calls[:2] == [("GET", "http://panel/prefix/login"), ("POST", "http://panel/prefix/login")]
-    assert len(calls) == (4 if status == "weak_default_creds" else 3 if identity is not None else 2)
+    assert len(calls) == (5 if status == "weak_default_creds" else 3 if identity is not None else 2)
     assert state.ui_cookie == ("sid=1" if status == "weak_default_creds" else "")
+
+
+@pytest.mark.parametrize(
+    ("final_url", "verified"),
+    [("http://panel/prefix/auth", True), ("https://other/prefix/auth", False), ("http://panel/other", False)],
+)
+def test_session_identity_uses_only_same_origin_observed_login_redirect(monkeypatch, final_url, verified):
+    class Pool:
+        def request_once(self, method, url, **kwargs):
+            if method == "GET":
+                return response('<input name="_csrf" value="a">', headers={"Set-Cookie": "sid=1; Path=/"})
+            return response("", status=302)
+
+    def get(_pool, _base, path, *, cookie="", **kwargs):
+        if path == "/api/info":
+            return response({"build": {"commitId": "abc", "version": "1.0.0", "name": "provectus"}})
+        if cookie:
+            return response({"userInfo": {"username": "user"}})
+        return HttpResponse(
+            406,
+            b"representation unavailable",
+            {},
+            request_url="http://panel/prefix/api/authorization",
+            final_url=final_url,
+            redirect_history=("http://panel/prefix/api/authorization",),
+        )
+
+    monkeypatch.setattr(ui, "_get", get)
+    state = SimpleNamespace(ui_base="http://panel/prefix", ui_http=Pool(), ui_auth_type="LOGIN_FORM", ui_cookie="")
+    result = ui.authenticate_ui(
+        SimpleNamespace(credential=SimpleNamespace(username="user", password="pass", source="provided")),
+        {"is_kafka_ui": True, "ui_login_path": "/auth"},
+        state,
+    )
+    assert result["provided_credentials_ok"] is (True if verified else None)
+    assert result["status"] == ("valid_credentials" if verified else "unknown_auth")
 
 
 @pytest.mark.parametrize("field", ["partition", "offset"])

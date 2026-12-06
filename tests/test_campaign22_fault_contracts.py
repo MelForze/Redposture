@@ -54,7 +54,14 @@ def test_minio_admin_rights_are_separate_from_caller_identity(account: str, user
         expected = "unknown"
     assert capability.capability == expected
     assert capability.identity_kind == ("s3_user" if account == "ok" else "unknown")
-    assert capability.evidence == {"accountinfo": account, "list_users": users, "list_canned_policies": policies}
+    states = {"accountinfo": account, "list_users": users, "list_canned_policies": policies}
+    diagnostics = capability.evidence.get("diagnostics", {})
+    assert {key: value for key, value in capability.evidence.items() if key != "diagnostics"} == states
+    assert set(diagnostics) == {name for name, state in states.items() if state == "unknown"}
+    for diagnostic in diagnostics.values():
+        assert diagnostic["http_status"] == 0
+        assert diagnostic["transport_error"] == "timeout"
+        assert diagnostic["reason"]
     assert calls == ["accountinfo", "list_users", "list_canned_policies"]
 
 

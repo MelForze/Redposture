@@ -133,6 +133,7 @@ def test_command_ui_authentication_session_reaches_inventory_without_backend_aut
             **record,
             "status": "valid_credentials",
             "provided_credentials_ok": True,
+            "credential_state": "valid",
             "ui": {"session_" + session_kind: "only-ui-session"},
         }
 

@@ -6,6 +6,7 @@
         "password": "<redacted>",
         "source": "default",
         "status": "invalid_credentials",
+        "token_valid": null,
         "username": "root"
       },
       {
@@ -13,6 +14,7 @@
         "password": "<redacted>",
         "source": "default",
         "status": "invalid_credentials",
+        "token_valid": null,
         "username": "root"
       },
       {
@@ -20,6 +22,7 @@
         "password": "<redacted>",
         "source": "default",
         "status": "invalid_credentials",
+        "token_valid": null,
         "username": "root"
       },
       {
@@ -27,6 +30,7 @@
         "password": "<redacted>",
         "source": "default",
         "status": "invalid_credentials",
+        "token_valid": null,
         "username": "root"
       },
       {
@@ -34,6 +38,7 @@
         "password": "<redacted>",
         "source": "default",
         "status": "invalid_credentials",
+        "token_valid": null,
         "username": "root"
       },
       {
@@ -41,6 +46,7 @@
         "password": "<redacted>",
         "source": "default",
         "status": "invalid_credentials",
+        "token_valid": null,
         "username": "root"
       },
       {
@@ -48,6 +54,7 @@
         "password": "<redacted>",
         "source": "default",
         "status": "invalid_credentials",
+        "token_valid": null,
         "username": "root"
       },
       {
@@ -55,6 +62,7 @@
         "password": "<redacted>",
         "source": "default",
         "status": "invalid_credentials",
+        "token_valid": null,
         "username": "admin"
       },
       {
@@ -62,6 +70,7 @@
         "password": "<redacted>",
         "source": "default",
         "status": "invalid_credentials",
+        "token_valid": null,
         "username": "admin"
       },
       {
@@ -69,6 +78,7 @@
         "password": "<redacted>",
         "source": "default",
         "status": "invalid_credentials",
+        "token_valid": null,
         "username": "admin"
       },
       {
@@ -76,6 +86,7 @@
         "password": "<redacted>",
         "source": "default",
         "status": "invalid_credentials",
+        "token_valid": null,
         "username": "admin"
       },
       {
@@ -83,6 +94,7 @@
         "password": "<redacted>",
         "source": "default",
         "status": "invalid_credentials",
+        "token_valid": null,
         "username": "gitlab"
       },
       {
@@ -90,6 +102,7 @@
         "password": "<redacted>",
         "source": "default",
         "status": "invalid_credentials",
+        "token_valid": null,
         "username": "gitlab"
       },
       {
@@ -97,6 +110,7 @@
         "password": "<redacted>",
         "source": "default",
         "status": "invalid_credentials",
+        "token_valid": null,
         "username": "gitlab"
       },
       {
@@ -104,6 +118,7 @@
         "password": "<redacted>",
         "source": "default",
         "status": "invalid_credentials",
+        "token_valid": null,
         "username": "user"
       },
       {
@@ -111,6 +126,7 @@
         "password": "<redacted>",
         "source": "default",
         "status": "invalid_credentials",
+        "token_valid": null,
         "username": "user"
       },
       {
@@ -118,6 +134,7 @@
         "password": "<redacted>",
         "source": "default",
         "status": "invalid_credentials",
+        "token_valid": null,
         "username": "test"
       },
       {
@@ -125,6 +142,7 @@
         "password": "<redacted>",
         "source": "default",
         "status": "invalid_credentials",
+        "token_valid": null,
         "username": "guest"
       },
       {
@@ -132,6 +150,7 @@
         "password": "<redacted>",
         "source": "default",
         "status": "invalid_credentials",
+        "token_valid": null,
         "username": "dev"
       }
     ],
@@ -206,7 +225,7 @@
     "status": "invalid_credentials",
     "token_access": null,
     "token_projects": null,
-    "token_projects_count": 0,
+    "token_projects_count": null,
     "token_projects_error": null,
     "token_provided": false,
     "token_user": null,

@@ -10,6 +10,7 @@ from ...audit_config import AuditConfig
 from ...audit_models import AuditRecord
 from ...clients.http_api import http_target_context
 from ...console import Console
+from ...cve_collectors import collect_qdrant_cves
 from ...detection_io import with_async_io_detection
 from ...show_limits import dump_flag_enabled, dump_flag_limit
 from ...stage_runtime import (
@@ -121,6 +122,7 @@ def build_qdrant_spec(args: Any) -> ModuleAuditSpec:
         data=_data if use_lifecycle_hooks else None,
         lifecycle_state_factory=actions.qdrant_lifecycle_state_factory if use_lifecycle_hooks else None,
         lifecycle_state_close=(lambda state: state.close()) if use_lifecycle_hooks else None,
+        cve_collect=collect_qdrant_cves if use_lifecycle_hooks else None,
         deep_gate=(
             lambda record: (
                 str(record.status or "") in actions._QDRANT_DEEP_STATUSES,

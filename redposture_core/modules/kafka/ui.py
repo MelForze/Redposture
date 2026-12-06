@@ -787,6 +787,30 @@ def authenticate_ui(ctx: Any, record: dict[str, Any], state: Any) -> dict[str, A
             and not anonymous_response.error
             and not anonymous_response.truncated
         )
+        if (
+            anonymous_response.redirected
+            and anonymous_response.status in {200, 406}
+            and not anonymous_response.error
+            and not anonymous_response.truncated
+        ):
+            try:
+                # Compare only the observed same-origin form already used by
+                # this login. Spring may return 406 for its HTML form when the
+                # anonymous API request negotiates application/json.
+                final = urlsplit(anonymous_response.final_url or "")
+                expected_login = urlsplit(base.rstrip("/") + login_path)
+                protected = (
+                    final.scheme == expected_login.scheme
+                    and final.hostname == expected_login.hostname
+                    and (final.port or (443 if final.scheme == "https" else 80))
+                    == (expected_login.port or (443 if expected_login.scheme == "https" else 80))
+                    and final.path == expected_login.path
+                    and final.username is None
+                    and final.password is None
+                    and not final.fragment
+                )
+            except ValueError:
+                protected = False
         changed_identity = (
             _authorization(anonymous)
             and "userInfo" in anonymous

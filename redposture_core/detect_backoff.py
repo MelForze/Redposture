@@ -6,6 +6,7 @@ import asyncio
 from collections import deque
 from collections.abc import Callable
 from contextvars import ContextVar
+from typing import Any, Protocol
 
 from .runtime_diagnostics import RuntimeDiagnostics
 
@@ -92,6 +93,17 @@ class DetectLease:
 current_detect_lease: ContextVar[DetectLease | None] = ContextVar("detect_slot_lease", default=None)
 
 
+class DetectOriginAdmission(Protocol):
+    owner: asyncio.Task[Any] | None
+
+    def release(self) -> None: ...
+
+    async def acquire(self) -> None: ...
+
+
+current_detect_origin: ContextVar[DetectOriginAdmission | None] = ContextVar("detect_origin_admission", default=None)
+
+
 def retain_detect_slot() -> None:
     lease = current_detect_lease.get()
     if lease is not None:
@@ -100,7 +112,7 @@ def retain_detect_slot() -> None:
         lease.retained_socket = True
 
 
-async def detect_backoff(seconds: float, *, socket_free: bool = True) -> None:
+async def detect_backoff(seconds: float, *, socket_free: bool = True, origin_free: bool = True) -> None:
     lease = current_detect_lease.get()
     if (
         seconds > 0
@@ -109,6 +121,13 @@ async def detect_backoff(seconds: float, *, socket_free: bool = True) -> None:
         and not lease.retained_socket
         and lease.owner is asyncio.current_task()
     ):
+        origin = current_detect_origin.get() if origin_free else None
+        if origin is not None and origin.owner is not asyncio.current_task():
+            origin = None
+        if origin is not None:
+            origin.release()
         await lease.pause(seconds)
+        if origin is not None:
+            await origin.acquire()
     else:
         await asyncio.sleep(seconds)

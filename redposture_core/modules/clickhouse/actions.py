@@ -21,6 +21,7 @@ from ...clients import transport
 from ...clients.http_api import infer_http_base_path
 from ...console import Console
 from ...credential_evidence import attempt_capabilities
+from ...detect_failures import mark_detection_failure_incomplete, note_detection_failure
 from ...detection_io import DetectCall, DetectDelay, run_sync
 from ...discovery_options import DEFAULT_DISCOVER_TIME
 from ...discovery_paths import concat_discovery_text
@@ -97,6 +98,7 @@ class _ChProbeError(str):
     auth_required: bool | None
     access_limited: bool
     code: int | None
+    protocol_evidence: dict[str, Any] | None
 
     def __new__(
         cls,
@@ -108,6 +110,7 @@ class _ChProbeError(str):
         auth_required: bool | None = None,
         access_limited: bool = False,
         code: int | None = None,
+        protocol_evidence: dict[str, Any] | None = None,
     ) -> _ChProbeError:
         instance = str.__new__(cls, message)
         instance.kind = kind
@@ -116,6 +119,7 @@ class _ChProbeError(str):
         instance.auth_required = auth_required
         instance.access_limited = access_limited
         instance.code = code
+        instance.protocol_evidence = protocol_evidence
         return instance
 
 
@@ -412,6 +416,11 @@ def _classify_clickhouse_exception(exc: BaseException, protocol: str) -> _ChProb
     module_name = exc.__class__.__module__
     code = _error_code(exc)
 
+    # The native driver raises built-in EOFError when a peer closes halfway
+    # through its Hello/packet decoder. It has not proved a wrong protocol.
+    if protocol == "native" and isinstance(exc, EOFError):
+        return _ChProbeError(text, kind="transport", retryable=True, code=code)
+
     if module_name.startswith("clickhouse_driver"):
         if class_name == "ServerException":
             access_limited = code == _CLICKHOUSE_ACCESS_DENIED_CODE
@@ -429,6 +438,27 @@ def _classify_clickhouse_exception(exc: BaseException, protocol: str) -> _ChProb
         if class_name in {"SocketTimeoutError", "NetworkError"}:
             return _ChProbeError(text, kind="transport", retryable=True, code=code)
 
+    # Modern Connect releases retain the actual ClickHouse exception code
+    # independently of display/redaction settings. HTTP status codes are not
+    # stored in this attribute by that driver.
+    driver_http_error = (
+        protocol == "http"
+        and module_name.startswith("clickhouse_connect")
+        and class_name in {"DatabaseError", "OperationalError"}
+    )
+    structured_code = getattr(exc, "code", None)
+    if driver_http_error and type(structured_code) is int and structured_code > 0:
+        access_limited = structured_code == _CLICKHOUSE_ACCESS_DENIED_CODE
+        auth_required = True if structured_code in _CLICKHOUSE_AUTH_ERROR_CODES else None
+        return _ChProbeError(
+            text,
+            kind="access_limited" if access_limited else "auth" if auth_required else "server_exception",
+            confirms_service=True,
+            auth_required=auth_required,
+            access_limited=access_limited,
+            code=structured_code,
+        )
+
     legacy_http_exception = (
         module_name.startswith("clickhouse_connect")
         and class_name in {"DatabaseError", "OperationalError"}
@@ -445,6 +475,33 @@ def _classify_clickhouse_exception(exc: BaseException, protocol: str) -> _ChProb
             access_limited=access_limited,
             code=code,
         )
+    if driver_http_error:
+        status = next(
+            (
+                value
+                for name in ("http_status", "status_code", "status")
+                if type(value := getattr(exc, name, None)) is int
+            ),
+            None,
+        )
+        if status is None:
+            # Older SDKs expose no HTTP status attribute. This text can only
+            # WITHHOLD a negative verdict; it never creates service identity
+            # or proves that a different protocol/API is absent.
+            match = re.search(r"\bHTTP driver received HTTP status\s+([1-5]\d{2})\b", str(exc), re.I)
+            if match is None:
+                # Connect 0.8 has no status attribute and uses this older
+                # envelope. Like the current spelling, it can only withhold a
+                # negative classification, never prove product identity.
+                match = re.match(r"HTTPDriver for [^\r\n]+ returned response code\s+([1-5]\d{2})\)", str(exc), re.I)
+            status = int(match.group(1)) if match else None
+        if status in {401, 403, 407, 429} or isinstance(status, int) and 500 <= status <= 599:
+            return _ChProbeError(
+                text,
+                kind="identity_unconfirmed",
+                retryable=class_name == "OperationalError" and "http driver received http status" not in lower,
+                code=code,
+            )
     if (
         protocol == "http"
         and module_name.startswith("clickhouse_connect")
@@ -578,6 +635,13 @@ def _open_clickhouse_client(
         if raw_proxy:
             kwargs["https_proxy" if tls.enabled else "http_proxy"] = raw_proxy
         kwargs = {key: value for key, value in kwargs.items() if value is not None}
+        from ...clients.clickhouse_timeout_compat import create_http_client_precise_timeouts, needs_precise_http_timeout
+
+        if needs_precise_http_timeout(kwargs):
+            from clickhouse_connect.driver import create_client
+
+            if clickhouse_connect.get_client is create_client:
+                return create_http_client_precise_timeouts(kwargs)
         try:
             return clickhouse_connect.get_client(**kwargs)
         except TypeError as exc:
@@ -606,6 +670,7 @@ def _query_rows(
             deadline=time.monotonic() + max_execution_time if max_execution_time is not None else None,
         )
         return result.rows, result.error
+    mark_detection_failure_incomplete("clickhouse_sdk_internal_attempts")
     expired = None
     try:
         settings = (
@@ -626,6 +691,7 @@ def _query_rows(
             result = session.client.query(query, **({"settings": settings} if settings is not None else {}))
             raw_rows = getattr(result, "result_rows", None)
     except Exception as exc:
+        note_detection_failure(exc, operation="clickhouse_query")
         if expired is not None and expired.is_set():
             disconnect = getattr(session.client, "disconnect", None)
             if callable(disconnect):
@@ -670,6 +736,7 @@ def _connect_and_probe(
     tls_config: _ChTlsConfig | None = None,
     proxy: Any | None = None,
 ) -> _ChProbeResult:
+    mark_detection_failure_incomplete("clickhouse_sdk_internal_attempts")
     client: Any | None = None
     try:
         client = _open_clickhouse_client(
@@ -695,6 +762,7 @@ def _connect_and_probe(
             else:
                 client.query("SELECT 1")
         except Exception as exc:
+            note_detection_failure(exc, operation="clickhouse_probe")
             error = _classify_clickhouse_exception(exc, protocol)
             if error.access_limited:
                 return _probe_result(session, error)
@@ -702,6 +770,7 @@ def _connect_and_probe(
             return _probe_result(None, error)
         return _probe_result(session)
     except Exception as exc:
+        note_detection_failure(exc, operation="clickhouse_connect")
         if client is not None:
             _close_client(protocol, client)
         return _probe_result(None, _classify_clickhouse_exception(exc, protocol))
@@ -2124,8 +2193,11 @@ def detect_clickhouse_steps(
 
     tls_config, proxy = _ch_transport_from_context(ctx)
     max_attempts = max(1, int(getattr(ctx.args, "retries", 0) or 0) + 1)
+    protocol_evidence: list[dict[str, Any]] = []
+    protocol_evidence_count = 0
 
     def _probe_protocol(protocol: str) -> Any:
+        nonlocal protocol_evidence_count
         last_result = _probe_result(None, _ChProbeError("connection failed", kind="client_error"))
         for attempt in range(max_attempts):
             result = _coerce_probe_result(
@@ -2144,6 +2216,10 @@ def detect_clickhouse_steps(
                     )
                 )
             )
+            if result.error is not None and result.error.protocol_evidence is not None:
+                protocol_evidence_count += 1
+                protocol_evidence.append(dict(result.error.protocol_evidence))
+                del protocol_evidence[:-8]
             if result.session is not None or result.confirms_service:
                 return result, attempt + 1
             last_result = result
@@ -2205,9 +2281,11 @@ def detect_clickhouse_steps(
         )
 
     operational_failure = probe.kind == "transport"
-    status = "fail" if operational_failure else "not_clickhouse"
+    status = (
+        "unverified" if probe.kind == "identity_unconfirmed" else "fail" if operational_failure else "not_clickhouse"
+    )
 
-    return _clickhouse_lifecycle_payload(
+    payload = _clickhouse_lifecycle_payload(
         ctx,
         options,
         protocol=selected_protocol,
@@ -2219,6 +2297,12 @@ def detect_clickhouse_steps(
         attempts=used_attempts,
         max_attempts_total=max_attempts * (2 if fallback_used else 1),
     )
+    if status == "unverified":
+        payload["is_clickhouse"] = False
+    if protocol_evidence:
+        payload["detection_protocol_evidence"] = protocol_evidence
+        payload["detection_protocol_evidence_count"] = protocol_evidence_count
+    return payload
 
 
 def _credential_capabilities(session: _ChSession) -> dict[str, Any]:

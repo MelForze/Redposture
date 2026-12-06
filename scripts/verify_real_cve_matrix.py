@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify CVE boundaries against running vendor Redis and Grafana releases."""
+"""Verify CVE version boundaries and component evidence on real vendor releases."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ class MatrixCase:
     affected: bool
     username: str | None = None
     password: str | None = None
+    absent_condition: str | None = None
 
 
 CASES = (
@@ -40,10 +41,28 @@ CASES = (
     MatrixCase("grafana", "http://127.0.0.1:13115", 13115, "server_version", "11.1.5", "CVE-2024-9264", True),
     MatrixCase("grafana", "http://127.0.0.1:13116", 13116, "server_version", "11.1.6", "CVE-2024-9264", False),
     MatrixCase(
-        "postgres", "127.0.0.1", 16372, "server_version", "16.4", "CVE-2024-10979", True, "postgres", "matrixpass"
+        "postgres",
+        "127.0.0.1",
+        16372,
+        "server_version",
+        "16.4",
+        "CVE-2024-10979",
+        True,
+        "postgres",
+        "matrixpass",
+        absent_condition="postgres.plperl_extension_present",
     ),
     MatrixCase(
-        "postgres", "127.0.0.1", 16373, "server_version", "16.5", "CVE-2024-10979", False, "postgres", "matrixpass"
+        "postgres",
+        "127.0.0.1",
+        16373,
+        "server_version",
+        "16.5",
+        "CVE-2024-10979",
+        False,
+        "postgres",
+        "matrixpass",
+        absent_condition="postgres.plperl_extension_present",
     ),
 )
 
@@ -109,6 +128,38 @@ def _scan(case: MatrixCase) -> dict[str, Any]:
     return records[0]
 
 
+def _verify_case(case: MatrixCase, record: dict[str, Any]) -> str:
+    actual_version = str(record.get(case.version_field) or "")
+    if actual_version != case.version:
+        raise AssertionError(
+            f"{case.module}:{case.port}: expected version {case.version}, detected {actual_version or '-'}"
+        )
+    enumeration = record["cve_enumeration"]
+    assessments = [item for item in enumeration["assessments"] if item.get("id") == case.cve]
+    expected_range = "affected_range" if case.affected else "outside_affected_range"
+    if len(assessments) != 1 or assessments[0].get("version_status") != expected_range:
+        raise AssertionError(f"{case.module}:{case.port}: {case.cve} expected version range {expected_range}")
+    assessment = assessments[0]
+    findings = {str(item.get("id")) for item in enumeration["findings"]}
+    matched = case.cve in findings
+    if case.absent_condition is not None:
+        applicability = assessment.get("applicability", {})
+        missing = [r for r in applicability.get("requirements", []) if r.get("id") == case.absent_condition]
+        if (
+            len(missing) != 1
+            or missing[0].get("status") != "not_met"
+            or applicability.get("status") != "not_applicable"
+            or applicability.get("reason")
+            != ("required_condition_not_met" if case.affected else "version_outside_range")
+            or matched
+        ):
+            raise AssertionError(f"{case.module}:{case.port}: {case.cve} absent component was not proved")
+        return "affected version; required component absent" if case.affected else "fixed version; component absent"
+    if matched is not case.affected:
+        raise AssertionError(f"{case.module}:{case.port}: {case.cve} expected affected={case.affected}, got {matched}")
+    return "affected version candidate" if matched else "fixed version"
+
+
 def main() -> int:
     for case in CASES:
         if case.module == "grafana":
@@ -116,19 +167,7 @@ def main() -> int:
         else:
             _wait_for_port(case.port)
     for case in CASES:
-        record = _scan(case)
-        actual_version = str(record.get(case.version_field) or "")
-        if actual_version != case.version:
-            raise AssertionError(
-                f"{case.module}:{case.port}: expected version {case.version}, detected {actual_version or '-'}"
-            )
-        findings = {str(item.get("id")) for item in record["cve_enumeration"]["findings"]}
-        matched = case.cve in findings
-        if matched is not case.affected:
-            raise AssertionError(
-                f"{case.module}:{case.port}: {case.cve} expected affected={case.affected}, got {matched}"
-            )
-        verdict = "affected" if matched else "fixed"
+        verdict = _verify_case(case, _scan(case))
         print(f"[ok] {case.module} {case.version}: {case.cve} {verdict}")
     return 0
 

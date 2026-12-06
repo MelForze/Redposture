@@ -1,5 +1,10 @@
+x-qa-resources: &qa-resources
+  cpus: 4
+  mem_limit: 8g
+
 services:
   minio:
+    <<: *qa-resources
     image: redposture-minio-qa:RELEASE.2025-04-22T22-12-26Z
     command: ["server", "/data", "--address", ":9000", "--console-address", ":9001"]
     environment:
@@ -12,6 +17,7 @@ services:
       - "127.0.0.1:19001:9001"
 
   kubeapi:
+    <<: *qa-resources
     image: rancher/k3s:v1.27.5-k3s1
     command:
       - server

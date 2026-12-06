@@ -540,6 +540,46 @@
           "requested": 7,
           "scope": "complete_selected_table_row_streams",
           "unsupported": false
+        },
+        {
+          "complete": true,
+          "denied": 0,
+          "id": "postgres.foreign_server_options",
+          "implemented": true,
+          "read": 0,
+          "requested": 1,
+          "scope": "visible_selected_database_connection_catalogue_rows",
+          "unsupported": false
+        },
+        {
+          "complete": true,
+          "denied": 0,
+          "id": "postgres.user_mapping_options",
+          "implemented": true,
+          "read": 0,
+          "requested": 1,
+          "scope": "visible_selected_database_connection_catalogue_rows",
+          "unsupported": false
+        },
+        {
+          "complete": true,
+          "denied": 0,
+          "id": "postgres.subscription_conninfo",
+          "implemented": true,
+          "read": 0,
+          "requested": 1,
+          "scope": "visible_selected_database_connection_catalogue_rows",
+          "unsupported": false
+        },
+        {
+          "complete": true,
+          "denied": 0,
+          "id": "postgres.stored_program_sources",
+          "implemented": true,
+          "read": 0,
+          "requested": 1,
+          "scope": "visible_non_system_definitions_on_existing_database_socket",
+          "unsupported": false
         }
       ],
       "status": "complete"

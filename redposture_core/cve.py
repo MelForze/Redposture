@@ -28,6 +28,20 @@ class DetectedProduct:
     name: str
     version: str | None
     confidence: str = "confirmed"
+    component_id: str | None = None
+    component_kind: str | None = None
+    parent_product: str | None = None
+    scope: str | None = None
+
+    def component_fields(self) -> dict[str, Any]:
+        if self.component_id is None:
+            return {}
+        return {
+            "component_id": self.component_id,
+            "component_kind": self.component_kind,
+            "parent_product": self.parent_product,
+            "scope": self.scope,
+        }
 
     def to_dict(self) -> dict[str, Any]:
         normalized = normalized_version_text(self.version, product_key=self.product_key)
@@ -37,6 +51,7 @@ class DetectedProduct:
             "version": self.version,
             "normalized_version": normalized,
             "confidence": self.confidence,
+            **self.component_fields(),
         }
 
 
@@ -47,6 +62,7 @@ ProductResolver = Callable[[Mapping[str, Any]], list[DetectedProduct]]
 class CveCatalog:
     version: str
     entries: tuple[dict[str, Any], ...]
+    product_advisories: tuple[dict[str, Any], ...] = ()
 
 
 _CVE_RE = re.compile(r"^CVE-\d{4}-\d{4,}$")
@@ -159,7 +175,7 @@ def _affected_ranges_overlap(left: Mapping[str, Any], right: Mapping[str, Any]) 
     return comparison < 0 or (comparison == 0 and not upper_exclusive)
 
 
-def _validate_entry(raw: Any, seen: set[tuple[str, str]]) -> dict[str, Any]:
+def _validate_entry(raw: Any, seen: set[tuple[str, str]], *, product_advisory: bool = False) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise CveCatalogError("CVE catalog entry must be an object")
     cve_id = _nonempty_text(raw.get("id"), "id").upper()
@@ -170,18 +186,46 @@ def _validate_entry(raw: Any, seen: set[tuple[str, str]]) -> dict[str, Any]:
     if key in seen:
         raise CveCatalogError(f"duplicate CVE/product entry: {cve_id}/{product}")
     seen.add(key)
+    advisory_scope = raw.get("advisory_scope")
+    scopes = {
+        "awx": {"network"},
+        "ksc": {"local_component"},
+        "ksc_network_agent_windows": {"local_component"},
+        "ksc_windows_installer": {"installer"},
+        "ksc_web_console": {"installer", "component_dos"},
+    }
+    if product_advisory:
+        if not isinstance(advisory_scope, str) or advisory_scope not in scopes.get(product, set()):
+            raise CveCatalogError(f"{cve_id}: invalid product advisory scope")
+    elif advisory_scope is not None:
+        raise CveCatalogError(f"{cve_id}: product advisories must use their separate catalog section")
     severity = _nonempty_text(raw.get("severity"), "severity").upper()
     score = raw.get("score")
-    if severity not in {"HIGH", "CRITICAL"} or not isinstance(score, (int, float)) or float(score) < 7.0:
-        raise CveCatalogError(f"{cve_id}: only High/Critical scores are allowed")
-    if (severity == "HIGH" and float(score) >= 9.0) or (severity == "CRITICAL" and float(score) < 9.0):
+    allowed_severities = {"MEDIUM", "HIGH", "CRITICAL"} if product_advisory else {"HIGH", "CRITICAL"}
+    if (
+        severity not in allowed_severities
+        or not isinstance(score, (int, float))
+        or isinstance(score, bool)
+        or not (4.0 if product_advisory else 7.0) <= float(score) <= 10.0
+    ):
+        policy = "Medium/High/Critical product advisory" if product_advisory else "High/Critical"
+        raise CveCatalogError(f"{cve_id}: only {policy} scores are allowed")
+    if (
+        (severity == "MEDIUM" and float(score) >= 7.0)
+        or (severity == "HIGH" and not 7 <= float(score) < 9.0)
+        or (severity == "CRITICAL" and float(score) < 9.0)
+    ):
         raise CveCatalogError(f"{cve_id}: severity does not match the CVSS score")
     vector = _nonempty_text(raw.get("vector"), "vector").upper()
     if not vector.startswith(("CVSS:4.0/", "CVSS:3.1/", "CVSS:3.0/")):
         raise CveCatalogError(f"{cve_id}: unsupported CVSS vector version")
     vector_parts = vector.split("/")
-    if not all(metric in vector_parts for metric in _VECTOR_REQUIRED):
-        raise CveCatalogError(f"{cve_id}: vector must contain AV:N and UI:N")
+    local_advisory = product_advisory and advisory_scope in {"local_component", "installer"}
+    required_vector = (
+        ("AV:L", "UI:R" if advisory_scope == "installer" else "UI:N") if local_advisory else _VECTOR_REQUIRED
+    )
+    if not all(metric in vector_parts for metric in required_vector):
+        raise CveCatalogError(f"{cve_id}: vector must contain {' and '.join(required_vector)}")
     privilege_metrics = [part for part in vector_parts if part.startswith("PR:")]
     privilege = privilege_metrics[0].removeprefix("PR:") if len(privilege_metrics) == 1 else ""
     privileged_exceptions = {"CVE-2026-77124": "nexus:script:*:run", "CVE-2026-10748": "nx-licensing-create"}
@@ -192,7 +236,7 @@ def _validate_entry(raw: Any, seen: set[tuple[str, str]]) -> dict[str, Any]:
     ):
         raise CveCatalogError(f"{cve_id}: unsupported privilege requirement")
     impact = _nonempty_text(raw.get("impact"), "impact").lower()
-    if impact not in _ALLOWED_IMPACTS:
+    if impact not in _ALLOWED_IMPACTS | ({"privilege_escalation", "denial_of_service"} if product_advisory else set()):
         raise CveCatalogError(f"{cve_id}: unsupported impact {impact!r}")
     ranges = raw.get("affected")
     if not isinstance(ranges, list) or not ranges:
@@ -205,6 +249,17 @@ def _validate_entry(raw: Any, seen: set[tuple[str, str]]) -> dict[str, Any]:
     ):
         raise CveCatalogError(f"{cve_id}: HTTPS references are required")
     validated_ranges = [_validate_range(item, cve_id) for item in ranges]
+    coverage = raw.get("version_coverage", "ranges")
+    if not isinstance(coverage, str) or coverage not in {"ranges", "reviewed_releases_only"}:
+        raise CveCatalogError(f"{cve_id}: invalid version coverage")
+    if raw.get("version_coverage") == "reviewed_releases_only" and not product_advisory:
+        raise CveCatalogError(f"{cve_id}: reviewed-only releases require product advisory scope")
+    unaffected = raw.get("known_unaffected", [])
+    if not isinstance(unaffected, list) or (unaffected and not product_advisory):
+        raise CveCatalogError(f"{cve_id}: invalid known-unaffected evidence")
+    validated_unaffected = [_validate_range(item, cve_id) for item in unaffected]
+    if any(_affected_ranges_overlap(a, b) for a in validated_ranges for b in validated_unaffected):
+        raise CveCatalogError(f"{cve_id}: affected and known-unaffected evidence conflict")
     range_keys = [json.dumps(item, sort_keys=True, separators=(",", ":")) for item in validated_ranges]
     if len(range_keys) != len(set(range_keys)):
         raise CveCatalogError(f"{cve_id}: duplicate affected range")
@@ -235,6 +290,19 @@ def _validate_entry(raw: Any, seen: set[tuple[str, str]]) -> dict[str, Any]:
         or "UI:N" not in vector_parts
     ):
         raise CveCatalogError(f"{cve_id}: unknown-version candidate requires dated unauthenticated network RCE")
+    if "component" in raw:
+        component = raw["component"]
+        if (
+            not isinstance(component, dict)
+            or set(component) != {"id", "kind", "parent_product"}
+            or not all(isinstance(component.get(k), str) for k in component)
+            or component.get("kind")
+            not in {"plugin", "extension", "runtime", "provider", "module", "application", "library"}
+            or not re.fullmatch(r"[A-Za-z0-9_.@/+-]+", str(component.get("id") or ""))
+            or not re.fullmatch(r"[a-z][a-z0-9_]*", str(component.get("parent_product") or ""))
+            or component.get("parent_product") == product
+        ):
+            raise CveCatalogError(f"{cve_id}: invalid component identity")
     entry = dict(raw)
     entry.update(
         {
@@ -270,7 +338,11 @@ def load_catalog() -> CveCatalog:
         raise CveCatalogError("CVE catalog entries must be a list")
     seen: set[tuple[str, str]] = set()
     entries = tuple(_validate_entry(item, seen) for item in entries_raw)
-    return CveCatalog(version=version, entries=entries)
+    advisories_raw = raw.get("product_advisories", [])
+    if not isinstance(advisories_raw, list):
+        raise CveCatalogError("CVE product advisories must be a list")
+    advisories = tuple(_validate_entry(item, seen, product_advisory=True) for item in advisories_raw)
+    return CveCatalog(version=version, entries=entries, product_advisories=advisories)
 
 
 def _clean_version(value: Any) -> str | None:
@@ -426,6 +498,13 @@ def _nested_version(payload: Mapping[str, Any], field: str, *keys: str) -> str |
 
 def resolve_products(module: str, payload: Mapping[str, Any]) -> list[DetectedProduct]:
     module = str(module).strip().lower()
+    if module == "wazuh":
+        selected = {
+            "wazuh.manager": ("wazuh_manager", "Wazuh Manager", "product_version"),
+            "wazuh.dashboard": ("wazuh_dashboard", "Wazuh Dashboard", "product_version"),
+            "opensearch": ("opensearch", "OpenSearch backend", "opensearch_version"),
+        }.get(str(payload.get("product") or ""))
+        return [_product(selected[0], selected[1], payload.get(selected[2]))] if selected else []
     if payload.get("surface") == "ui":
         product_key = str(payload.get("ui_product") or "")
         from .web_panels import UI_PRODUCTS
@@ -524,6 +603,29 @@ def resolve_products(module: str, payload: Mapping[str, Any]) -> list[DetectedPr
             renderer_version = _clean_version(payload.get("renderer_plugin_version"))
             if renderer_version is not None:
                 version_products.append(_product("grafana_image_renderer", "Grafana Image Renderer", renderer_version))
+        from .cve_components import component_inventory
+
+        for component in component_inventory(module, payload)["components"]:
+            component_key = component["product_key"]
+            if not component_key:
+                continue
+            if component.get("conflict"):
+                version_products = [p for p in version_products if p.product_key != component_key]
+                if not any(p.product_key == component_key and p.version is None for p in version_products):
+                    version_products.append(_product(component_key, component["id"], None, confidence="inferred"))
+                continue
+            if module == "jenkins" and component["enabled"] is False:
+                version_products = [p for p in version_products if p.product_key != component_key]
+                continue
+            if any(
+                p.product_key == component_key and p.version == component["version"] and p.confidence == "confirmed"
+                for p in version_products
+            ):
+                continue
+            # Full CVE inventory may include a plugin beyond a UI's display
+            # limit. Its own observed version supersedes an inferred presence.
+            version_products = [p for p in version_products if p.product_key != component_key]
+            version_products.append(_product(component_key, component["id"], component["version"]))
         return version_products
     if module == "elastic":
         vendor = str(payload.get("vendor") or "").strip().lower()
@@ -576,6 +678,46 @@ def resolve_products(module: str, payload: Mapping[str, Any]) -> list[DetectedPr
             products.append(_product("gitlab", "GitLab", _nested_version(payload, "gitlab_info", "version")))
         return products
     return []
+
+
+def _catalog_components(
+    module: str, payload: Mapping[str, Any], catalog: CveCatalog, products: list[DetectedProduct]
+) -> list[DetectedProduct]:
+    from .cve_components import component_inventory
+
+    inventory = component_inventory(module, payload)
+    parents = {p.product_key for p in products if p.confidence in {"confirmed", "high"}}
+    observations: list[DetectedProduct] = []
+    seen: set[tuple[Any, ...]] = set()
+    replaced: set[str] = set()
+    for entry in catalog.entries:
+        identity = entry.get("component")
+        if not isinstance(identity, Mapping) or identity.get("parent_product") not in parents:
+            continue
+        for row in inventory["components"]:
+            if any(row.get(field) != identity.get(field) for field in ("id", "kind", "parent_product")):
+                continue
+            key = str(entry["product"])
+            replaced.add(key)
+            if module == "jenkins" and row["enabled"] is False and not row.get("conflict"):
+                continue
+            version = None if row.get("conflict") else row["version"]
+            marker = (key, version, row["scope"])
+            if marker in seen:
+                continue
+            seen.add(marker)
+            observations.append(
+                DetectedProduct(
+                    key,
+                    row["id"],
+                    version,
+                    component_id=row["id"],
+                    component_kind=row["kind"],
+                    parent_product=row["parent_product"],
+                    scope=row["scope"],
+                )
+            )
+    return [p for p in products if p.product_key not in replaced] + observations
 
 
 def _range_text(affected: Mapping[str, Any]) -> str:
@@ -640,10 +782,19 @@ def enumerate_record(
     as_of: date | None = None,
 ) -> dict[str, Any]:
     evidence = _additional_evidence(module, payload)
+    from .cve_components import component_inventory
+
+    unavailable_details: dict[str, Any] = {
+        "component_inventory": component_inventory(module, payload)
+        if confirmed
+        else {"status": "not_requested", "complete": False, "reason": "service_not_confirmed", "components": []},
+        "assessments": [],
+    }
     if not confirmed:
         return {
             "status": "unsupported",
             "reason": "service_not_confirmed",
+            **unavailable_details,
             "catalog_version": catalog.version,
             "products": [],
             "findings": [],
@@ -653,6 +804,7 @@ def enumerate_record(
         return {
             "status": "unsupported",
             "reason": "unsupported_version_detection",
+            **unavailable_details,
             "catalog_version": catalog.version,
             "products": [],
             "findings": [],
@@ -662,16 +814,19 @@ def enumerate_record(
         return {
             "status": "unsupported",
             "reason": "unsupported_product_detection",
+            **unavailable_details,
             "catalog_version": catalog.version,
             "products": [],
             "findings": [],
             "additional_evidence": evidence,
         }
     products = (resolver or (lambda value: resolve_products(module, value)))(payload)
+    products = _catalog_components(module, payload, catalog, products)
     if not products:
         return {
             "status": "unsupported",
             "reason": "unsupported_product_detection",
+            **unavailable_details,
             "catalog_version": catalog.version,
             "products": [],
             "findings": [],
@@ -700,6 +855,10 @@ def enumerate_record(
             for entry in catalog.entries:
                 if entry["product"] != product.product_key:
                     continue
+                if entry.get("advisory_scope"):
+                    # A published review of one upstream tag is not a range
+                    # covering unknown releases or commercial Controller RPMs.
+                    continue
                 recency_basis = _recent_unknown_version_entry(entry, today=today, cutoff=cutoff)
                 if recency_basis is None:
                     continue
@@ -716,6 +875,7 @@ def enumerate_record(
                         "id": entry["id"],
                         "title": entry["title"],
                         "product": product.product_key,
+                        **product.component_fields(),
                         "detected_version": None,
                         "version_assessment": "unknown",
                         **({"product_presence": "unverified"} if product.confidence == "inferred" else {}),
@@ -749,7 +909,13 @@ def enumerate_record(
                     version_only_exception = (
                         entry.get("version_only_exception") is True and entry["id"] == "CVE-2025-11539"
                     )
-                    if privileges_required == "L" and low_privilege_basis is None and not version_only_exception:
+                    local_advisory = entry.get("advisory_scope") in {"local_component", "installer"}
+                    if (
+                        privileges_required == "L"
+                        and low_privilege_basis is None
+                        and not version_only_exception
+                        and not local_advisory
+                    ):
                         break
                     has_known_match = True
                     findings.append(
@@ -757,13 +923,16 @@ def enumerate_record(
                             "id": entry["id"],
                             "title": entry["title"],
                             "product": product.product_key,
+                            **product.component_fields(),
                             "detected_version": product.version,
                             "severity": entry["severity"],
                             "score": entry["score"],
                             "vector": entry["vector"],
                             "privileges_required": privileges_required,
                             "access_basis": (
-                                "network"
+                                "local_access_required"
+                                if local_advisory
+                                else "network"
                                 if privileges_required == "N"
                                 else "privileged_account_required"
                                 if privileges_required == "H"
@@ -775,17 +944,37 @@ def enumerate_record(
                             "affected_range": _range_text(affected),
                             "fixed_version": affected.get("fixed"),
                             "references": list(entry["references"]),
+                            **({"advisory_scope": entry["advisory_scope"]} if entry.get("advisory_scope") else {}),
+                            **({"score_scope": entry["score_scope"]} if entry.get("score_scope") else {}),
                         }
                     )
                     break
     findings.sort(key=_finding_recency_key)
     status = "matched" if has_known_match else "version_unknown" if has_unknown_version else "no_matches"
+    from .cve_checks import assess_record
+
+    assessments = assess_record(
+        module,
+        payload,
+        entries=catalog.entries,
+        products=[product.to_dict() for product in products],
+        findings=findings,
+        credentials_provided=credentials_provided,
+    )
+    findings.sort(key=_finding_recency_key)
+    if has_known_match:
+        status = "matched" if any(f.get("version_status") == "affected_range" for f in findings) else "no_matches"
+    elif has_unknown_version:
+        status = "version_unknown"
+    else:
+        status = "no_matches"
     return {
         "status": status,
         "catalog_version": catalog.version,
         "products": [product.to_dict() for product in products],
         "findings": findings,
         "additional_evidence": evidence,
+        **assessments,
     }
 
 
@@ -828,7 +1017,14 @@ def render_finding_lines(payload: Mapping[str, Any], *, label: str, host: str, p
     lines: list[str] = [f"{prefix}[*] CVE's Enumeration"]
     ordered = sorted((item for item in findings if isinstance(item, Mapping)), key=_cve_finding_sort_key)
     for finding in ordered:
-        if finding.get("version_assessment") == "unknown":
+        if finding.get("assessment") == "confirmed":
+            lines.append(
+                f"{prefix}[!] {finding.get('id')} confirmed "
+                f"({finding.get('severity')} {float(finding.get('score') or 0):g}) {finding.get('title')}"
+            )
+        elif finding.get("assessment") == "not_vulnerable":
+            lines.append(f"{prefix}[*] {finding.get('id')} check negative (scope:reported check)")
+        elif finding.get("version_assessment") == "unknown":
             lines.append(
                 f"{prefix}[!] Possibly {finding.get('id')} may affect this service "
                 f"({finding.get('severity')} {float(finding.get('score') or 0):g}) {finding.get('title')}"

@@ -8,6 +8,7 @@ from typing import Any
 from ...audit_config import AuditConfig
 from ...audit_models import AuditRecord
 from ...console import Console
+from ...cve_collectors import collect_docker_cves
 from ...scheduler import NestedSchedulerCancelled
 from ...stage_runtime import (
     AuditCommandPlan,
@@ -67,6 +68,7 @@ def build_docker_spec(args: Any) -> ModuleAuditSpec:
         # E3 opt-in: Docker Engine anon-open API needs no credentials.
         keep_anonymous_open_no_auth=True,
         data=data if bool(getattr(args, "discover", False)) else None,
+        cve_collect=collect_docker_cves,
     )
 
     from .async_detect import bind

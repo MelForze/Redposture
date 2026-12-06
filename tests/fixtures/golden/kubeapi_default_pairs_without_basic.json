@@ -3,66 +3,102 @@
     "anonymous_access": "open",
     "attempted_credentials": [
       {
+        "auth_valid": null,
+        "auth_verification_method": "unsupported_basic",
+        "auth_verified_identity": null,
         "error": null,
         "password": "<redacted>",
         "source": "default",
         "status": "auth_unverified",
+        "token": null,
         "username": "admin"
       },
       {
+        "auth_valid": null,
+        "auth_verification_method": "unsupported_basic",
+        "auth_verified_identity": null,
         "error": null,
         "password": "<redacted>",
         "source": "default",
         "status": "auth_unverified",
+        "token": null,
         "username": "admin"
       },
       {
+        "auth_valid": null,
+        "auth_verification_method": "unsupported_basic",
+        "auth_verified_identity": null,
         "error": null,
         "password": "<redacted>",
         "source": "default",
         "status": "auth_unverified",
+        "token": null,
         "username": "admin"
       },
       {
+        "auth_valid": null,
+        "auth_verification_method": "unsupported_basic",
+        "auth_verified_identity": null,
         "error": null,
         "password": "<redacted>",
         "source": "default",
         "status": "auth_unverified",
+        "token": null,
         "username": "root"
       },
       {
+        "auth_valid": null,
+        "auth_verification_method": "unsupported_basic",
+        "auth_verified_identity": null,
         "error": null,
         "password": "<redacted>",
         "source": "default",
         "status": "auth_unverified",
+        "token": null,
         "username": "root"
       },
       {
+        "auth_valid": null,
+        "auth_verification_method": "unsupported_basic",
+        "auth_verified_identity": null,
         "error": null,
         "password": "<redacted>",
         "source": "default",
         "status": "auth_unverified",
+        "token": null,
         "username": "kubeadmin"
       },
       {
+        "auth_valid": null,
+        "auth_verification_method": "unsupported_basic",
+        "auth_verified_identity": null,
         "error": null,
         "password": "<redacted>",
         "source": "default",
         "status": "auth_unverified",
+        "token": null,
         "username": "kubernetes"
       },
       {
+        "auth_valid": null,
+        "auth_verification_method": "unsupported_basic",
+        "auth_verified_identity": null,
         "error": null,
         "password": "<redacted>",
         "source": "default",
         "status": "auth_unverified",
+        "token": null,
         "username": "user"
       },
       {
+        "auth_valid": null,
+        "auth_verification_method": "unsupported_basic",
+        "auth_verified_identity": null,
         "error": null,
         "password": "<redacted>",
         "source": "default",
         "status": "auth_unverified",
+        "token": null,
         "username": "test"
       }
     ],
@@ -136,6 +172,7 @@
     ],
     "status": "auth_unverified",
     "tls_auto_insecure": false,
+    "token": null,
     "version": "v1.31.6+k3s1"
   }
 ]

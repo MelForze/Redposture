@@ -31,6 +31,17 @@
     ],
     "default_credentials": false,
     "defcreds_enabled": false,
+    "detect_retry_evidence": {
+      "counts": {},
+      "module": "clickhouse",
+      "observation_complete": false,
+      "opaque_reasons": [
+        "clickhouse_sdk_internal_attempts"
+      ],
+      "operations": {},
+      "source": "typed_transport_failures",
+      "timeout_seen": false
+    },
     "detection_error_kind": null,
     "detection_signals": [
       "clickhouse.probe",
@@ -144,6 +155,17 @@
     ],
     "default_credentials": false,
     "defcreds_enabled": false,
+    "detect_retry_evidence": {
+      "counts": {},
+      "module": "clickhouse",
+      "observation_complete": false,
+      "opaque_reasons": [
+        "clickhouse_sdk_internal_attempts"
+      ],
+      "operations": {},
+      "source": "typed_transport_failures",
+      "timeout_seen": false
+    },
     "detection_error_kind": null,
     "detection_signals": [
       "clickhouse.probe",
@@ -257,6 +279,17 @@
     ],
     "default_credentials": false,
     "defcreds_enabled": false,
+    "detect_retry_evidence": {
+      "counts": {},
+      "module": "clickhouse",
+      "observation_complete": false,
+      "opaque_reasons": [
+        "clickhouse_sdk_internal_attempts"
+      ],
+      "operations": {},
+      "source": "typed_transport_failures",
+      "timeout_seen": false
+    },
     "detection_error_kind": null,
     "detection_signals": [
       "clickhouse.probe",
@@ -370,6 +403,17 @@
     ],
     "default_credentials": false,
     "defcreds_enabled": false,
+    "detect_retry_evidence": {
+      "counts": {},
+      "module": "clickhouse",
+      "observation_complete": false,
+      "opaque_reasons": [
+        "clickhouse_sdk_internal_attempts"
+      ],
+      "operations": {},
+      "source": "typed_transport_failures",
+      "timeout_seen": false
+    },
     "detection_error_kind": null,
     "detection_signals": [
       "clickhouse.probe",
@@ -483,6 +527,17 @@
     ],
     "default_credentials": false,
     "defcreds_enabled": false,
+    "detect_retry_evidence": {
+      "counts": {},
+      "module": "clickhouse",
+      "observation_complete": false,
+      "opaque_reasons": [
+        "clickhouse_sdk_internal_attempts"
+      ],
+      "operations": {},
+      "source": "typed_transport_failures",
+      "timeout_seen": false
+    },
     "detection_error_kind": null,
     "detection_signals": [
       "clickhouse.probe",

@@ -88,6 +88,7 @@ class GrafanaLifecycleState:
     control_scope: tuple[Any, ...] | None = field(default=None, repr=False)
     control_closed: bool = False
     control_lock: Any = field(default_factory=threading.RLock, repr=False, compare=False)
+    http_attempts: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=8), repr=False)
 
     def close(self) -> None:
         with self.control_lock:
@@ -98,6 +99,7 @@ class GrafanaLifecycleState:
             self.invalid_login_response = None
             self.invalid_password_responses.clear()
         self.auth_attempts.clear()
+        self.http_attempts.clear()
         self.auth_header = None
         self.credentials_source = None
         self.effective_username = None
@@ -279,6 +281,33 @@ def _http_request(
     return run_sync(_http_request_steps(host, port, path, timeout, method=method, headers=headers, data=data))
 
 
+def _remember_http_attempt(state: Any, response: Any, url: str, method: str, cap: int) -> dict[str, Any]:
+    attempt = {
+        "url": url,
+        "final_url": getattr(response, "final_url", None) or url,
+        "status": int(response.status),
+        "error": response.error,
+        "truncated": bool(response.truncated),
+    }
+    if isinstance(state, GrafanaLifecycleState):
+        state.http_attempts.append(attempt)
+        if callable(state.debug_emit):
+            state.debug_emit(
+                "grafana_http "
+                + json.dumps(
+                    {
+                        **attempt,
+                        "method": method,
+                        "headers": response.headers,
+                        "body": response.text,
+                        "response_size_cap": cap,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+    return attempt
+
+
 def _http_request_steps(
     host: str,
     port: int,
@@ -293,9 +322,10 @@ def _http_request_steps(
     if headers:
         req_headers.update(headers)
     state = getattr(_THREAD_LOCAL_HTTP, "state", None)
+    attempts: list[dict[str, Any]] = []
     cap = (
         _DETECT_RESPONSE_CAP
-        if path in {"/api/health", "/login", "/api/user", "/api/org", "/api/login/ping"}
+        if path in {"/api/health", "/login", "/bootdata", "/api/user", "/api/org", "/api/login/ping"}
         else 10 * 1024 * 1024
     )
     if isinstance(state, GrafanaLifecycleState) and state.http is not None:
@@ -325,11 +355,12 @@ def _http_request_steps(
                     "body": data,
                     "timeout": timeout,
                     "response_size_cap": cap,
-                    "allow_cross_origin_redirects": path != "/login"
+                    "allow_cross_origin_redirects": path not in {"/login", "/bootdata"}
                     and method.upper() in {"GET", "HEAD"}
                     and not bool(_header_lookup(outgoing_headers, "Cookie")),
                 },
             )
+            attempts.append(_remember_http_attempt(state, response, url, method, cap))
             if (
                 path == "/login"
                 and method.upper() == "GET"
@@ -350,6 +381,7 @@ def _http_request_steps(
                         "allow_cross_origin_redirects": not bool(_header_lookup(outgoing_headers, "Cookie")),
                     },
                 )
+                attempts.append(_remember_http_attempt(state, response, url, method, cap))
             if response.error is None and not (
                 scheme == "http"
                 and http_response_requires_https(
@@ -373,10 +405,14 @@ def _http_request_steps(
                     )
                 )
                 if (
-                    str(final_origin[1]).casefold() == request_host.casefold()
-                    or canonical_route
-                    or (path == "/api/health" and _is_grafana_health_api_response(response.status, response.text))
-                ) and _grafana_http_sso(response) is None:
+                    (
+                        str(final_origin[1]).casefold() == request_host.casefold()
+                        or canonical_route
+                        or (path == "/api/health" and _is_grafana_health_api_response(response.status, response.text))
+                    )
+                    and _grafana_http_sso(response) is None
+                    and not (path == "/bootdata" and (response.redirected or response.truncated))
+                ):
                     state.scheme, state.host, state.port = final_origin
                     state.origin_resolved = True
                 break
@@ -390,7 +426,7 @@ def _http_request_steps(
                 timeout=timeout,
                 response_size_cap=cap,
                 insecure=True,
-                allow_cross_origin_redirects=path != "/login"
+                allow_cross_origin_redirects=path not in {"/login", "/bootdata"}
                 and method.upper() in {"GET", "HEAD"}
                 and not bool(_header_lookup(outgoing_headers, "Cookie")),
             )
@@ -409,39 +445,31 @@ def _http_request_steps(
             response = yield DetectCall(
                 client.request, (method, url), {"headers": outgoing_headers, "body": data, "timeout": timeout}
             )
+        attempts.append(_remember_http_attempt(state, response, url, method, cap))
     _THREAD_LOCAL_HTTP.last_response_url = getattr(response, "final_url", None) or url
     response_text = response.text
     if path == "/login" and method.upper() == "GET":
         _THREAD_LOCAL_HTTP.last_login_response = (response_text, response.headers, response)
-    if isinstance(state, GrafanaLifecycleState) and callable(state.debug_emit):
-        state.debug_emit(
-            "grafana_http "
-            + json.dumps(
-                {
-                    "method": method,
-                    "url": _THREAD_LOCAL_HTTP.last_response_url,
-                    "status": int(response.status),
-                    "headers": response.headers,
-                    "body": response_text,
-                    "error": response.error,
-                    "truncated": bool(getattr(response, "truncated", False)),
-                    "response_size_cap": cap,
-                },
-                ensure_ascii=False,
-            )
-        )
     if response.error and not (
         path == "/login"
         and method.upper() == "GET"
         and str(response.error).startswith("cross-origin redirect blocked:")
         and _grafana_http_sso(response) is not None
     ):
-        raise urllib.error.URLError(response.error)
+        errors = [str(item["error"]) for item in attempts if item["error"]]
+        detail = "; ".join(dict.fromkeys(errors)) or str(response.error)
+        if any("timed out" in error.lower() or "connection timeout" in error.lower() for error in errors):
+            # Keep the existing timeout recovery eligible even if a later
+            # fallback closed/reset or spoke the wrong protocol.
+            raise TimeoutError(detail)
+        raise urllib.error.URLError(detail)
     if response.truncated:
         raise urllib.error.URLError(
             f"response truncated: status={response.status}; url={_THREAD_LOCAL_HTTP.last_response_url}; "
             f"response_size_cap={cap}"
         )
+    if path == "/bootdata" and response.redirected:
+        raise urllib.error.URLError("redirected bootdata cannot establish independent Grafana identity")
     # A small, complete anonymous identity response is already an auth control.
     # Memoize it without another request; large responses still follow the full
     # reader and are not retained here. Never memoize an authenticated request,
@@ -594,6 +622,51 @@ def _is_grafana_health_api_response(status: int, body: str) -> bool:
         return False
     payload, _version = _grafana_health_payload(body)
     return payload is not None
+
+
+def _grafana_bootdata_identity(status: int, body: str) -> tuple[bool, str | None]:
+    """Validate Grafana's public IndexViewData, without inferring login rights."""
+    if status != 200:
+        return False, None
+    try:
+        doc = _load_json_dict(body)
+    except RecursionError:
+        return False, None
+    if not isinstance(doc, dict):
+        return False, None
+    settings = doc.get("settings")
+    assets = doc.get("assets")
+    if not isinstance(settings, dict) or not isinstance(assets, dict) or not isinstance(doc.get("user"), dict):
+        return False, None
+    build = settings.get("buildInfo")
+    auth = settings.get("auth")
+    if (
+        not isinstance(build, dict)
+        or not isinstance(auth, dict)
+        or type(auth.get("disableLogin")) is not bool
+        or not isinstance(settings.get("appUrl"), str)
+        or not isinstance(settings.get("appSubUrl"), str)
+        or not isinstance(settings.get("datasources"), dict)
+        or not isinstance(assets.get("jsFiles"), list)
+        or not assets["jsFiles"]
+        or any(not isinstance(item, dict) or not isinstance(item.get("filePath"), str) for item in assets["jsFiles"])
+        or type(build.get("buildstamp")) is not int
+        or not isinstance(build.get("commit"), str)
+        or not isinstance(build.get("edition"), str)
+    ):
+        return False, None
+    brand = build.get("versionString")
+    version = build.get("version")
+    if build.get("hideVersion") is True and version == "" and brand == "Grafana":
+        return True, None
+    if (
+        not isinstance(version, str)
+        or not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", version)
+        or brand != "Grafana v" + version
+        or not re.fullmatch(r"[0-9a-fA-F]{7,64}", build["commit"])
+    ):
+        return False, None
+    return True, version
 
 
 def _looks_like_grafana_user(body: str) -> bool:
@@ -2511,6 +2584,7 @@ def detect_grafana(ctx: Any, options: dict[str, Any]) -> dict[str, Any]:
 def _detect_grafana_steps(ctx: Any, options: dict[str, Any]) -> Any:
     if isinstance(ctx.lifecycle_state, GrafanaLifecycleState):
         _activate_grafana_transport(ctx.lifecycle_state)
+        ctx.lifecycle_state.http_attempts.clear()
     attempts = max(1, int(getattr(ctx.args, "retries", 0) or 0) + 1)
     last_error: str | None = None
     for attempt in range(attempts):
@@ -2525,6 +2599,7 @@ def _detect_grafana_steps(ctx: Any, options: dict[str, Any]) -> Any:
             is_grafana, version = _looks_like_grafana_health(health_status, health_body)
             login_body = ""
             login_headers: dict[str, str] = {}
+            login_status = 0
             if not health_api_ok or health_status in {401, 403}:
                 login_status, login_body, login_headers = yield DetectCall(
                     _http_request,
@@ -2532,13 +2607,44 @@ def _detect_grafana_steps(ctx: Any, options: dict[str, Any]) -> Any:
                     {},
                 )
                 is_grafana = is_grafana or _looks_like_grafana_login(login_status, login_body, login_headers)
+            health_doc = _load_json_dict(health_body) if not is_grafana and health_status == 200 else None
+            hidden_version = (
+                health_status == 200
+                and isinstance(health_doc, dict)
+                and health_doc.get("database") == "ok"
+                and isinstance(health_doc.get("commit"), str)
+                and health_doc.get("version") in (None, "")
+            )
+            if not is_grafana and (health_status in {401, 403} or login_status in {401, 403} or hidden_version):
+                try:
+                    boot_status, boot_body, _boot_headers = yield DetectCall(
+                        _http_request,
+                        (str(ctx.host), int(ctx.port), "/bootdata", float(getattr(ctx.args, "timeout", 5.0))),
+                        {},
+                    )
+                    is_grafana, version = _grafana_bootdata_identity(boot_status, boot_body)
+                except (urllib.error.URLError, OSError, TimeoutError, ValueError):
+                    pass
             if not is_grafana:
+                unavailable = [
+                    f"{path} status={status}"
+                    for path, status in (("/api/health", health_status), ("/login", login_status))
+                    if status in {401, 403, 429} or status >= 500
+                ]
+                recent = (
+                    list(ctx.lifecycle_state.http_attempts)
+                    if isinstance(ctx.lifecycle_state, GrafanaLifecycleState)
+                    else []
+                )
+                unavailable.extend(
+                    str(item["error"] or "response truncated") for item in recent if item["error"] or item["truncated"]
+                )
                 return {
                     "timestamp": utc_now_iso(),
                     "host": str(ctx.host),
                     "port": int(ctx.port),
                     "is_grafana": False,
-                    "status": "not_grafana",
+                    "status": "fail" if unavailable else "not_grafana",
                     "auth_required": None,
                     "server_version": version,
                     "provided_credentials": False,
@@ -2549,7 +2655,10 @@ def _detect_grafana_steps(ctx: Any, options: dict[str, Any]) -> Any:
                     "show_datasources": bool(options["show_datasources"]),
                     "check_urls": list(options["check_urls"]),
                     "check_results": None,
-                    "error": "service is not grafana",
+                    "error": "Grafana detection unavailable: " + "; ".join(unavailable)
+                    if unavailable
+                    else "service is not grafana",
+                    **({"operational_failure": True, "detection_http_attempts": recent} if unavailable else {}),
                 }
             if not login_body:
                 try:
@@ -2665,6 +2774,11 @@ def _detect_grafana_steps(ctx: Any, options: dict[str, Any]) -> Any:
         "check_urls": list(options["check_urls"]),
         "check_results": None,
         "error": last_error or "connection failed",
+        **(
+            {"detection_http_attempts": list(ctx.lifecycle_state.http_attempts)}
+            if isinstance(ctx.lifecycle_state, GrafanaLifecycleState)
+            else {}
+        ),
     }
 
 

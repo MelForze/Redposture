@@ -622,6 +622,10 @@ def render_colored_marker_line(
             # A version match is a warning, and its whole explanatory payload
             # should remain visually grouped across every audit module.
             spans.append((0, len(right), "orange"))
+        if marker == "[!]" and re.match(r"^CVE-\d{4}-\d+ confirmed\b", right):
+            spans.append((0, len(right), "true_red"))
+        if marker == "[*]" and re.match(r"^CVE-\d{4}-\d+ check negative\b", right):
+            spans.append((0, len(right), "bright_green"))
         if extra_spans is not None:
             spans.extend(extra_spans(marker, right))
         return render_module_marker_line(console, line, tag=tag, spans=spans)

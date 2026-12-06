@@ -18,6 +18,7 @@ from .cli_modules.exporters import configure_collect_parser, configure_trigger_p
 from .cli_modules.gitlab import configure_gitlab_parser
 from .cli_modules.grafana import configure_grafana_parser
 from .cli_modules.grpc import configure_grpc_parser
+from .cli_modules.inventory import PRODUCT_LABELS, configure_inventory_parser
 from .cli_modules.jenkins import configure_jenkins_parser
 from .cli_modules.jupyter import configure_jupyter_parser
 from .cli_modules.keeper import configure_keeper_parser
@@ -37,9 +38,12 @@ from .cli_modules.postgres import PostgresHelpFormatter, configure_postgres_pars
 from .cli_modules.proxmox import configure_proxmox_parser
 from .cli_modules.qdrant import configure_qdrant_parser
 from .cli_modules.rabbitmq import configure_rabbitmq_parser
+from .cli_modules.scan import configure_scan_parser
 from .cli_modules.spark import configure_spark_parser
 from .cli_modules.spray import configure_spray_parser
 from .cli_modules.vault import configure_vault_parser
+from .cli_modules.vmware_inventory import configure_vmware_inventory_parser
+from .cli_modules.wazuh import configure_wazuh_parser
 from .cli_modules.yarn import configure_yarn_parser
 from .cli_modules.zookeeper import configure_zookeeper_parser
 
@@ -81,6 +85,8 @@ COMMAND_SPRAY = "spray"
 COMMAND_PORTAINER = "portainer"
 COMMAND_SPARK = "spark"
 COMMAND_YARN = "yarn"
+COMMAND_VMWARE = "vmware"
+COMMAND_WAZUH = "wazuh"
 
 
 @dataclass(frozen=True)
@@ -254,7 +260,50 @@ EXPORTERS_ACTION_SPECS: tuple[ExportersActionSpec, ...] = (
 )
 
 
+def _inventory_configurator(product: str) -> Callable[[argparse.ArgumentParser, ParserHelperSet], None]:
+    def configure(parser: argparse.ArgumentParser, _helpers: ParserHelperSet) -> None:
+        configure_inventory_parser(parser, product=product)
+
+    return configure
+
+
+_INVENTORY_COMMAND_SPECS = tuple(
+    CommandSpec(
+        name=module,
+        help=f"Inventory and permissions for one {label} API endpoint.",
+        runner_attr="run_inventory",
+        runner_module="redposture_core.inventory_live",
+        configure_parser=_inventory_configurator(module),
+    )
+    for module, label in PRODUCT_LABELS.items()
+)
+
+
 COMMAND_SPECS: tuple[CommandSpec, ...] = (
+    CommandSpec(
+        name="scan",
+        help="Identify services across selected modules.",
+        runner_attr="run_scan_stage",
+        runner_module="redposture_core.stage_scan",
+        configure_parser=_make_configurator(
+            configure_scan_parser, ("add_output_flags", "add_log_flag", "add_save_flag")
+        ),
+    ),
+    *_INVENTORY_COMMAND_SPECS,
+    CommandSpec(
+        name=COMMAND_WAZUH,
+        help="Audit Wazuh Manager, Indexer and Dashboard access.",
+        runner_attr="run_wazuh",
+        runner_module="redposture_core.wazuh_live",
+        configure_parser=lambda parser, _helpers: configure_wazuh_parser(parser),
+    ),
+    CommandSpec(
+        name=COMMAND_VMWARE,
+        help="Check VMware server credentials and CVEs or review saved inventory.",
+        runner_attr="run_vmware_inventory",
+        runner_module="redposture_core.vmware_inventory",
+        configure_parser=lambda parser, _helpers: configure_vmware_inventory_parser(parser),
+    ),
     CommandSpec(
         name=COMMAND_SPRAY,
         help="Verify supplied credentials on confirmed services.",

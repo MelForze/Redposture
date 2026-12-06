@@ -662,6 +662,18 @@ _DISCOVER_LAB_CONTRACTS: dict[str, dict[str, object]] = {
         "scheme": "http",
         "auth_required": False,
         "server_version": "8.13.4",
+        "unavailable_surfaces": {
+            name: {
+                "status": "unsupported",
+                "http_status": 405,
+                "reason": f"Incorrect HTTP method for uri [/_security/{path}] and method [GET], allowed: [POST]",
+            }
+            for name, path in (
+                ("security_users", "user"),
+                ("security_roles", "role"),
+                ("security_role_mappings", "role_mapping"),
+            )
+        },
     },
     "elastic_auth": {
         "vendor": "elasticsearch",
@@ -675,6 +687,18 @@ _DISCOVER_LAB_CONTRACTS: dict[str, dict[str, object]] = {
         "scheme": "http",
         "auth_required": False,
         "server_version": "2.19.1",
+        "unavailable_surfaces": {
+            name: {
+                "status": "error",
+                "http_status": 400,
+                "reason": f"no handler found for uri [/_plugins/_security/api/{path}] and method [GET]",
+            }
+            for name, path in (
+                ("security_users", "internalusers"),
+                ("security_roles", "roles"),
+                ("security_role_mappings", "rolesmapping"),
+            )
+        },
     },
     "opensearch_auth": {
         "vendor": "opensearch",
@@ -790,6 +814,40 @@ def _finding_is_in_manifest_scope(
 def _discover_value_key(value: object) -> str:
     """Retain JSON type and every member while ignoring object key order."""
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _validate_discover_surface_completion(
+    label: str, coverage: dict[str, Any], surfaces: dict[str, Any], contract: dict[str, object]
+) -> None:
+    # These pinned QA images explicitly disable security. Keep their honest
+    # partial result, but permit only the exact absent routes observed there.
+    unavailable = contract.get("unavailable_surfaces", {})
+    if not isinstance(unavailable, dict):
+        raise SystemExit(f"discover contract for '{label}' has invalid unavailable surfaces")
+    if not unavailable:
+        if coverage.get("status") != "complete" or coverage.get("complete") is not True:
+            raise SystemExit(f"full discover contract for '{label}' did not complete all manifest surfaces")
+        return
+    if coverage.get("status") != "partial" or coverage.get("complete") is not False:
+        raise SystemExit(f"discover contract for '{label}' did not report expected partial coverage")
+    incomplete = {
+        name for name, row in surfaces.items() if not isinstance(row, dict) or row.get("status") != "complete"
+    }
+    if incomplete != set(unavailable):
+        raise SystemExit(f"discover contract for '{label}' has unexpected incomplete surfaces: {sorted(incomplete)!r}")
+    for name, expected in unavailable.items():
+        row = surfaces[name]
+        detail = row.get("error_detail")
+        if (
+            not isinstance(expected, dict)
+            or row.get("status") != expected["status"]
+            or row.get("objects_attempted") != 1
+            or row.get("objects_scanned") != 0
+            or not isinstance(detail, dict)
+            or detail.get("status") != expected["http_status"]
+            or detail.get("reason") != expected["reason"]
+        ):
+            raise SystemExit(f"discover contract for '{label}' has unexpected unavailable surface evidence: {name}")
 
 
 def _validate_discover_lab_contracts(
@@ -977,8 +1035,7 @@ def _validate_discover_lab_contracts(
             if int(coverage.get("indices_denied") or 0) <= 0:
                 raise SystemExit(f"least-privilege discover contract for '{label}' did not account for denied indices")
             continue
-        if coverage.get("status") != "complete" or coverage.get("complete") is not True:
-            raise SystemExit(f"full discover contract for '{label}' did not complete all manifest surfaces")
+        _validate_discover_surface_completion(label, coverage, surfaces, contract)
         for surface_name, expected_surface in expected_surfaces.items():
             if not isinstance(expected_surface, dict):
                 raise SystemExit(f"manifest expected surface {surface_name!r} must be an object")
@@ -1625,7 +1682,19 @@ def _validate_meaningful_outcomes(rows: list[dict[str, str]]) -> None:
             # Consul's open API ignores Basic credentials. A successful HTTP
             # response proves neither acceptance nor rejection of that pair.
             if not all(
-                record.get("status") == "unknown_auth"
+                (
+                    record.get("status") == "unknown_auth"
+                    or (
+                        record.get("status") == "open_no_auth"
+                        and record.get("auth_required") is False
+                        and isinstance(record.get("anonymous_scopes"), dict)
+                        and all(
+                            isinstance(record["anonymous_scopes"].get(scope), dict)
+                            and record["anonymous_scopes"][scope].get("ok") is True
+                            for scope in ("kv", "services", "agents")
+                        )
+                    )
+                )
                 and record.get("auth_mode") == "basic"
                 and record.get("auth_valid") is None
                 and record.get("is_consul") is True
@@ -3167,11 +3236,50 @@ def _normalize_for_golden(
     module: str | None = None,
     label: str | None = None,
     parent_key: str | None = None,
+    _path: tuple[str, ...] = (),
 ) -> Any:
     """Recursively strip volatile fields and normalize per-run-variable string content
     (paths, timestamps) so the golden diff catches semantic regressions only."""
     if isinstance(payload, dict):
         effective_module = str(payload.get("module") or module or "").strip() or None
+        if (
+            effective_module == "clickhouse"
+            and label == "clickhouse_extended_defcreds"
+            and _path == ("discover_report", "sources")
+            and payload.get("id") == "clickhouse.table_chunks"
+            and payload.get("scope") == "fresh_data_chunk_attempts_excluding_checkpoint_reuse"
+            and payload.get("implemented") is True
+            and payload.get("complete") is True
+            and type(payload.get("denied")) is int
+            and payload["denied"] == 0
+            and payload.get("unsupported") is False
+            and type(payload.get("requested")) is int
+            and type(payload.get("read")) is int
+            and payload["requested"] == payload["read"] > 0
+        ):
+            # Relative-date seeds can straddle midnight and create another
+            # partition. Counts of successful chunk requests then change,
+            # while table/column coverage and findings must remain identical.
+            # Keep empty, missing, failed and inconsistent counters strict.
+            payload = {**payload, "requested": "<COMPLETE_CHUNK_COUNT>", "read": "<COMPLETE_CHUNK_COUNT>"}
+        if (
+            effective_module == "oracle"
+            and parent_key == "findings"
+            and payload.get("type") == "high_entropy"
+            and isinstance(payload.get("value"), str)
+            and re.fullmatch(r"OLAP_XS_ADMIN[0-9a-f]{32}_acl", payload["value"])
+            and isinstance(payload.get("locations"), list)
+            and payload["locations"]
+            and all(
+                isinstance(location, dict)
+                and location.get("object") == "table.XDB.XDB$H_INDEX"
+                and location.get("source_kind") == "content"
+                for location in payload["locations"]
+            )
+        ):
+            # Oracle's preinstalled OLAP ACL names contain generated IDs.
+            # Preserve the candidate count/class/location; user data is strict.
+            payload = {**payload, "value": "OLAP_XS_ADMIN<QA_ACL_ID>_acl", "fingerprint": "<QA_ACL_FINGERPRINT>"}
         if effective_module == "minio" and parent_key is None and payload.get("is_minio") is True:
             # Runtime/debug retain the full opaque response. Only its random
             # cipher bytes are volatile; status, cause and incomplete flags
@@ -3225,6 +3333,28 @@ def _normalize_for_golden(
                 kube_generated_data_fields = frozenset({"tls.crt", "tls.key"})
         result: dict[str, Any] = {}
         for key, value in payload.items():
+            if effective_module == "kubeapi" and _path == ("content_discovery", "findings", "locations"):
+                # Only reader-generated location metadata, never user content.
+                # Older goldens already replaced UUID tails as Docker IDs.
+                if (
+                    key == "uid"
+                    and isinstance(value, str)
+                    and re.fullmatch(
+                        r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-(?:[0-9a-f]{12}|<DOCKER_HEX>)", value
+                    )
+                ):
+                    value = "<KUBE_UID>"
+                elif key == "resource_version" and isinstance(value, str) and re.fullmatch(r"[0-9]+", value):
+                    value = "<KUBE_RESOURCE_VERSION>"
+            if (
+                effective_module == "kubeapi"
+                and key == "token"
+                and parent_key in {None, "attempted_credentials", "credential_attempts"}
+                and isinstance(value, str)
+            ):
+                # This is a freshly issued QA login token, not discovered
+                # content. Keep None/presence and every nested user value.
+                value = "<QA_AUTH_TOKEN>"
             if (
                 (clickhouse_chunks and key in {"completed_chunks", "total_chunks", "total_partitions"})
                 or key in _GOLDEN_VOLATILE_FIELDS
@@ -3245,6 +3375,7 @@ def _normalize_for_golden(
                             module=effective_module,
                             label=label,
                             parent_key=str(data_key),
+                            _path=(*_path, key, str(data_key)),
                         )
                     )
                     for data_key, data_value in sorted(value.items(), key=lambda item: str(item[0]))
@@ -3269,6 +3400,7 @@ def _normalize_for_golden(
                 module=effective_module,
                 label=label,
                 parent_key=key,
+                _path=(*_path, key),
             )
             if (
                 effective_module == "kafka"
@@ -3299,6 +3431,7 @@ def _normalize_for_golden(
                 module=module,
                 label=label,
                 parent_key=parent_key,
+                _path=_path,
             )
             for item in payload
         ]
@@ -3309,6 +3442,20 @@ def _normalize_for_golden(
             )
         return normalized
     if isinstance(payload, str):
+        if (
+            module == "elastic"
+            and label in {"opensearch_auth", "opensearch_observer"}
+            and _path
+            in {
+                ("credential_documents_scope", "indices"),
+                ("attempted_credentials", "credential_documents_scope", "indices"),
+                ("credential_attempts", "credential_documents_scope", "indices"),
+            }
+            and re.fullmatch(r"security-auditlog-[0-9]{4}\.[0-9]{2}\.[0-9]{2}", payload)
+        ):
+            # The security plugin rolls this generated lab index daily.
+            # Preserve the list cardinality, user indexes and finding values.
+            return "security-auditlog-<DATE>"
         return _normalize_string_value(payload, out_dir=out_dir)
     return payload
 
@@ -3703,17 +3850,28 @@ def _validate_rabbitmq_contracts(rows: list[dict[str, str]]) -> None:
         require(record.get("detection_status") == "confirmed", "service was not confirmed")
         require(record.get("auth_required") is True, "fixture requires authentication")
         require(record.get("credential_username") == user, f"expected identity {user}")
-        require(record.get("credential_error") is None, "credential check had a transport error")
         expected_port = 15671 if label == "rabbitmq_cluster_tls" else 15672
         require(record.get("port") == expected_port, "wrong endpoint port")
         endpoint = urllib.parse.urlsplit(str(record.get("api_endpoint", "")))
         require(endpoint.scheme == ("https" if expected_port == 15671 else "http"), "wrong transport")
         if admin is None:
-            require(record.get("provided_credentials_ok") is False, "Management access was incorrectly accepted")
-            require(record.get("credential_state") == "rejected", "expected Management rejection")
             require(record.get("credential_http_status") == 401, "expected HTTP 401, not a transport failure")
+            if label == "rabbitmq_amqp_only":
+                require(
+                    record.get("provided_credentials_ok") is None, "Management ACL denial became a credential verdict"
+                )
+                require(record.get("credential_state") == "denied", "expected Management ACL denial")
+                detail = str(record.get("credential_error") or "")
+                require(
+                    '"not_authorised"' in detail and '"Not management user"' in detail, "missing native ACL evidence"
+                )
+            else:
+                require(record.get("provided_credentials_ok") is False, "rejected credentials were not rejected")
+                require(record.get("credential_state") == "rejected", "expected credential rejection")
+                require(record.get("credential_error") is None, "credential check had a transport error")
             require("enumeration" not in record, "deep enumeration ran after denied access")
             continue
+        require(record.get("credential_error") is None, "credential check had a transport error")
         require(record.get("provided_credentials_ok") is True, "valid account was not accepted")
         require(record.get("effective_username") == user, "effective identity mismatch")
         require(record.get("admin") is admin, f"expected admin:{admin}")

@@ -121,7 +121,7 @@ def test_postgres_remote_inventory_retries_transport_and_closes_each_socket(monk
     assert opened == [1, 2] and closed == [1, 2]
 
 
-def test_elastic_inventory_parsers_deduplicate_and_skip_malformed_entries() -> None:
+def test_elastic_inventory_parsers_deduplicate_and_require_complete_index_rows() -> None:
     plugins = elastic_actions._extract_cat_plugins(
         b'[{"name":"node-a","component":"analysis-icu","version":"8.15.0"},'
         b'{"name":"node-b","component":"analysis-kuromoji","version":"8.15.0"},null]'
@@ -131,11 +131,13 @@ def test_elastic_inventory_parsers_deduplicate_and_skip_malformed_entries() -> N
         ("node-b", "analysis-kuromoji"),
     ]
     assert elastic_actions._parse_visible_indices(
-        b'{"indices":[{"name":"logs"},{"name":"logs"},{"name":"metrics"},{"name":0},null]}', cat=False
+        b'{"indices":[{"name":"logs"},{"name":"logs"},{"name":"metrics"}]}', cat=False
     ) == ["logs", "metrics"]
     assert elastic_actions._parse_visible_indices(
-        b'[{"index":"logs"},{"index":"logs"},{"index":"metrics"},null]', cat=True
+        b'[{"index":"logs"},{"index":"logs"},{"index":"metrics"}]', cat=True
     ) == ["logs", "metrics"]
+    assert elastic_actions._parse_visible_indices(b'{"indices":[{"name":"logs"},{"name":0}]}', cat=False) is None
+    assert elastic_actions._parse_visible_indices(b'[{"index":"logs"},null]', cat=True) is None
     assert elastic_actions._parse_visible_indices(b"not-json", cat=True) is None
 
 

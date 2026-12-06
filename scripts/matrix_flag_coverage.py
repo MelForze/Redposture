@@ -15,6 +15,8 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from redposture_core.cli_modules.inventory import PRODUCT_LABELS  # noqa: E402
+
 
 @dataclass(frozen=True)
 class MatrixCase:
@@ -42,6 +44,73 @@ _COMMON_EXCLUDED_DESTS: dict[str, str] = {
 }
 
 _COMMAND_EXCLUDED_DESTS: dict[str, dict[str, str]] = {
+    "scan": {
+        "debug": "Discovery debug output is covered by tests/test_scan.py.",
+        "targets": "Discovery target files, deduplication and port plans are covered by tests/test_scan.py.",
+        "modules": "All registered discovery adapters and module selection are covered by tests/test_scan.py.",
+        "module_config": "Scan reuses spray's strict transport configuration, covered by spray configuration tests.",
+        "output_format": "Discovery TXT/JSON and interruption are covered by tests/test_scan.py.",
+        "output": "Private discovery output and overwrite protection are covered by tests/test_scan.py.",
+    },
+    **{
+        command: {
+            "target": "Single-endpoint validation and pinned origin are covered by test_inventory_cli.py.",
+            "token_file": "Test credentials are covered by the product adapter tests and test_inventory_cli.py.",
+            "tls_ca": "The inventory commands use HttpSessionPool; CA wiring is covered by test_inventory_cli.py.",
+            "output_format": "The inventory commands share the tested TXT and JSON renderer.",
+            "output": "Exclusive private report creation is covered by test_inventory_cli.py.",
+            **(
+                {
+                    "show_inventory": "Object paging and projection are covered by inventory adapter tests and test_inventory_adapter_catalogs.py.",
+                    "username": "Explicit principal verification is covered by product adapter tests and test_inventory_credentials.py.",
+                    "password": "Supplied password and empty-password handling are covered by inventory adapter and credential tests.",
+                    "defcreds": "Per-pair isolation and full candidate iteration are covered by test_inventory_credentials.py.",
+                    "discover": "Source traversal and shared streaming findings are covered by inventory adapter and discovery tests.",
+                    "discover_time": "Shared target deadlines and incomplete-source reporting are covered by test_inventory_discovery.py.",
+                }
+            ),
+            **(
+                {
+                    "account_type": "KSC internal/Windows wire auth and domain encoding are covered by test_inventory_ksc.py.",
+                    "domain": "KSC domain/account-type validation is covered by test_inventory_ksc.py.",
+                }
+                if command == "ksc"
+                else {}
+            ),
+        }
+        for command in PRODUCT_LABELS
+    },
+    "wazuh": {
+        "targets": "Wazuh runs in an independent product stand and in test_wazuh_http.py.",
+        "surface": "Manager, Indexer and Dashboard are verified independently in the Wazuh stand.",
+        "username": "Current caller identity is covered by test_wazuh_http.py and test_wazuh_dashboard_auth.py.",
+        "password": "Supplied authentication, full pairs and principal mismatch are covered by test_wazuh_http.py.",
+        "defcreds": "Per-pair Wazuh results are covered by test_wazuh_extended.py.",
+        "show_inventory": "Agent paging and safe metadata are covered by test_wazuh_extended.py.",
+        "discover": "Manager and Dashboard source/session readers are covered by test_wazuh_extended.py.",
+        "discover_time": "Wazuh uses shared source deadline handling covered by test_inventory_discovery.py.",
+        "insecure": "Self-signed TLS is used in the independent Wazuh stand.",
+        "tls_ca": "Wazuh uses the same CA handling as other HttpSessionPool consumers.",
+        "output_format": "TXT and JSON output are covered by test_wazuh_http.py.",
+        "output": "Private report creation is covered by test_wazuh_http.py.",
+    },
+    "vmware": {
+        "targets": "live target validation is covered by test_vmware_live.py; vendor lab acceptance is tracked separately.",
+        "product": "exact API product shapes are covered by test_vmware_live.py.",
+        "defcreds": "server SOAP credential attempts, isolation and output are covered by test_vmware_server_audit.py.",
+        "username": "live API identity verification is covered by test_vmware_live.py.",
+        "password": "live API identity verification is covered by test_vmware_live.py.",
+        "insecure": "shared HTTP TLS transport is covered by HTTP client regressions.",
+        "tls_ca": "shared HTTP TLS transport is covered by HTTP client regressions.",
+        "enum_cve": "shared catalog integration is covered by VMware focused tests.",
+        "inventory_file": "local inventory input is covered by test_vmware_inventory.py.",
+        "input_format": "JSON, CSV and saved VMware exports are covered by test_vmware_inventory.py.",
+        "asset": "the saved VMware export asset argument is covered by test_vmware_inventory.py.",
+        "advisory_file": "offline advisory matching and input validation are covered by test_vmware_inventory.py.",
+        "permissions_file": "the offline role and assignment export is covered by test_vmware_permissions.py.",
+        "output_format": "offline TXT and JSON rendering are covered by test_vmware_inventory.py.",
+        "output": "exclusive local report creation is covered by test_vmware_inventory.py.",
+    },
     "spray": {
         "debug": "spray diagnostics are covered by focused tests rather than the product audit matrix.",
         "targets": "explicit URL/port and all-module expansion are covered by focused spray tests.",
@@ -215,6 +284,12 @@ _COMMAND_EXCLUDED_DESTS: dict[str, dict[str, str]] = {
 
 # Interactive sessions have a separate sequential real-stand campaign; they
 # cannot be represented by run_case's non-interactive JSON result contract.
+_COMMAND_EXCLUDED_DESTS["veeam"]["surface"] = (
+    "Explicit VBR and Enterprise Manager selection is covered by tests/test_inventory_veeam_enterprise_manager.py."
+)
+_COMMAND_EXCLUDED_DESTS["splunk"]["surface"] = (
+    "Explicit management/Web origins and owned Web sessions are covered by test_inventory_splunk.py."
+)
 for _command in ("consul", "jenkins", "jupyter", "kafka", "nexus", "nomad", "portainer"):
     _COMMAND_EXCLUDED_DESTS.setdefault(_command, {})["os_shell"] = (
         "Interactive OS shell is covered by tests/test_execute_os_shell.py and the dedicated isolated "

@@ -562,7 +562,8 @@ def test_airflow_missing_targets_fuzz_error_matches_qa_contract(tmp_path: Path) 
     )
 
 
-def test_consul_open_api_basic_auth_is_explicitly_ambiguous(tmp_path: Path) -> None:
+@pytest.mark.parametrize("status", ["unknown_auth", "open_no_auth"])
+def test_consul_open_api_basic_auth_is_explicitly_ambiguous(tmp_path: Path, status: str) -> None:
     verifier = _load_postrun_verifier()
     artifact = tmp_path / "consul.jsonl"
     row = {
@@ -577,12 +578,21 @@ def test_consul_open_api_basic_auth_is_explicitly_ambiguous(tmp_path: Path) -> N
         "port": 8500,
         "module": "consul",
         "is_consul": True,
-        "status": "unknown_auth",
+        "status": status,
+        "auth_required": False,
+        "anonymous_scopes": {scope: {"ok": True} for scope in ("kv", "services", "agents")},
         "auth_mode": "basic",
         "auth_valid": None,
     }
     artifact.write_text(json.dumps(record) + "\n", encoding="utf-8")
     verifier._validate_meaningful_outcomes([row])
+
+    if status == "open_no_auth":
+        record["anonymous_scopes"]["kv"]["ok"] = False
+        artifact.write_text(json.dumps(record) + "\n", encoding="utf-8")
+        with pytest.raises(SystemExit, match="did not preserve ambiguous Basic auth"):
+            verifier._validate_meaningful_outcomes([row])
+        record["anonymous_scopes"]["kv"]["ok"] = True
 
     record["auth_valid"] = True
     artifact.write_text(json.dumps(record) + "\n", encoding="utf-8")

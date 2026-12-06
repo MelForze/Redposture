@@ -216,10 +216,13 @@ def build_kafka_spec(args: Any) -> ModuleAuditSpec:
         return _run_detect_sync(_detect_steps(ctx))
 
     def _detect_steps(ctx: AuditHookContext):
+        from ...detect_failures import mark_detection_failure_incomplete
+
         scheme = str(getattr(getattr(ctx, "target", None), "scheme", "") or "").lower()
         ui_first = scheme in {"http", "https"} or int(ctx.port) in _UI_PORTS
         ui_record: dict[str, Any] | None = None
         if ui_first:
+            mark_detection_failure_incomplete("kafka_ui_unobserved_attempts")
             ui_record = yield _DetectCall(ui.detect_ui, (ctx, ctx.lifecycle_state), {})
             if ui_record.get("is_kafka"):
                 return _ui_record(ui_record)
@@ -227,6 +230,7 @@ def build_kafka_spec(args: Any) -> ModuleAuditSpec:
         if broker_record.get("is_kafka"):
             return AuditRecord.from_mapping(broker_record, module="kafka", service="kafka")
         if not ui_first:
+            mark_detection_failure_incomplete("kafka_ui_unobserved_attempts")
             ui_record = yield _DetectCall(ui.detect_ui, (ctx, ctx.lifecycle_state), {})
             if ui_record.get("is_kafka"):
                 return _ui_record(ui_record)

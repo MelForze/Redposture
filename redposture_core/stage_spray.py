@@ -30,6 +30,8 @@ from . import web_panels
 from .audit_models import AuditRecord
 from .cli_args import build_parser
 from .console import Console
+from .detect_failures import detect_failure_scope
+from .detect_fallback import DetectFallback
 from .module_registry import AUDIT_MODULE_NAMES
 from .network_proxy import RuntimeNetworkConfig
 from .progress import make_command_progress
@@ -87,6 +89,7 @@ _TOKEN_MODULES = frozenset(
 # onto a module Namespace: that would expose inventory or mutating operations.
 _COMMON_CONFIG = frozenset({"tls", "secure", "ca_file", "tls_ca", "tls_cert", "tls_key", "cert_file", "key_file"})
 _MODULE_CONFIG: dict[str, frozenset[str]] = {
+    "postgres": frozenset({"sslmode", "ssl_ca", "ssl_cert", "ssl_key", "ssl_server_name"}),
     "keycloak": frozenset({"realm"}),
     "nomad": frozenset({"namespace"}),
     "oracle": frozenset({"sid", "service", "protocol", "wallet", "ssl_server_dn"}),
@@ -983,6 +986,13 @@ def _run_target_steps(
 ) -> Generator[float, None, bool]:
     prepared = _PREFETCHED_SPRAY.get()
     _PREFETCHED_SPRAY.set(None)
+    if (
+        prepared is not None
+        and isinstance(prepared[4], DetectFallback)
+        and not prepared[4].matches(module, host, port, target)
+    ):
+        prepared[2]._close_all_lifecycle_states()
+        prepared = None
     if prepared is None:
         ns = copy.copy(base_ns)
         if module == "oracle" and not _oracle_spray_preflight(host, port, ns):
@@ -1006,19 +1016,31 @@ def _run_target_steps(
         state = None
     else:
         ns, spec, runner, context, native = prepared
-        state = native.lifecycle_state
+        state = None if isinstance(native, DetectFallback) else native.lifecycle_state
+    failure_seed = native if prepared is not None and isinstance(native, DetectFallback) else None
     detection: AuditRecord | None = None
     try:
-        if prepared is None and spec.lifecycle_state_factory is not None:
+        if (prepared is None or failure_seed is not None) and spec.lifecycle_state_factory is not None:
             state = spec.lifecycle_state_factory(context)
             context = replace(context, lifecycle_state=state)
             runner._register_lifecycle_state(state)
         try:
-            detection = (
-                native.record
-                if prepared is not None
-                else (_readonly_keeper_detection(context, ns) if module == "keeper" else runner._detect(context))
-            )
+            if failure_seed is not None:
+                # Compatibility fallback retains spray's one original sync
+                # detect; carrying proof must not add audit safety retries.
+                with detect_failure_scope(module) as failures:
+                    detection = (
+                        _readonly_keeper_detection(context, ns) if module == "keeper" else runner._detect(context)
+                    )
+                if failures is not None:
+                    detection = failures.attach(detection)
+                detection = failure_seed.attach(detection, target=target)
+            else:
+                detection = (
+                    native.record
+                    if prepared is not None
+                    else (_readonly_keeper_detection(context, ns) if module == "keeper" else runner._detect(context))
+                )
         except Exception as exc:
             if getattr(ns, "debug", False):
                 print(f"[d] spray detection {module} {host}:{port}: {type(exc).__name__}", file=sys.stderr)

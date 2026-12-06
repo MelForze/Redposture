@@ -9,6 +9,8 @@ from tests.test_authenticated_implementations import BUILD
 
 
 def test_mongodb_denied_build_info_keeps_valid_pair_and_never_borrows_first(monkeypatch):
+    from pymongo.errors import OperationFailure
+
     from redposture_core.modules.mongodb import actions
 
     probes = []
@@ -24,9 +26,9 @@ def test_mongodb_denied_build_info_keeps_valid_pair_and_never_borrows_first(monk
 
         def run_command(self, db, command):
             assert command == {"connectionStatus": 1}
-            return {
-                "authInfo": {"authenticatedUsers": [] if self.user == "bad" else [{"user": self.user, "db": "admin"}]}
-            }
+            if self.user == "bad":
+                raise OperationFailure("Authentication failed", code=18)
+            return {"authInfo": {"authenticatedUsers": [{"user": self.user, "db": "admin"}]}}
 
         def server_info(self):
             probes.append(self.user)

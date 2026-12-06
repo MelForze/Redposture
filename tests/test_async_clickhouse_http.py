@@ -162,7 +162,9 @@ def test_http_original_initializer_and_same_socket_worker_query(monkeypatch, pro
         (497, "init", "detected"),
         (81, "init", "detected"),
         (497, "query", "anonymous_limited"),
-        (None, "init", "not_clickhouse"),
+        # A generic HTTP 500 is an inconclusive gate, with no ClickHouse
+        # server exception code. It proves neither identity nor absence.
+        (None, "init", "unverified"),
     ],
 )
 def test_http_original_exception_evidence(error_code, phase, status):

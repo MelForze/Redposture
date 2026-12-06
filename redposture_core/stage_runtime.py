@@ -26,6 +26,7 @@ from .audit_config import AuditConfig
 from .audit_models import StageTrace
 from .clients.tls_cache import tls_context_cache_stats
 from .cve import CveCatalog, ProductResolver, enumerate_record, load_catalog, render_finding_lines
+from .detect_fallback import DetectFailureSnapshot, DetectFallback
 from .detection_diagnostics import FallbackDiagnostics, capture_fallbacks, measure_sync_detect, sync_fallback
 from .discovery_options import DEFAULT_DISCOVER_TIME, UNLIMITED_DISCOVER_BYTES
 from .discovery_rendering import (
@@ -48,7 +49,8 @@ from .rendering import (
     suppress_redundant_auth_requirement,
 )
 from .runtime_diagnostics import RuntimeDiagnostics, observe_async_phase, observe_phase
-from .scheduler import BoundedScheduler, SharedNestedScheduler, WorkPause, run_paused_sync
+from .scan_trace import scan_span
+from .scheduler import BoundedScheduler, NestedSchedulerCancelled, SharedNestedScheduler, WorkPause, run_paused_sync
 from .show_limits import dump_flag_enabled, dump_flag_limit, show_flag_enabled, show_flag_limit
 from .target_identity import ConfirmedTargetClaims, confirmed_target_key
 from .targeting import (
@@ -900,6 +902,12 @@ class ModuleAuditSpec:
     auth_wait: Callable[[AuditHookContext, AuditRecord], AbstractContextManager[Iterable[WorkPause]]] | None = None
     # Default-off module-owned data on a UI, after exact actor session restoration.
     ui_data: Callable[[AuditHookContext, AuditRecord], AuditRecord] | None = None
+    # Explicit --enum-cve only. Collect component/proof evidence in the selected
+    # target lifecycle; this hook may add CVE metadata, never auth verdicts.
+    cve_collect: Callable[[AuditHookContext, AuditRecord], Mapping[str, Any]] | None = None
+    # Scan-only opt-in for known synchronous HTTP generators. Ordinary audits
+    # retain detect(); unsupported SDKs and UI paths retain their original worker.
+    detect_paused: Callable[[AuditHookContext], Generator[float, None, AuditRecord]] | None = None
 
 
 @dataclass(frozen=True)
@@ -1921,6 +1929,32 @@ _PRE_DETECT_OPERATIONAL_MARKERS = (
 )
 
 
+def _complete_foreign_http_transcript(module: str, record: AuditRecord) -> bool:
+    """Only complete HTTP-only evidence can stop a text-based timeout retry."""
+    if module not in {"grafana", "qdrant", "docker-registry", "harbor", "nexus"}:
+        return False
+    diagnostics = record.extra.get("detection_diagnostics")
+    return (
+        isinstance(diagnostics, dict)
+        and diagnostics.get("foreign_protocol_only") is True
+        and bool(diagnostics.get("attempts"))
+        and diagnostics.get("all_unavailable") is False
+    )
+
+
+def _detect_timeout_retry_required(module: str, record: AuditRecord) -> bool:
+    from .detect_failures import structured_timeout_seen
+
+    if _complete_foreign_http_transcript(module, record):
+        return False
+    observed = structured_timeout_seen(record)
+    if observed is not None:
+        return observed
+    # Uninstrumented/custom producers keep the existing compatibility policy.
+    noise = _record_noise_text(record)
+    return "timed out" in noise or "connection timeout" in noise
+
+
 def _record_noise_text(record: AuditRecord | dict[str, Any]) -> str:
     payload = record.extra if isinstance(record, AuditRecord) else record
     values: list[str] = []
@@ -2008,6 +2042,10 @@ def is_pre_detect_operational_failure(record: AuditRecord | dict[str, Any]) -> b
     payload = record.extra if isinstance(record, AuditRecord) else record
     if _record_looks_detected(record):
         return False
+    from .detect_failures import structured_operational_failure
+
+    if isinstance(record, AuditRecord) and structured_operational_failure(record) is True:
+        return True
     if (
         payload.get("operational_failure") is True
         or payload.get("detection_status") == "transport_failure"
@@ -2774,13 +2812,19 @@ class AuditCommandRunner:
             return 0
 
         def _run_target(
-            item: tuple[int, str, int, ScanTargetSpec | None], prepared: _AuditDetectOutcome | None = None
+            item: tuple[int, str, int, ScanTargetSpec | None],
+            prepared: _AuditDetectOutcome | DetectFallback | None = None,
         ) -> _AuditPipelineOutcome:
             return run_paused_sync(_run_target_steps(item, prepared))
 
         def _run_target_steps(
-            item: tuple[int, str, int, ScanTargetSpec | None], prepared: _AuditDetectOutcome | None = None
+            item: tuple[int, str, int, ScanTargetSpec | None],
+            prepared: _AuditDetectOutcome | DetectFallback | None = None,
         ) -> Generator[WorkPause, None, _AuditPipelineOutcome]:
+            if isinstance(prepared, DetectFallback) and not prepared.matches(
+                self.spec.module, item[1], item[2], item[3]
+            ):
+                prepared = None
             job_token = _CREDENTIAL_JOB_ID.set(
                 -next(_CREDENTIAL_JOB_IDS) if self.spec.auth_wait is not None else _CREDENTIAL_JOB_ID.get()
             )
@@ -3195,6 +3239,13 @@ class AuditCommandRunner:
                         f"products={products} evidence={len(cve_result.get('additional_evidence') or [])} "
                         f"reason={cve_result.get('reason') or '-'}"
                     )
+                    debug_emit(
+                        "cve evidence: "
+                        + json.dumps(
+                            {k: cve_result.get(k) for k in ("component_inventory", "assessments")},
+                            ensure_ascii=False,
+                        )
+                    )
             record_count += 1
             # A confirmed product can still fail operationally in auth/data.
             # Keep its detection evidence, but count the explicit failure so
@@ -3246,22 +3297,24 @@ class AuditCommandRunner:
             )
         if use_async_detect and detect_concurrency > 0:
 
-            async def _detect_item(item: tuple[int, str, int, ScanTargetSpec | None]) -> _AuditDetectOutcome | None:
+            async def _detect_item(
+                item: tuple[int, str, int, ScanTargetSpec | None],
+            ) -> _AuditDetectOutcome | DetectFallback | None:
                 started_at = time.monotonic()
                 outcome = await self._run_async_detect_with_state(item[1], item[2], item[3], debug_emit)
-                if outcome is not None and self._is_detected(outcome.record):
+                if isinstance(outcome, _AuditDetectOutcome) and self._is_detected(outcome.record):
                     other_target = self._additional_surface_target(outcome.record, item[3], item[2])
                     if other_target is not None:
                         outcome = replace(outcome, additional_surface_scheduled=True)
-                if outcome is None:
+                if outcome is None or isinstance(outcome, DetectFallback):
                     with fallback_start_lock:
                         fallback_detect_started_at[item[0]] = started_at
                 return outcome
 
             def _detect_children(
-                item: tuple[int, str, int, ScanTargetSpec | None], prepared: _AuditDetectOutcome | None
+                item: tuple[int, str, int, ScanTargetSpec | None], prepared: _AuditDetectOutcome | DetectFallback | None
             ) -> Iterable[tuple[int, str, int, ScanTargetSpec | None]]:
-                if prepared is not None and prepared.additional_surface_scheduled:
+                if isinstance(prepared, _AuditDetectOutcome) and prepared.additional_surface_scheduled:
                     target = self._additional_surface_target(prepared.record, item[3], item[2])
                     if target is not None:
                         yield (-item[0] - 1, item[1], item[2], target)
@@ -3274,7 +3327,9 @@ class AuditCommandRunner:
                 {"finish_steps": _run_target_steps} if self.spec.auth_wait is not None else {}
             )
             outcomes = AsyncDetectScheduler[
-                tuple[int, str, int, ScanTargetSpec | None], _AuditDetectOutcome | None, _AuditPipelineOutcome
+                tuple[int, str, int, ScanTargetSpec | None],
+                _AuditDetectOutcome | DetectFallback | None,
+                _AuditPipelineOutcome,
             ](
                 detect_workers=detect_concurrency,
                 deep_workers=worker_count,
@@ -3284,7 +3339,9 @@ class AuditCommandRunner:
                 _detect_item,
                 _run_target,
                 inline_finish=lambda _item, prepared: (
-                    prepared is not None and prepared.lifecycle_state is None and not self._is_detected(prepared.record)
+                    isinstance(prepared, _AuditDetectOutcome)
+                    and prepared.lifecycle_state is None
+                    and not self._is_detected(prepared.record)
                 ),
                 detect_children=_detect_children,
                 **finish_options,
@@ -3846,7 +3903,23 @@ class AuditCommandRunner:
         port: int,
         target: ScanTargetSpec | None,
         debug_emit: Callable[[str], None] | None,
+        *,
+        failure_seed: DetectFallback | None = None,
     ) -> _AuditDetectOutcome:
+        return run_paused_sync(
+            self._run_detect_with_state_steps(host, port, target, debug_emit, failure_seed=failure_seed)
+        )
+
+    def _run_detect_with_state_steps(
+        self,
+        host: str,
+        port: int,
+        target: ScanTargetSpec | None,
+        debug_emit: Callable[[str], None] | None,
+        *,
+        cooperative: bool = False,
+        failure_seed: DetectFallback | None = None,
+    ) -> Generator[float, None, _AuditDetectOutcome]:
         base_ctx = self._ctx(
             host,
             port,
@@ -3871,13 +3944,17 @@ class AuditCommandRunner:
         )
         started_at = time.monotonic()
         try:
-            record = self._detect(ctx)
+            with scan_span("detect_original"):
+                record = yield from self._detect_cooperative(ctx) if cooperative else self._detect_once_steps(ctx)
+            if isinstance(failure_seed, DetectFallback) and failure_seed.matches(self.spec.module, host, port, target):
+                record = failure_seed.attach(record, target=target)
+            prior_failures = DetectFailureSnapshot.from_record(record)
             configured_timeout = float(getattr(self.args, "timeout", 3.0))
-            if not self._is_detected(record) and configured_timeout < 7.0:
-                timeout_text = _record_noise_text(record)
-            else:
-                timeout_text = ""
-            if "timed out" in timeout_text or "connection timeout" in timeout_text:
+            if (
+                not self._is_detected(record)
+                and configured_timeout < 7.0
+                and _detect_timeout_retry_required(self.spec.module, record)
+            ):
                 # Retry only a timed-out detect, with a fresh transport state.
                 # Fast positives and definite negatives retain their original
                 # latency; the caller's args and later auth timeout stay intact.
@@ -3887,14 +3964,20 @@ class AuditCommandRunner:
                 except (AttributeError, TypeError):
                     pass  # minimal embedded callers may not have a mutable namespace
                 else:
-                    self._close_lifecycle_state(state)
+                    with scan_span("cleanup"):
+                        self._close_lifecycle_state(state)
                     retry_base_ctx = replace(base_ctx, args=retry_args)
                     state = state_factory(retry_base_ctx) if state_factory is not None else None
                     self._register_lifecycle_state(state)
                     retry_ctx = replace(ctx, args=retry_args, lifecycle_state=state)
                     if debug_emit is not None:
                         debug_emit(f"detect_timeout_retry host={host} port={port} timeout=7.0")
-                    record = self._detect(retry_ctx)
+                    with scan_span("detect_safety_retry"):
+                        record = yield from (
+                            self._detect_cooperative(retry_ctx) if cooperative else self._detect_once_steps(retry_ctx)
+                        )
+                    if prior_failures is not None:
+                        record = prior_failures.attach(record)
             runtime_stage_telemetry = not bool(record.stages)
             if runtime_stage_telemetry:
                 result, error = _runtime_phase_outcome("detect", record)
@@ -3912,7 +3995,7 @@ class AuditCommandRunner:
                 runtime_stage_telemetry=runtime_stage_telemetry,
                 started_at=started_at,
             )
-        except TypeError:
+        except (GeneratorExit, TypeError):
             self._close_lifecycle_state(state)
             raise
         except Exception as exc:  # noqa: BLE001 - per-target detect isolation
@@ -3922,6 +4005,8 @@ class AuditCommandRunner:
                 raise error
 
             record = self._safe_record(host, port, _raise)
+            if isinstance(failure_seed, DetectFallback):
+                record = failure_seed.attach(record, target=target)
             record, _added = _attach_runtime_phase_trace(
                 record,
                 phase="detect",
@@ -3943,38 +4028,53 @@ class AuditCommandRunner:
         port: int,
         target: ScanTargetSpec | None,
         debug_emit: Callable[[str], None] | None,
-    ) -> _AuditDetectOutcome | None:
+    ) -> _AuditDetectOutcome | DetectFallback | None:
         # Verified native adapters can repeat the same complete detection
         # without occupying an auth/data worker. Keep the existing
         # native + sync + escalated-sync attempt budgets, now all native.
         if self.spec.module not in _NATIVE_TIMEOUT_RECOVERY_MODULES:
-            return await self._run_async_detect_attempt(
-                host, port, target, debug_emit, self.args, sync_timeout_fallback=True
-            )
+            with scan_span("detect_original"):
+                return await self._run_async_detect_attempt(
+                    host, port, target, debug_emit, self.args, sync_timeout_fallback=True
+                )
         configured = float(getattr(self.args, "timeout", 3))
         started = time.monotonic()
         detect_args = self.args
+        previous_failures: DetectFailureSnapshot | None = None
         for attempt, timeout in enumerate((configured, configured, 7.0), start=1):
             if attempt > 1:
                 detect_args = copy.copy(self.args)
                 try:
                     detect_args.timeout = timeout
                 except (AttributeError, TypeError):
+                    if previous_failures is not None:
+                        return DetectFallback(
+                            self.spec.module, str(host), int(port), target, previous_failures, started
+                        )
                     return None  # Preserve the sync fallback for embedded callers.
                 if debug_emit is not None:
                     debug_emit(f"detect_timeout_retry host={host} port={port} attempt={attempt} timeout={timeout}")
-            outcome = await self._run_async_detect_attempt(
-                host, port, target, debug_emit, detect_args, sync_timeout_fallback=False
-            )
-            if outcome is None:
+            with scan_span(
+                "detect_original" if attempt == 1 else "detect_retry" if attempt == 2 else "detect_safety_retry"
+            ):
+                outcome = await self._run_async_detect_attempt(
+                    host, port, target, debug_emit, detect_args, sync_timeout_fallback=False
+                )
+            if outcome is None or isinstance(outcome, DetectFallback):
+                failures = outcome.failures if isinstance(outcome, DetectFallback) else None
+                if previous_failures is not None:
+                    failures = previous_failures.merge(failures)
+                if failures is not None:
+                    return DetectFallback(self.spec.module, str(host), int(port), target, failures, started)
                 return None  # Unsupported native semantics still use the sync detector.
-            noise = _record_noise_text(outcome.record)
             if (
                 configured >= 7
                 or attempt == 3
                 or self._is_detected(outcome.record)
-                or ("timed out" not in noise and "connection timeout" not in noise)
+                or not _detect_timeout_retry_required(self.spec.module, outcome.record)
             ):
+                if previous_failures is not None:
+                    outcome = replace(outcome, record=previous_failures.attach(outcome.record))
                 if attempt > 1 and outcome.runtime_stage_telemetry:
                     duration = max(1, int((time.monotonic() - started) * 1000))
                     record = replace(
@@ -3999,7 +4099,12 @@ class AuditCommandRunner:
                     )
                     outcome = replace(outcome, record=record)
                 return replace(outcome, started_at=started)
-            self._close_lifecycle_state(outcome.lifecycle_state)
+            current_failures = DetectFailureSnapshot.from_record(outcome.record)
+            previous_failures = (
+                previous_failures.merge(current_failures) if previous_failures is not None else current_failures
+            )
+            with scan_span("cleanup"):
+                self._close_lifecycle_state(outcome.lifecycle_state)
         raise AssertionError("unreachable detect retry state")
 
     async def _run_async_detect_attempt(
@@ -4011,7 +4116,7 @@ class AuditCommandRunner:
         detect_args: Any,
         *,
         sync_timeout_fallback: bool,
-    ) -> _AuditDetectOutcome | None:
+    ) -> _AuditDetectOutcome | DetectFallback | None:
         import asyncio
 
         from .clients.async_http_detect import AsyncHttpFallback
@@ -4050,9 +4155,20 @@ class AuditCommandRunner:
         resolution_failures: list[str] = []
         resolution_token = resolver_fallbacks.set(resolution_failures)
         started = time.monotonic()
+        failures = None
         try:
             assert self.spec.detect_async is not None
-            record = await self._detect_async(ctx, http)
+            from .clients.scan_tls import scan_tls_scope
+            from .detect_failures import detect_failure_scope, mark_detection_failure_incomplete
+
+            with scan_tls_scope(detect_args, self.spec.module), detect_failure_scope(self.spec.module) as failures:
+                record = await self._detect_async(ctx, http)
+                # Match completed legacy records without inventing evidence
+                # when an unsupported native adapter immediately falls back.
+                if self.spec.detect is None:
+                    mark_detection_failure_incomplete("legacy_host_stage")
+            if failures is not None:
+                record = failures.attach(record)
             if resolution_failures:
                 raise AsyncHttpFallback("driver resolver failure: " + resolution_failures[0])
             # Preserve the existing synchronous timeout escalation policy.
@@ -4060,11 +4176,13 @@ class AuditCommandRunner:
                 sync_timeout_fallback
                 and not self._is_detected(record)
                 and float(getattr(detect_args, "timeout", 3)) < 7
+                and _detect_timeout_retry_required(self.spec.module, record)
             ):
-                noise = _record_noise_text(record)
-                if "timed out" in noise or "connection timeout" in noise:
-                    self._close_lifecycle_state(state)
-                    return None
+                self._close_lifecycle_state(state)
+                snapshot = DetectFailureSnapshot.capture(failures)
+                if snapshot is not None:
+                    return DetectFallback(self.spec.module, str(host), int(port), target, snapshot, started)
+                return None
             telemetry = not bool(record.stages)
             if telemetry:
                 result, error = _runtime_phase_outcome("detect", record)
@@ -4101,6 +4219,9 @@ class AuditCommandRunner:
             )
             if debug_emit is not None:
                 debug_emit(f"async_detect_fallback host={host} port={port} reason={exc}")
+            snapshot = DetectFailureSnapshot.capture(failures)
+            if snapshot is not None:
+                return DetectFallback(self.spec.module, str(host), int(port), target, snapshot, started)
             return None
         except (asyncio.CancelledError, TypeError):
             self._close_lifecycle_state(state)
@@ -4112,6 +4233,9 @@ class AuditCommandRunner:
                 raise error
 
             record = self._safe_record(host, port, failed)
+            if failures is not None:
+                failures.observe(exc, operation="detect_async")
+                record = failures.attach(record)
             record, _ = _attach_runtime_phase_trace(
                 record,
                 phase="detect",
@@ -4138,7 +4262,7 @@ class AuditCommandRunner:
         credential_runs: tuple[AuditCredentialRun, ...],
         debug_emit: Callable[[str], None] | None,
         *,
-        prepared_detect: _AuditDetectOutcome | None = None,
+        prepared_detect: _AuditDetectOutcome | DetectFallback | None = None,
     ) -> _AuditPipelineOutcome:
         return run_paused_sync(
             self._run_target_pipeline_steps(
@@ -4154,8 +4278,13 @@ class AuditCommandRunner:
         credential_runs: tuple[AuditCredentialRun, ...],
         debug_emit: Callable[[str], None] | None,
         *,
-        prepared_detect: _AuditDetectOutcome | None = None,
+        prepared_detect: _AuditDetectOutcome | DetectFallback | None = None,
     ) -> Generator[WorkPause, None, _AuditPipelineOutcome]:
+        if isinstance(prepared_detect, DetectFallback):
+            failure_seed = prepared_detect
+            prepared_detect = None
+        else:
+            failure_seed = None
         """Run one target's entire lifecycle in a single scheduler worker."""
 
         discovery_started_at = _TARGET_DISCOVERY_STARTED_AT.get() or time.monotonic()
@@ -4453,6 +4582,8 @@ class AuditCommandRunner:
             detect_outcome = (
                 prepared_detect
                 if prepared_detect is not None
+                else self._run_detect_with_state(host, port, target, debug_emit, failure_seed=failure_seed)
+                if failure_seed is not None
                 else self._run_detect_with_state(host, port, target, debug_emit)
             )
         detect_record = detect_outcome.record
@@ -5068,8 +5199,41 @@ class AuditCommandRunner:
             if phase_emit is not None:
                 phase_emit(selected_record, False)
             return selected_record
+
+        def collect_cve_metadata(current: AuditRecord) -> AuditRecord:
+            collector = self.spec.cve_collect
+            if (
+                self._cve_catalog is None
+                or collector is None
+                or not self._is_detected(current)
+                or self._audit_cancelled.is_set()
+            ):
+                return current
+            cve_ctx = self._ctx(
+                host,
+                port,
+                target,
+                selected_credential,
+                phase="capabilities",
+                run_deep_checks=True,
+                debug_emit=debug_emit,
+                credential_runs=(selected_credential,),
+                lifecycle_state=lifecycle_state,
+            )
+            try:
+                cve_fields = collector(cve_ctx, current)
+                if not isinstance(cve_fields, Mapping) or any(not k.startswith("cve_") for k in cve_fields):
+                    raise ValueError("CVE collector may only add cve_* evidence fields")
+                current = replace(current, extra={**current.extra, **cve_fields})
+            except NestedSchedulerCancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001 - optional proof cannot rewrite an auth verdict
+                current = replace(current, extra={**current.extra, "cve_check_error_detail": str(exc)})
+            return current
+
         gate = self._deep_gate(selected_record)
         if not gate[0]:
+            selected_record = collect_cve_metadata(selected_record)
             # No credential gated (all attempts failed). Record every attempted credential
             # so renderers can surface all of them instead of only the last-tried one.
             # Generic + harmless: modules whose renderers ignore this key are unaffected.
@@ -5144,6 +5308,7 @@ class AuditCommandRunner:
             selected_credential,
             accepted=credentials_verified,
         )
+        record = collect_cve_metadata(record)
         if phase_emit is not None:
             if self.spec.emit_capabilities_before_data:
                 phase_emit(record, False, before_data=True)
@@ -5187,6 +5352,24 @@ class AuditCommandRunner:
         prior_data_record = record
         try:
             record = self._data(data_ctx, prior_data_record)
+            if self._cve_catalog is not None and self.spec.cve_collect is not None:
+                cve_evidence = {
+                    field: value
+                    for field, value in prior_data_record.extra.items()
+                    if field.startswith("cve_") and field not in record.extra
+                }
+                prior_observations = prior_data_record.extra.get("cve_condition_observations")
+                current_observations = record.extra.get("cve_condition_observations")
+                if isinstance(prior_observations, Mapping) and isinstance(current_observations, Mapping):
+                    # Preserve facts collected for the selected context before
+                    # a data adapter rebuilds its record. Its lifecycle copy
+                    # can contain a stale value for the same condition.
+                    cve_evidence["cve_condition_observations"] = {
+                        **current_observations,
+                        **prior_observations,
+                    }
+                if cve_evidence:
+                    record = replace(record, extra={**record.extra, **cve_evidence})
             if self.spec.rce_probe is not None:
                 # Some data adapters rebuild a record from lifecycle state.
                 # Keep the already completed command proof and its cleanup
@@ -5622,6 +5805,29 @@ class AuditCommandRunner:
             return result.value
         finally:
             steps.close()
+
+    def _detect_once_steps(self, ctx: AuditHookContext) -> Generator[float, None, AuditRecord]:
+        if False:
+            yield 0.0
+        from .clients.scan_tls import scan_tls_scope
+        from .detect_failures import detect_failure_scope, mark_detection_failure_incomplete
+
+        with scan_tls_scope(ctx.args, self.spec.module), detect_failure_scope(self.spec.module) as failures:
+            if self.spec.detect is None:
+                mark_detection_failure_incomplete("legacy_host_stage")
+            record = self._detect(ctx)
+        return failures.attach(record) if failures is not None else record
+
+    def _detect_cooperative(self, ctx: AuditHookContext) -> Generator[float, None, AuditRecord]:
+        # A panel can retain transports unknown to the backend's HTTP proof.
+        # Keep that complete original path synchronous, including forced UI.
+        if (
+            self.spec.detect_paused is None
+            or self.spec.detect is not self.spec.async_detect_sync_hook
+            or self.spec.module in web_panels.MODULE_PRODUCTS
+        ):
+            return (yield from self._detect_once_steps(ctx))
+        return _record_to_model((yield from self.spec.detect_paused(ctx)))
 
     async def _detect_async(self, ctx: AuditHookContext, http: Any) -> AuditRecord:
 

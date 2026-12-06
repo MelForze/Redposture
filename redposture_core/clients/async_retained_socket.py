@@ -3,6 +3,8 @@
 The synchronous decision continuations use their original functions. This
 interpreter alone replaces socket operations. No asyncio transport can prefetch
 bytes, and TLS state remains in the very SSLSocket adopted by sync auth/data.
+The explicit Scan-only ZooKeeper/Keeper policy can use a transferable BIO
+facade; ordinary audit/auth/data clients retain the SSLSocket contract.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ from ..detection_io import DetectCall, DetectDelay, HttpRead, read_http
 from . import transport
 from .async_http_detect import AsyncHttpFallback
 from .numeric_host import numeric_host_family
+from .scan_tls import scan_tls_enabled, wrap_scan_tls
 
 _READY_LOOPS: WeakKeyDictionary[Any, tuple[int, ...]] = WeakKeyDictionary()
 
@@ -230,7 +233,11 @@ async def run_native(steps: Any, http: Any, registry: dict[Any, Any], io: Retain
             return await io.open(*args, **kwargs)
         if function is _SLEEP:
             return await detect_backoff(*args, socket_free=not any(sock.fileno() >= 0 for sock in io.sockets), **kwargs)
-        if isinstance(owner, socket.socket) and owner in io.sockets:
+        from .http_tls import BlockingHttpTlsSocket
+
+        if (
+            isinstance(owner, socket.socket) or scan_tls_enabled() and type(owner) is BlockingHttpTlsSocket
+        ) and owner in io.sockets:
             name = getattr(function, "__name__", "")
             if name == "recv":
                 return await io.recv(owner, *args, **kwargs)
@@ -244,6 +251,8 @@ async def run_native(steps: Any, http: Any, registry: dict[Any, Any], io: Retain
             raise AsyncHttpFallback("unsupported native socket operation")
         if isinstance(owner, ssl.SSLContext) and getattr(function, "__name__", "") == "wrap_socket":
             return await io.wrap(owner, *args, **kwargs)
+        if function is wrap_scan_tls and scan_tls_enabled():
+            return await io.wrap(*args, **kwargs)
         raise AsyncHttpFallback("detector helper override or synchronous-only path")
 
     finished = False
@@ -299,7 +308,12 @@ def _check_original_helpers(registry: dict[Any, Any]) -> None:
 
 
 async def detect_native(steps: Any, http: Any, registry: dict[Any, Any]) -> Any:
-    io = RetainedSocketIO()
+    if scan_tls_enabled():
+        from .native_http_tls import NativeHttpIO
+
+        io: RetainedSocketIO = NativeHttpIO()
+    else:
+        io = RetainedSocketIO()
     try:
         registry = {**_BASE_REGISTRY, **registry}
         _check_original_helpers(registry)

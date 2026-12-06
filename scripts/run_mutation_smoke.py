@@ -138,7 +138,7 @@ MUTATIONS = (
     Mutation(
         name="Grafana treats a login page as rejected credentials",
         source="redposture_core/modules/grafana/actions.py",
-        original='return fallback("/api/user returned an invalid identity payload")',
+        original='failures.append("/api/user returned an invalid identity payload")',
         replacement='return False, "/api/user returned an invalid identity payload"',
         tests=("tests/test_stage_grafana.py::test_grafana_auth_does_not_classify_login_page_as_invalid_password",),
     ),
@@ -152,18 +152,15 @@ MUTATIONS = (
     Mutation(
         name="Grafana fallback accepts public or arbitrary Bearer access",
         source="redposture_core/modules/grafana/actions.py",
-        original=(
-            "if status not in {401, 403}:\n"
-            '            return None, f"{path} access is not token-specific ({label} baseline); token unverified"'
-        ),
-        replacement='if False:\n            return None, "token unverified"',
+        original='return None, f"{path} access is not token-specific ({label} baseline status={status}); token unverified; {body}"',
+        replacement="return True, None",
         tests=("tests/test_grafana_extended_auth.py::test_token_fallback_needs_invalid_token_and_anonymous_controls",),
     ),
     Mutation(
         name="unknown Keycloak token becomes invalid",
         source="redposture_core/modules/keycloak/actions.py",
-        original='result["provided_credentials_ok"] = True if confirmed else False if credential_state == "invalid" else None',
-        replacement='result["provided_credentials_ok"] = bool(confirmed)',
+        original='provided_credentials_ok=True if confirmed else False if credential_state == "invalid" else None,',
+        replacement="provided_credentials_ok=bool(confirmed),",
         tests=("tests/test_keycloak_module.py::test_keycloak_token_verdict_requires_identity_or_explicit_rejection",),
     ),
     Mutation(
@@ -199,21 +196,38 @@ MUTATIONS = (
     Mutation(
         name="Qdrant attributes public collections to an unchecked API key",
         source="redposture_core/modules/qdrant/actions.py",
-        original='"collections_source": "anonymous" if record.get("anonymous_access") is True else "api_key",',
+        original=(
+            '"collections_source": source\n'
+            "                if custom_auth\n"
+            '                else "anonymous"\n'
+            '                if record.get("anonymous_access") is True\n'
+            '                and isinstance(record.get("collections"), list)\n'
+            '                and all(isinstance(name, str) for name in record["collections"])\n'
+            '                and _qdrant_same_names(record["collections"], names or [])\n'
+            '                else "api_key",'
+        ),
         replacement='"collections_source": "api_key",',
         tests=("tests/test_stage_qdrant.py::test_public_collections_keep_anonymous_provenance_with_unverified_key",),
     ),
     Mutation(
         name="Qdrant public response reports API-key access",
         source="redposture_core/modules/qdrant/actions.py",
-        original='True if ok and record.get("anonymous_access") is False else False if status in {401, 403} else None',
-        replacement="True if ok else False if status in {401, 403} else None",
+        original=(
+            'True\n                if ok and record.get("anonymous_access") is False\n'
+            "                else False\n                if status in {401, 403} and header_context.matches_intended_credentials\n"
+            "                else None"
+        ),
+        replacement="True if ok else False if status in {401, 403} and header_context.matches_intended_credentials else None",
         tests=("tests/test_stage_qdrant.py::test_public_collections_keep_anonymous_provenance_with_unverified_key",),
     ),
     Mutation(
         name="Qdrant unavailable key verifier reports denied access",
         source="redposture_core/modules/qdrant/actions.py",
-        original='True if ok and record.get("anonymous_access") is False else False if status in {401, 403} else None',
+        original=(
+            'True\n                if ok and record.get("anonymous_access") is False\n'
+            "                else False\n                if status in {401, 403} and header_context.matches_intended_credentials\n"
+            "                else None"
+        ),
         replacement='True if ok and record.get("anonymous_access") is False else False',
         tests=("tests/test_stage_qdrant.py::test_qdrant_unavailable_key_verifier_keeps_access_unknown",),
     ),
@@ -265,7 +279,7 @@ MUTATIONS = (
     Mutation(
         name="Consul token 403 is treated as rejected",
         source="redposture_core/modules/consul/actions.py",
-        original='result["ok"] = False if status == 401 or (status == 403 and missing_token) else None',
+        original='result["ok"] = False if status in {401, 403} and missing_token else None',
         replacement='result["ok"] = False if status in {401, 403} else None',
         tests=("tests/test_stage_consul.py::test_consul_token_identity_needs_shaped_success_or_explicit_rejection",),
     ),
@@ -436,8 +450,8 @@ MUTATIONS = (
     Mutation(
         name="Nexus accepts an anonymous user list as credential proof",
         source="redposture_core/modules/registry/actions.py",
-        original="if anonymous_status == 200:",
-        replacement="if anonymous_status == 401:",
+        original='if anonymous_status == 200:\n            return None, "Nexus user listing is anonymously accessible"',
+        replacement='if anonymous_status == 401:\n            return None, "Nexus user listing is anonymously accessible"',
         tests=(
             "tests/test_quality_registry_matrix.py::test_registry_credential_requires_product_specific_protected_identity[anonymous-nexus]",
         ),

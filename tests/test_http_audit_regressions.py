@@ -84,7 +84,11 @@ def test_h02_grpc_denied_invoke_preserves_verified_credential(monkeypatch: pytes
     monkeypatch.setattr(
         grpc,
         "_health_check_call",
-        lambda *_a, **_k: {"grpc_status": 0, "health_supported": True, "call": {"is_grpc": True}},
+        lambda *_a, authorization=None, **_k: {
+            "grpc_status": 0 if authorization == "Bearer accepted" else 16,
+            "health_supported": True,
+            "call": {"is_grpc": True},
+        },
     )
     monkeypatch.setattr(
         grpc,
@@ -128,13 +132,15 @@ def test_h02_grpc_deep_permission_denial_does_not_reject_credential(
 ) -> None:
     state = grpc.GrpcLifecycleState(reflection_deep_auth_required=True, health_deep_auth_required=True)
     monkeypatch.setattr(state, "session_for", lambda *_a, **_k: None)
-    calls = 0
+    accepted_calls = 0
 
-    def health(*_a: Any, **_k: Any) -> dict[str, Any]:
-        nonlocal calls
-        calls += 1
+    def health(*_a: Any, authorization: str | None = None, **_k: Any) -> dict[str, Any]:
+        nonlocal accepted_calls
+        if authorization != "Bearer accepted":
+            return {"grpc_status": 16, "health_supported": True, "call": {"is_grpc": True}}
+        accepted_calls += 1
         return {
-            "grpc_status": 7 if protocol == "grpc-web" and calls > 1 else 0,
+            "grpc_status": 7 if protocol == "grpc-web" and accepted_calls > 1 else 0,
             "health_supported": True,
             "call": {"is_grpc": True},
         }
@@ -278,7 +284,7 @@ def test_h08_jenkins_requires_new_identity_proof_without_literal_username_match(
     def get(_client: Any, _base: str, path: str, basic: str | None = None) -> HttpResponse:
         if path.startswith("/api/json"):
             return reply(200, {"jobs": []})
-        if basic is None and baseline == "anonymous":
+        if baseline == "anonymous" and basic != jenkins._basic("alias", "secret"):
             return reply(401, {})
         return reply(200, {"authenticated": True, "name": "canonical-user", "authorities": ["authenticated"]})
 
@@ -287,7 +293,11 @@ def test_h08_jenkins_requires_new_identity_proof_without_literal_username_match(
     ctx = NS(credential=NS(username="alias", password="secret", source="provided"))
     result = jenkins.auth_record(ctx, {"api_endpoint": "http://h"})
     assert result["provided_credentials_ok"] is (True if baseline == "anonymous" else None)
-    assert result.get("authenticated_identity") == "canonical-user"
+    if baseline == "anonymous":
+        assert result.get("authenticated_identity") == "canonical-user"
+    else:
+        assert "authenticated_identity" not in result
+        assert result.get("observed_identity") == "canonical-user"
 
 
 @pytest.mark.parametrize("kind", ["basic", "token", "scoped-token"])
@@ -297,14 +307,15 @@ def test_h08_grafana_baselines_identity_and_scoped_capability(
 ) -> None:
     def request(_h: str, _p: int, path: str, _t: float, **kwargs: Any) -> Any:
         authorization = (kwargs.get("headers") or {}).get("Authorization")
-        auth = bool(authorization)
         if (
             authorization
             and authorization.startswith("Basic ")
             and authorization != grafana._auth_header("alias", "secret")
         ):
             return 401, "{}", {}
-        if not auth and baseline == "denied":
+        if baseline == "denied" and (
+            not authorization or (authorization.startswith("Bearer ") and authorization != "Bearer token")
+        ):
             return 401, "{}", {}
         if kind == "scoped-token" and path == "/api/user":
             return 401, "{}", {}
@@ -443,11 +454,10 @@ def test_h13_unknown_txt_uses_module_marker_and_explains_uncertainty() -> None:
     )
     other = consul._auth_summary_line({"auth_mode": "token", "auth_valid": None, "auth_error": "backend timeout"})
     assert len(lines) == 1
-    for line, marker in [(lines[0], "[*]"), (other, "[-]")]:
-        reason = "api's unavailable" if marker == "[*]" else "backend timeout"
-        assert line and marker in line and "unverified" in line.lower() and reason in line
+    for line, reason in [(lines[0], "api's unavailable"), (other, "backend timeout")]:
+        assert line and "[*]" in line and "unverified" in line.lower() and reason in line
         assert "\x1b" not in line
-    assert "[-]" not in lines[0] and "[+]" not in lines[0]
+        assert "[-]" not in line and "[+]" not in line
 
 
 def test_h13_consul_missing_proof_has_default_reason() -> None:

@@ -12,6 +12,7 @@ from typing import Any
 
 from .async_detection import AsyncDetectScheduler, async_detection_allowed
 from .clients.http_handoff import HttpHandoffBudget
+from .detect_fallback import DetectFallback
 from .runtime_diagnostics import RuntimeDiagnostics
 from .stage_runtime import AuditCommandRunner, AuditCredentialRun, AuditHookContext
 
@@ -89,7 +90,7 @@ async def prepare_target(job: Any, logger: Any) -> Any:
             target=target,
             run_deep_checks=False,
             phase="detect",
-            lifecycle_state=outcome.lifecycle_state,
+            lifecycle_state=None if isinstance(outcome, DetectFallback) else outcome.lifecycle_state,
             reuse_http=True,
             session_budget=runner._http_handoff_budget,
         )

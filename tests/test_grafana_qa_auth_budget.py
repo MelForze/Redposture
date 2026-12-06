@@ -43,10 +43,18 @@ def test_grafana_qa_replicas_have_uniform_budget_for_repeated_auth(service: str)
     ("name", "image"),
     [("custom-grafana", "grafana/grafana-oss:13.0.2"), ("redposture-lab-grafana", "another/product:1")],
 )
-def test_grafana_budget_does_not_modify_unrelated_service(name: str, image: str) -> None:
+def test_grafana_auth_budget_does_not_modify_unrelated_service_environment(name: str, image: str) -> None:
     config = {"services": {"grafana": {"container_name": name, "image": image, "environment": {"KEEP": "value"}}}}
+    original = copy.deepcopy(config)
     override = build_override(config, "qa-grafana")
-    assert override["services"]["grafana"] == {"container_name": "qa-grafana-" + name}
+    # General QA resource caps apply to every stand; Grafana-specific login
+    # settings must still never be injected into an unrelated service.
+    assert override["services"]["grafana"] == {
+        "container_name": "qa-grafana-" + name,
+        "cpus": 4,
+        "mem_limit": "8g",
+    }
+    assert config == original
 
 
 def test_generated_compose_cache_preserves_grafana_environment(tmp_path: Path) -> None:

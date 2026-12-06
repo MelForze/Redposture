@@ -1,7 +1,7 @@
 [
   {
     "auth_required": true,
-    "banner": "Oracle AI Database 26ai Free Release 23.26.3.0.0 - Develop, Learn, and Run for Free\nVersion 23.26.3.0.0",
+    "banner": "Oracle AI Database 26ai Free Release 23.26.4.0.0 - Develop, Learn, and Run for Free\nVersion 23.26.4.0.0",
     "capabilities": {
       "can_list_dblinks": null,
       "can_list_tables": true,
@@ -428,6 +428,16 @@
         "table_name": "GV_$ACTIVE_SESSION_HISTORY"
       },
       {
+        "column_name": "AGENT_EXECUTOR_INPUT_TOKENS",
+        "owner": "SYS",
+        "table_name": "GV_$AGENT_EXEC_STAT"
+      },
+      {
+        "column_name": "AGENT_EXECUTOR_OUTPUT_TOKENS",
+        "owner": "SYS",
+        "table_name": "GV_$AGENT_EXEC_STAT"
+      },
+      {
         "column_name": "IS_REPLAY_SYNC_TOKEN_HOLDER",
         "owner": "SYS",
         "table_name": "GV_$ALL_ACTIVE_SESSION_HISTORY"
@@ -451,6 +461,16 @@
         "column_name": "IS_REPLAY_SYNC_TOKEN_HOLDER",
         "owner": "SYS",
         "table_name": "V_$ACTIVE_SESSION_HISTORY"
+      },
+      {
+        "column_name": "AGENT_EXECUTOR_INPUT_TOKENS",
+        "owner": "SYS",
+        "table_name": "V_$AGENT_EXEC_STAT"
+      },
+      {
+        "column_name": "AGENT_EXECUTOR_OUTPUT_TOKENS",
+        "owner": "SYS",
+        "table_name": "V_$AGENT_EXEC_STAT"
       },
       {
         "column_name": "IS_REPLAY_SYNC_TOKEN_HOLDER",

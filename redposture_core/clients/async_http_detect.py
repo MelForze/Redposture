@@ -18,7 +18,14 @@ from urllib.parse import urlsplit
 
 from ..detect_backoff import detect_backoff
 from ..http_headers import merge_custom_http_headers
+from ..scan_trace import scan_span
 from . import transport
+from .foreign_protocol import (
+    ForeignProtocolResponse,
+    TargetTlsForeignResponse,
+    exception_protocol_evidence,
+    foreign_resp_line,
+)
 from .http_api import HttpResponse, decode_http_content, normalize_http_error, pin_http_redirect_path
 from .http_redirects import REDIRECT_STATUSES, follow_redirects_async, http_origin
 from .numeric_host import numeric_host_family
@@ -68,6 +75,7 @@ class AsyncDetectionHttp:
         self._connection: tuple[tuple[str, str, int], asyncio.StreamReader, asyncio.StreamWriter] | None = None
         self._stats = dict(requests=0, connections=0, reused=0, retries=0)
         self._buffer = bytearray()
+        self._raw_http_io: Any = None
 
     async def __aenter__(self) -> AsyncDetectionHttp:
         return self
@@ -78,20 +86,30 @@ class AsyncDetectionHttp:
     def stats(self) -> dict[str, int]:
         return dict(self._stats)
 
+    def socket_free(self) -> bool:
+        """Only a closed transport may yield its detection admission."""
+        return self._connection is None
+
     async def close(self) -> None:
-        current, self._connection = self._connection, None
-        self._buffer.clear()
-        if current is None:
-            return
-        writer = current[2]
-        writer.close()
-        try:
-            await asyncio.wait_for(writer.wait_closed(), 0.25)
-        except (TimeoutError, OSError, ssl.SSLError):
-            writer.transport.abort()
-        except asyncio.CancelledError:
-            writer.transport.abort()
-            raise
+        with scan_span("cleanup"):
+            current, self._connection = self._connection, None
+            self._buffer.clear()
+            io, self._raw_http_io = self._raw_http_io, None
+            try:
+                if current is None:
+                    return
+                writer = current[2]
+                writer.close()
+                try:
+                    await asyncio.wait_for(writer.wait_closed(), 0.25)
+                except (TimeoutError, OSError, ssl.SSLError):
+                    writer.transport.abort()
+                except asyncio.CancelledError:
+                    writer.transport.abort()
+                    raise
+            finally:
+                if io is not None:
+                    io.close()
 
     async def get(
         self,
@@ -197,7 +215,13 @@ class AsyncDetectionHttp:
                     operation = self._once(url, timeout, request_headers)
                 else:
                     operation = self._once(url, timeout, request_headers, method=method, body=body)
-                return await asyncio.wait_for(operation, remaining) if remaining is not None else await operation
+                with scan_span("http_exchange") as trace:
+                    response = (
+                        await asyncio.wait_for(operation, remaining) if remaining is not None else await operation
+                    )
+                    if trace is not None:
+                        trace.observe_response(response)
+                    return response
             except asyncio.CancelledError:
                 await self.close()
                 raise
@@ -225,17 +249,40 @@ class AsyncDetectionHttp:
                     delay = min(1.5, 0.2 * (2**attempt))
                     if deadline is not None:
                         delay = min(delay, max(0.0, deadline - time.monotonic()))
-                    await detect_backoff(delay)
+                    if deadline is None:
+                        await detect_backoff(delay)
+                    else:
+                        # Rejoining a busy origin queue would consume this
+                        # request's existing absolute deadline. Keep origin
+                        # ownership while still releasing the socket-free IO
+                        # slot exactly as before.
+                        await detect_backoff(delay, origin_free=False)
                     continue
                 return HttpResponse(
-                    status=0, body=b"", headers={}, error=error or type(exc).__name__, request_url=url, final_url=url
+                    status=0,
+                    body=b"",
+                    headers={},
+                    error=error or type(exc).__name__,
+                    request_url=url,
+                    final_url=url,
+                    foreign_protocol=exception_protocol_evidence(exc)
+                    if isinstance(exc, TargetTlsForeignResponse)
+                    else None,
                 )
         raise AssertionError("unreachable")
 
-    async def _until(self, reader: asyncio.StreamReader, separator: bytes, timeout: float, cap: int) -> bytes:
+    async def _until(
+        self, reader: asyncio.StreamReader, separator: bytes, timeout: float, cap: int, *, status_line: bool = False
+    ) -> bytes:
         # Socket timeouts measure inactivity, not total response duration.
         # Keep bytes read after a delimiter for the next framed read.
         while True:
+            if status_line:
+                line_end = self._buffer.find(b"\r\n")
+                if 0 <= line_end <= 4096:
+                    line = bytes(self._buffer[: line_end + 2])
+                    if foreign_resp_line(line):
+                        raise ForeignProtocolResponse(line)
             index = self._buffer.find(separator)
             if index >= 0:
                 end = index + len(separator)
@@ -298,87 +345,94 @@ class AsyncDetectionHttp:
             raise AsyncHttpFallback("non-ASCII request URL") from exc
         if any(c in path for c in "\r\n\x00"):
             raise AsyncHttpFallback("invalid request path")
-        if self._connection is None:
-            tls = self.ssl_context or shared_client_ssl_context(insecure=False) if scheme == "https" else None
-            reader, writer = await self._open(host, port, tls, timeout)
-            self._connection = (key, reader, writer)
-            self._stats["connections"] += 1
-        else:
-            _, reader, writer = self._connection
-            self._stats["reused"] += 1
-        writer.write(request)
-        await asyncio.wait_for(writer.drain(), timeout)
-        self._stats["requests"] += 1
-        raw = await self._until(reader, b"\r\n\r\n", timeout, _HEADER_CAP)
-        header_bytes = len(raw)
-        while True:
+        with scan_span("transport_setup"):
+            if self._connection is None:
+                tls = self.ssl_context or shared_client_ssl_context(insecure=False) if scheme == "https" else None
+                reader, writer = await self._open(host, port, tls, timeout)
+                self._connection = (key, reader, writer)
+                self._stats["connections"] += 1
+            else:
+                _, reader, writer = self._connection
+                self._stats["reused"] += 1
+            writer.write(request)
+            await asyncio.wait_for(writer.drain(), timeout)
+            self._stats["requests"] += 1
+        with scan_span("headers"):
             try:
-                raw_status = int(raw.split(b"\r\n", 1)[0].split()[1])
-            except (ValueError, IndexError) as exc:
-                raise AsyncHttpFallback("invalid HTTP status") from exc
-            if raw_status != 100:
-                break
-            # Match HTTPResponse.begin's supported Continue semantics, while
-            # bounding the aggregate headers and retaining buffered final bytes.
-            if header_bytes >= _HEADER_CAP:
-                raise AsyncHttpFallback("large interim HTTP headers")
-            raw = await self._until(reader, b"\r\n\r\n", timeout, _HEADER_CAP - header_bytes)
-            header_bytes += len(raw)
-        if 100 <= raw_status < 200:
-            raise AsyncHttpFallback("interim HTTP response")
-        message = http.client.HTTPResponse(cast(Any, _HeaderSocket(raw)))
-        message.begin()
-        self.last_reason = str(message.reason)
-        status = message.status
-        header_items = message.getheaders()
-        from .http_session import _response_headers
-
-        headers = _response_headers(header_items)
-        names = [k.lower() for k, _ in header_items]
-        lower = {k.lower(): v for k, v in header_items}
-        if 100 <= status < 200 or names.count("content-length") > 1 or names.count("transfer-encoding") > 1:
-            raise AsyncHttpFallback("ambiguous HTTP framing")
-        encoding = lower.get("transfer-encoding", "").strip().lower()
-        if encoding and (encoding != "chunked" or "content-length" in lower):
-            raise AsyncHttpFallback("unsupported transfer encoding")
-        response_body = bytearray()
-        truncated = False
-        if method == "HEAD" or status in {204, 304}:
-            pass
-        elif message.chunked:
-            trailer_size = 0
+                raw = await self._until(reader, b"\r\n\r\n", timeout, _HEADER_CAP, status_line=True)
+            except ForeignProtocolResponse as exc:
+                await self.close()
+                return HttpResponse(0, b"", {}, error=str(exc), foreign_protocol=exc.protocol)
+            header_bytes = len(raw)
             while True:
-                line = await self._until(reader, b"\n", timeout, 128)
-                if not line or len(line) > 128:
-                    raise AsyncHttpFallback("invalid chunk size")
-                size = int(line.split(b";", 1)[0].strip(), 16)
-                if size < 0:
-                    raise AsyncHttpFallback("negative chunk")
-                if size == 0:
-                    while True:
-                        line = await self._until(reader, b"\n", timeout, _HEADER_CAP)
-                        trailer_size += len(line)
-                        if trailer_size > _HEADER_CAP or not line:
-                            raise AsyncHttpFallback("invalid chunk trailers")
-                        if line in {b"\r\n", b"\n"}:
-                            break
+                try:
+                    raw_status = int(raw.split(b"\r\n", 1)[0].split()[1])
+                except (ValueError, IndexError) as exc:
+                    raise AsyncHttpFallback("invalid HTTP status") from exc
+                if raw_status != 100:
                     break
-                take = min(size, self.max_bytes + 1 - len(response_body))
-                response_body.extend(await self._read(reader, take, timeout))
-                if len(response_body) > self.max_bytes:
-                    truncated = True
-                    break
-                if await self._read(reader, 2, timeout) != b"\r\n":
-                    raise AsyncHttpFallback("invalid chunk ending")
-        elif message.length is not None:
-            length = message.length
-            if length < 0:
-                raise AsyncHttpFallback("negative content length")
-            response_body.extend(await self._read(reader, min(length, self.max_bytes + 1), timeout))
-            truncated = length > self.max_bytes
-        else:
-            response_body.extend(await self._read(reader, self.max_bytes + 1, timeout, exact=False))
-            truncated = len(response_body) > self.max_bytes
+                # Match HTTPResponse.begin's supported Continue semantics, while
+                # bounding the aggregate headers and retaining buffered final bytes.
+                if header_bytes >= _HEADER_CAP:
+                    raise AsyncHttpFallback("large interim HTTP headers")
+                raw = await self._until(reader, b"\r\n\r\n", timeout, _HEADER_CAP - header_bytes)
+                header_bytes += len(raw)
+            if 100 <= raw_status < 200:
+                raise AsyncHttpFallback("interim HTTP response")
+            message = http.client.HTTPResponse(cast(Any, _HeaderSocket(raw)))
+            message.begin()
+            self.last_reason = str(message.reason)
+            status = message.status
+            header_items = message.getheaders()
+            from .http_session import _response_headers
+
+            headers = _response_headers(header_items)
+            names = [k.lower() for k, _ in header_items]
+            lower = {k.lower(): v for k, v in header_items}
+            if 100 <= status < 200 or names.count("content-length") > 1 or names.count("transfer-encoding") > 1:
+                raise AsyncHttpFallback("ambiguous HTTP framing")
+            encoding = lower.get("transfer-encoding", "").strip().lower()
+            if encoding and (encoding != "chunked" or "content-length" in lower):
+                raise AsyncHttpFallback("unsupported transfer encoding")
+        with scan_span("body"):
+            response_body = bytearray()
+            truncated = False
+            if method == "HEAD" or status in {204, 304}:
+                pass
+            elif message.chunked:
+                trailer_size = 0
+                while True:
+                    line = await self._until(reader, b"\n", timeout, 128)
+                    if not line or len(line) > 128:
+                        raise AsyncHttpFallback("invalid chunk size")
+                    size = int(line.split(b";", 1)[0].strip(), 16)
+                    if size < 0:
+                        raise AsyncHttpFallback("negative chunk")
+                    if size == 0:
+                        while True:
+                            line = await self._until(reader, b"\n", timeout, _HEADER_CAP)
+                            trailer_size += len(line)
+                            if trailer_size > _HEADER_CAP or not line:
+                                raise AsyncHttpFallback("invalid chunk trailers")
+                            if line in {b"\r\n", b"\n"}:
+                                break
+                        break
+                    take = min(size, self.max_bytes + 1 - len(response_body))
+                    response_body.extend(await self._read(reader, take, timeout))
+                    if len(response_body) > self.max_bytes:
+                        truncated = True
+                        break
+                    if await self._read(reader, 2, timeout) != b"\r\n":
+                        raise AsyncHttpFallback("invalid chunk ending")
+            elif message.length is not None:
+                length = message.length
+                if length < 0:
+                    raise AsyncHttpFallback("negative content length")
+                response_body.extend(await self._read(reader, min(length, self.max_bytes + 1), timeout))
+                truncated = length > self.max_bytes
+            else:
+                response_body.extend(await self._read(reader, self.max_bytes + 1, timeout, exact=False))
+                truncated = len(response_body) > self.max_bytes
         if truncated or message.will_close:
             await self.close()
         response = HttpResponse(
@@ -435,6 +489,25 @@ class AsyncDetectionHttp:
     async def _open_address(
         self, address: str, port: int, tls: ssl.SSLContext | None, timeout: float, *, server_hostname: str
     ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        from .native_http_tls import NativeHttpIO, NativeHttpStream, supported_context
+
+        if tls is not None and supported_context(tls):
+            io = NativeHttpIO()
+            try:
+                io.check_supported()
+            except AsyncHttpFallback:
+                pass  # The existing asyncio transport supports other loops.
+            else:
+                self._raw_http_io = io
+                try:
+                    sock = await io.open((address, port), timeout)
+                    sock = await io.wrap(tls, sock, server_hostname=server_hostname)
+                    stream = NativeHttpStream(io, sock, graceful=True)
+                    return cast(asyncio.StreamReader, stream), cast(asyncio.StreamWriter, stream)
+                except BaseException:
+                    io.close()
+                    self._raw_http_io = None
+                    raise
         return await asyncio.wait_for(
             asyncio.open_connection(
                 address, port, ssl=tls, server_hostname=server_hostname if tls else None, limit=_HEADER_CAP + 4

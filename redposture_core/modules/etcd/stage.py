@@ -7,6 +7,7 @@ from typing import Any
 
 from ...audit_config import AuditConfig
 from ...console import Console
+from ...cve_collectors import collect_etcd_cves
 from ...stage_runtime import (
     AuditCommandPlan,
     AuditCredentialRun,
@@ -56,6 +57,7 @@ def build_etcd_spec(args: Any) -> ModuleAuditSpec:
         continue_after_credential_error=bool(getattr(args, "defcreds", False)),
         continue_after_credential_success=bool(getattr(args, "defcreds", False)),
         credential_attempt_detail_fields=("credential_capabilities", "provided_credentials_ok"),
+        cve_collect=collect_etcd_cves,
     )
 
     from .async_detect import bind

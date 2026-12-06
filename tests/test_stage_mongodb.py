@@ -959,6 +959,13 @@ def test_mongodb_cli_parses_tls_transport_and_proxy_fails_closed() -> None:
     assert console.errors and "does not support --proxy" in console.errors[0]
 
 
+def test_mongodb_spec_wires_read_only_cve_collector() -> None:
+    from redposture_core.cve_collectors import collect_mongodb_cves
+
+    spec = mongodb.build_mongodb_spec(SimpleNamespace(defcreds=False))
+    assert spec.cve_collect is collect_mongodb_cves
+
+
 def test_try_credentials_checks_every_candidate_and_keeps_first_success(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

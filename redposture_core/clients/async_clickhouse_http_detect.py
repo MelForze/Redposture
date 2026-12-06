@@ -7,6 +7,7 @@ adopts the same fully consumed socket for its existing downstream worker.
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import io
 import uuid
@@ -15,13 +16,28 @@ from dataclasses import dataclass
 from typing import Any, cast
 from urllib.parse import parse_qsl, urlsplit
 
+from ..detect_failures import note_detection_failure
 from ..http_headers import merge_custom_http_headers
 from .async_http_detect import AsyncHttpFallback
 from .async_retained_socket import RetainedSocketIO
+from .foreign_protocol import foreign_resp_line
 from .tls_cache import shared_client_ssl_context
 
 _BODY_CAP = 10 * 1024 * 1024
 _HEADER_CAP = 64 * 1024
+
+
+class _ForeignStatusLine(Exception):
+    def __init__(self, line: bytes) -> None:
+        self.line = line
+
+
+class ClickHouseHttpProtocolMismatch(ValueError):
+    """A complete foreign frame read after this exact target-bound SELECT."""
+
+    def __init__(self, line: bytes, evidence: dict[str, Any]) -> None:
+        super().__init__(f"{foreign_resp_line(line)} instead of HTTP status at {evidence['endpoint']}")
+        self.evidence = evidence
 
 
 class _NeedRequest(BaseException):
@@ -128,6 +144,7 @@ class NativeClickHouseHttp:
         self.buffer = bytearray()
         self.pool = _ReplayPool()
         self.client: Any = None
+        self.last_response_evidence: dict[str, Any] | None = None
         self.session_id = str(uuid.uuid4()) if common.get_setting("autogenerate_session_id") else None
 
     async def _drive(self, function: Any) -> Any:
@@ -142,6 +159,7 @@ class NativeClickHouseHttp:
                 except AsyncHttpFallback:
                     raise
                 except OSError as exc:
+                    note_detection_failure(exc, operation="clickhouse_http_exchange")
                     self._discard_socket()
                     # urllib3 distinguishes connect/read/status retry budgets.
                     # Let its original transport classify and retry ambiguous
@@ -186,6 +204,11 @@ class NativeClickHouseHttp:
                 server_host_name=self.tls.server_name or self.host,
             )
         kwargs = {key: value for key, value in kwargs.items() if value is not None}
+        from .clickhouse_timeout_compat import create_http_client_precise_timeouts, needs_precise_http_timeout
+
+        if needs_precise_http_timeout(kwargs):
+            self.client = await self._drive(lambda: create_http_client_precise_timeouts(kwargs))
+            return self.client
         try:
             self.client = await self._drive(lambda: create_client(**kwargs))
         except TypeError as exc:
@@ -206,8 +229,14 @@ class NativeClickHouseHttp:
             return await self._drive(lambda: self.client.query(sql).result_rows)
         return await self._drive(lambda: self.client.query(sql))
 
-    async def _until(self, separator: bytes, limit: int) -> bytes:
+    async def _until(self, separator: bytes, limit: int, *, status_line: bool = False) -> bytes:
         while True:
+            if status_line:
+                line_end = self.buffer.find(b"\r\n")
+                if 0 <= line_end <= 4096:
+                    line = bytes(self.buffer[: line_end + 2])
+                    if foreign_resp_line(line):
+                        raise _ForeignStatusLine(line)
             index = self.buffer.find(separator)
             if index >= 0:
                 end = index + len(separator)
@@ -233,6 +262,9 @@ class NativeClickHouseHttp:
         return result
 
     async def _exchange(self, request: _NeedRequest) -> _Response:
+        # A previous completed response cannot explain a later connection or
+        # read failure. Only the current exchange may attach HTTP evidence.
+        self.last_response_evidence = None
         parsed = urlsplit(request.url)
         if (
             parsed.hostname != self.host
@@ -281,12 +313,34 @@ class NativeClickHouseHttp:
         path = parsed.path or "/"
         if parsed.query:
             path += "?" + parsed.query
+        endpoint = f"{parsed.scheme}://{parsed.netloc}{parsed.path or '/'}"
+        request_evidence: dict[str, Any] = {
+            "endpoint": endpoint,
+            "request_method": request.method,
+            "probe_sql": query,
+        }
         header_text = "".join(f"{key}: {value}\r\n" for key, value in headers.items())
         wire = f"{request.method} {path} HTTP/1.1\r\n{header_text}\r\n".encode("latin-1") + body
         await self.io.sendall(self.socket, wire)
         raw_headers = bytearray()
         while True:
-            part = await self._until(b"\r\n\r\n", _HEADER_CAP)
+            try:
+                part = await self._until(b"\r\n\r\n", _HEADER_CAP, status_line=True)
+            except _ForeignStatusLine as exc:
+                # The origin, method and SELECT were validated above. This
+                # proof is not derived from a driver exception or a proxy's
+                # CONNECT response; this reader never opens proxy transports.
+                evidence = {
+                    **request_evidence,
+                    "response_complete": True,
+                    "foreign_protocol": foreign_resp_line(exc.line),
+                    # RESP errors can echo request arguments. Keep verifiable raw
+                    # frame identity without copying reflected secrets to reports.
+                    "status_line_bytes": len(exc.line),
+                    "status_line_sha256": hashlib.sha256(exc.line).hexdigest(),
+                }
+                self._discard_socket()
+                raise ClickHouseHttpProtocolMismatch(exc.line, evidence) from exc
             raw_headers.extend(part)
             if len(raw_headers) > _HEADER_CAP:
                 raise AsyncHttpFallback("large ClickHouse HTTP response headers")
@@ -296,6 +350,7 @@ class NativeClickHouseHttp:
         try:
             response.begin()
         except http.client.HTTPException as exc:
+            note_detection_failure(exc, operation="clickhouse_http_framing")
             raise AsyncHttpFallback("unsupported ClickHouse HTTP response framing") from exc
         if response.status in {301, 302, 303, 307, 308}:
             raise AsyncHttpFallback("ClickHouse HTTP redirect requires original pool policy")
@@ -338,6 +393,13 @@ class NativeClickHouseHttp:
             payload = bytes(content)
         if self.buffer:
             raise AsyncHttpFallback("unsolicited ClickHouse HTTP response bytes")
+        self.last_response_evidence = {
+            **request_evidence,
+            "response_complete": True,
+            "http_status": response.status,
+            "response_bytes": len(payload),
+            "response_sha256": hashlib.sha256(payload).hexdigest(),
+        }
         result = _Response(response.status, list(response.getheaders()), payload, response.reason)
         if response.will_close:
             self._discard_socket()

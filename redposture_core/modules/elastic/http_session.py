@@ -16,6 +16,7 @@ import urllib.parse
 from collections.abc import Mapping
 from types import TracebackType
 
+from ...clients.foreign_protocol import TargetTlsForeignResponse, exception_protocol_evidence
 from ...clients.http_api import (
     HttpResponse,
     decode_http_content,
@@ -25,6 +26,7 @@ from ...clients.http_api import (
 )
 from ...clients.http_redirects import follow_redirects, http_origin
 from ...clients.http_session import HttpSessionPool
+from ...clients.http_tls import https_connection
 from ...clients.tls_cache import shared_client_ssl_context
 from ...http_headers import merge_custom_http_headers
 
@@ -161,7 +163,7 @@ class ElasticHttpSession:
                     insecure=self._insecure,
                     ca_file=self._ca_file,
                 )
-            return http.client.HTTPSConnection(
+            return https_connection(
                 self._connect_host,
                 self._connect_port,
                 timeout=self.timeout,
@@ -255,7 +257,15 @@ class ElasticHttpSession:
         except Exception as exc:
             self._close_connection_unchecked()
             return (
-                HttpResponse(status=0, body=b"", headers={}, error=normalize_http_error(exc)),
+                HttpResponse(
+                    status=0,
+                    body=b"",
+                    headers={},
+                    error=normalize_http_error(exc),
+                    foreign_protocol=exception_protocol_evidence(exc)
+                    if isinstance(exc, TargetTlsForeignResponse)
+                    else None,
+                ),
                 exc,
                 reused,
             )

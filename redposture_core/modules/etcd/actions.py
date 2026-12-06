@@ -93,6 +93,7 @@ class _EtcdHttpLifecycle:
     host: str | None = None
     port: int | None = None
     origin_resolved: bool = False
+    auth_status_enabled: bool | None = None
 
     def close(self) -> None:
         self.pool.close()
@@ -1612,6 +1613,9 @@ def _detect_audit_etcd_host_steps(
                 auth_json = _load_json(auth_body)
                 if auth_status == 200 and isinstance(auth_json, dict) and isinstance(auth_json.get("enabled"), bool):
                     v3_auth_required = bool(auth_json.get("enabled"))
+                    lifecycle = getattr(_ETCD_HTTP_LOCAL, "state", None)
+                    if isinstance(lifecycle, _EtcdHttpLifecycle):
+                        lifecycle.auth_status_enabled = v3_auth_required
                 elif auth_status in (401, 403) or _body_indicates_auth_required(auth_body):
                     v3_auth_required = True
 

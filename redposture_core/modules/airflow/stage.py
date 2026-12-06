@@ -8,6 +8,7 @@ from typing import Any
 from ...audit_config import AuditConfig
 from ...audit_models import AuditRecord
 from ...console import Console
+from ...cve_collectors import collect_airflow_cves
 from ...detection_io import with_async_io_detection
 from ...stage_runtime import (
     AuditCommandPlan,
@@ -102,6 +103,7 @@ def build_airflow_spec(args: Any) -> ModuleAuditSpec:
             "request_capabilities",
             "credential_verification_reason",
         ),
+        cve_collect=collect_airflow_cves,
     )
 
     return with_async_io_detection(spec, actions, root_name="detect_record", options=None, api_prefixes=())

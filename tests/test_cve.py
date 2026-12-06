@@ -31,7 +31,7 @@ from redposture_core.stage_runtime import AuditCommandPlan, AuditCommandRunner, 
 
 def test_bundled_catalog_is_valid_and_policy_constrained() -> None:
     catalog = load_catalog()
-    assert catalog.version == "2026-10-21"
+    assert catalog.version == "2026-12-03"
     assert catalog.entries
     keys: set[tuple[str, str]] = set()
     for entry in catalog.entries:
@@ -70,7 +70,7 @@ def test_bundled_catalog_is_valid_and_policy_constrained() -> None:
 
 def test_bundled_catalog_has_reviewed_coverage_per_product() -> None:
     counts = Counter(entry["product"] for entry in load_catalog().entries)
-    assert len(load_catalog().entries) == 218
+    assert len(load_catalog().entries) == 226
     assert counts == {
         "apache_airflow": 11,
         "apache_spark": 1,
@@ -100,18 +100,26 @@ def test_bundled_catalog_has_reviewed_coverage_per_product() -> None:
         "minio": 5,
         "mongodb": 8,
         "nexus_repository": 11,
+        "netbox": 1,
         "opensearch": 1,
         "oracle_database": 2,
         "pgadmin": 1,
         "postgresql": 23,
         "proxmox_ve": 1,
         "qdrant": 5,
+        "zabbix": 1,
+        "veeam": 1,
+        "splunk": 1,
+        "graylog": 1,
+        "fleetdm": 1,
         "rabbitmq": 4,
         "redis": 23,
         "valkey": 3,
+        "wazuh_manager": 1,
+        "wazuh_dashboard": 1,
     }
     assert Counter(entry["impact"] for entry in load_catalog().entries)["ssrf"] == 32
-    assert Counter(entry["privileges_required"] for entry in load_catalog().entries) == {"N": 98, "L": 118, "H": 2}
+    assert Counter(entry["privileges_required"] for entry in load_catalog().entries) == {"N": 102, "L": 122, "H": 2}
 
 
 @pytest.mark.parametrize(
@@ -298,6 +306,681 @@ def test_unknown_unsupported_and_unconfirmed_are_not_guessed() -> None:
 
 
 @pytest.mark.parametrize(
+    ("condition_value", "expected_status"),
+    [(None, "unknown"), (True, "met"), (False, "not_met")],
+)
+def test_airflow_example_dag_applicability_requires_exact_target_bound_evidence(
+    condition_value: bool | None, expected_status: str
+) -> None:
+    condition_id = "airflow.cve_2024_45498_example_dag_present"
+    payload: dict[str, object] = {
+        "host": "qa.invalid",
+        "port": 8080,
+        "version": "2.10.0",
+        "auth_required": False,
+    }
+    if condition_value is not None:
+        payload["cve_condition_observations"] = {
+            condition_id: {
+                "value": condition_value,
+                "source": "/api/v1/dags/read_dataset_event_from_classic",
+                "module": "airflow",
+                "host": "qa.invalid",
+                "port": 8080,
+                "scope": "confirmed_anonymous_api_access",
+            }
+        }
+
+    result = enumerate_record("airflow", payload, catalog=load_catalog(), confirmed=True)
+    assessment = next(item for item in result["assessments"] if item["id"] == "CVE-2024-45498")
+    requirement = next(item for item in assessment["applicability"]["requirements"] if item["id"] == condition_id)
+    assert requirement["status"] == expected_status
+
+    if condition_value is True:
+        payload["cve_condition_observations"] = {
+            condition_id: {
+                "value": True,
+                "source": "/api/v1/dags/read_dataset_event_from_classic",
+                "module": "airflow",
+                "host": "other.invalid",
+                "port": 8080,
+                "scope": "confirmed_anonymous_api_access",
+            }
+        }
+        result = enumerate_record("airflow", payload, catalog=load_catalog(), confirmed=True)
+        assessment = next(item for item in result["assessments"] if item["id"] == "CVE-2024-45498")
+        requirement = next(item for item in assessment["applicability"]["requirements"] if item["id"] == condition_id)
+        assert requirement["status"] == "unknown"
+
+
+def test_airflow_cve_2022_24288_example_dag_evidence_satisfies_only_its_condition() -> None:
+    payload: dict[str, object] = {
+        "host": "qa.invalid",
+        "port": 8080,
+        "version": "2.2.3",
+        "auth_required": False,
+        "cve_condition_observations": {
+            "airflow.example_dags_present": {
+                "value": True,
+                "source": "/api/v1/dags/example_passing_params_via_test_command",
+                "module": "airflow",
+                "host": "qa.invalid",
+                "port": 8080,
+                "scope": "confirmed_anonymous_api_access",
+            }
+        },
+    }
+
+    result = enumerate_record("airflow", payload, catalog=load_catalog(), confirmed=True)
+    assessment = next(item for item in result["assessments"] if item["id"] == "CVE-2022-24288")
+    requirement = next(
+        item for item in assessment["applicability"]["requirements"] if item["id"] == "airflow.example_dags_present"
+    )
+    assert requirement["status"] == "met"
+    # DAG presence alone does not establish the vulnerable caller's access or
+    # prove that command execution works.
+    assert assessment["applicability"]["status"] == "unknown"
+    assert assessment["applicability"]["vulnerability_confirmed"] is False
+
+
+@pytest.mark.parametrize(
+    ("feature_enabled", "user_sync_enabled", "expected_status"),
+    [
+        (True, True, "conditions_met"),
+        (False, True, "not_applicable"),
+        (True, False, "not_applicable"),
+        (None, True, "unknown"),
+    ],
+)
+def test_grafana_enterprise_scim_cve_requires_feature_and_user_sync(
+    feature_enabled: bool | None,
+    user_sync_enabled: bool | None,
+    expected_status: str,
+) -> None:
+    observations: dict[str, dict[str, object]] = {}
+    for condition_id, value, source in (
+        ("grafana.scim_feature_enabled", feature_enabled, "feature_toggles.enableSCIM"),
+        ("grafana.scim_user_sync_enabled", user_sync_enabled, "auth.scim.user_sync_enabled"),
+    ):
+        if value is not None:
+            observations[condition_id] = {
+                "value": value,
+                "source": f"GET /api/admin/settings {source}",
+                "module": "grafana",
+                "host": "grafana.qa.invalid",
+                "port": 3000,
+                "scope": "selected_server",
+            }
+    payload: dict[str, object] = {
+        "host": "grafana.qa.invalid",
+        "port": 3000,
+        "server_version": "12.0.0",
+        "edition": "enterprise",
+        "auth_required": False,
+        "cve_condition_observations": observations,
+    }
+    result = enumerate_record("grafana", payload, catalog=load_catalog(), confirmed=True)
+    assessment = next(item for item in result["assessments"] if item["id"] == "CVE-2025-41115")
+    assert assessment["applicability"]["status"] == expected_status
+    assert assessment["applicability"]["vulnerability_confirmed"] is False
+
+
+def test_grafana_dashboard_api_discovery_is_target_bound_applicability_only():
+    payload: dict[str, object] = {
+        "host": "grafana.qa.invalid",
+        "port": 3000,
+        "server_version": "11.6.0",
+        "edition": "oss",
+        "auth_required": True,
+        "cve_condition_observations": {
+            "grafana.dashboard_api_enabled": {
+                "value": True,
+                "source": "/apis/dashboard.grafana.app/v0alpha1/ APIResourceList",
+                "module": "grafana",
+                "host": "grafana.qa.invalid",
+                "port": 3000,
+                "scope": "selected_endpoint",
+            }
+        },
+    }
+    result = enumerate_record("grafana", payload, catalog=load_catalog(), confirmed=True, credentials_provided=True)
+    assessment = next(row for row in result["assessments"] if row["id"] == "CVE-2025-3260")
+    requirement = next(
+        row for row in assessment["applicability"]["requirements"] if row["id"] == "grafana.dashboard_api_enabled"
+    )
+    assert assessment["assessment"] == "version_candidate"
+    assert requirement["status"] == "met"
+    assert assessment["applicability"]["status"] == "conditions_met"
+    assert assessment["applicability"]["vulnerability_confirmed"] is False
+    assert assessment["verification"]["status"] == "not_checked"
+
+
+def test_grafana_external_auth_identity_is_applicability_only():
+    payload: dict[str, object] = {
+        "host": "grafana.qa.invalid",
+        "port": 3000,
+        "server_version": "5.2.2",
+        "edition": "oss",
+        "auth_required": True,
+        "cve_condition_observations": {
+            "grafana.ldap_or_oauth_identity_present": {
+                "value": True,
+                "source": "GET /api/users?perpage=1000&page=1 authLabels",
+                "module": "grafana",
+                "host": "grafana.qa.invalid",
+                "port": 3000,
+                "scope": "selected_server",
+            }
+        },
+    }
+    result = enumerate_record("grafana", payload, catalog=load_catalog(), confirmed=True, credentials_provided=True)
+    assessment = next(row for row in result["assessments"] if row["id"] == "CVE-2018-15727")
+    requirement = next(
+        row
+        for row in assessment["applicability"]["requirements"]
+        if row["id"] == "grafana.ldap_or_oauth_identity_present"
+    )
+    assert assessment["assessment"] == "version_candidate"
+    assert requirement["status"] == "met"
+    assert assessment["applicability"]["status"] == "conditions_met"
+    assert assessment["applicability"]["vulnerability_confirmed"] is False
+    assert assessment["verification"]["status"] == "not_checked"
+
+
+@pytest.mark.parametrize(
+    ("condition_value", "observed_host", "expected_status"),
+    [
+        (True, "qa.invalid", "met"),
+        (False, "qa.invalid", "not_met"),
+        (True, "other.invalid", "unknown"),
+    ],
+)
+def test_opensearch_idp_role_claim_condition_requires_target_bound_config_evidence(
+    condition_value, observed_host, expected_status
+):
+    payload: dict[str, object] = {
+        "host": "qa.invalid",
+        "port": 9200,
+        "server_version": "2.4.1",
+        "vendor": "opensearch",
+        "auth_required": True,
+        "provided_credentials_ok": True,
+        "cve_condition_observations": {
+            "opensearch.idp_role_claim_extraction_enabled": {
+                "value": condition_value,
+                "source": "GET /_plugins/_security/api/securityconfig.config.dynamic.authc",
+                "module": "elastic",
+                "host": observed_host,
+                "port": 9200,
+                "scope": "selected_opensearch_cluster",
+            }
+        },
+    }
+    result = enumerate_record("elastic", payload, catalog=load_catalog(), confirmed=True)
+    finding = next(row for row in result["assessments"] if row["id"] == "CVE-2023-23612")
+    requirement = next(
+        row
+        for row in finding["applicability"]["requirements"]
+        if row["id"] == "opensearch.idp_role_claim_extraction_enabled"
+    )
+    assert requirement["status"] == expected_status
+    assert finding["applicability"]["vulnerability_confirmed"] is False
+    remaining = [
+        row
+        for row in finding["applicability"]["requirements"]
+        if row["id"]
+        in {
+            "opensearch.idp_allows_whitespace_in_role_names",
+            "opensearch.trimmed_role_collision_or_creation_available",
+        }
+    ]
+    assert [row["status"] for row in remaining] == ["unknown", "unknown"]
+    assert finding["applicability"]["status"] == ("not_applicable" if expected_status == "not_met" else "unknown")
+
+
+def test_nexus_affected_repository_inventory_is_applicability_only():
+    payload: dict[str, object] = {
+        "host": "nexus.qa.invalid",
+        "port": 8081,
+        "is_nexus": True,
+        "is_registry": True,
+        "nexus_info": {"version": "3.90.0"},
+        "auth_required": True,
+        "cve_condition_observations": {
+            "nexus.affected_hosted_repository_present": {
+                "value": True,
+                "source": "GET /service/rest/v1/repositories (browse-visible repository catalogue)",
+                "module": "nexus",
+                "host": "nexus.qa.invalid",
+                "port": 8081,
+                "scope": "request_context_visible_repository_inventory",
+            },
+            "nexus_repository_read_permission": {
+                "value": True,
+                "source": "GET /service/rest/v1/repositories (browse-visible repository catalogue)",
+                "module": "nexus",
+                "host": "nexus.qa.invalid",
+                "port": 8081,
+                "scope": "request_context_visible_repository_inventory",
+            },
+        },
+    }
+
+    result = enumerate_record("nexus", payload, catalog=load_catalog(), confirmed=True, credentials_provided=True)
+    assessment = next(row for row in result["assessments"] if row["id"] == "CVE-2026-14504")
+    requirement = next(
+        row
+        for row in assessment["applicability"]["requirements"]
+        if row["id"] == "nexus.affected_hosted_repository_present"
+    )
+    assert assessment["assessment"] == "version_candidate"
+    assert requirement["status"] == "met"
+    assert assessment["applicability"]["status"] == "conditions_met"
+    assert assessment["applicability"]["vulnerability_confirmed"] is False
+    assert assessment["verification"]["status"] == "not_checked"
+
+
+@pytest.mark.parametrize(
+    ("condition_value", "expected_status"),
+    [(None, "unknown"), (True, "met"), (False, "not_met")],
+)
+def test_consul_redirect_applicability_requires_target_bound_check_evidence(
+    condition_value: bool | None, expected_status: str
+) -> None:
+    condition_id = "consul.http_health_check_redirects_enabled"
+    payload: dict[str, object] = {"host": "qa.invalid", "port": 8500, "version": "1.11.4"}
+    if condition_value is not None:
+        payload["cve_condition_observations"] = {
+            condition_id: {
+                "value": condition_value,
+                "source": "GET /v1/agent/checks HTTP check definitions",
+                "module": "consul",
+                "host": "qa.invalid",
+                "port": 8500,
+                "scope": "selected_local_agent",
+            }
+        }
+    result = enumerate_record("consul", payload, catalog=load_catalog(), confirmed=True)
+    assessment = next(item for item in result["assessments"] if item["id"] == "CVE-2022-29153")
+    requirement = next(item for item in assessment["applicability"]["requirements"] if item["id"] == condition_id)
+    assert requirement["status"] == expected_status
+
+    if condition_value is True:
+        payload["cve_condition_observations"] = {
+            condition_id: {
+                "value": True,
+                "source": "GET /v1/agent/checks HTTP check definitions",
+                "module": "consul",
+                "host": "other.invalid",
+                "port": 8500,
+                "scope": "selected_local_agent",
+            }
+        }
+        result = enumerate_record("consul", payload, catalog=load_catalog(), confirmed=True)
+        assessment = next(item for item in result["assessments"] if item["id"] == "CVE-2022-29153")
+        requirement = next(item for item in assessment["applicability"]["requirements"] if item["id"] == condition_id)
+        assert requirement["status"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("observations", "expected"),
+    [
+        (
+            {},
+            {
+                "elasticsearch.custom_inference_configured": "unknown",
+                "elasticsearch.custom_inference_secret_configured": "unknown",
+                "elasticsearch.inference_execution_allowed": "unknown",
+            },
+        ),
+        (
+            {
+                "elasticsearch.custom_inference_configured": True,
+                "elasticsearch.custom_inference_secret_configured": True,
+                "elasticsearch.inference_execution_allowed": True,
+            },
+            {
+                "elasticsearch.custom_inference_configured": "met",
+                "elasticsearch.custom_inference_secret_configured": "met",
+                "elasticsearch.inference_execution_allowed": "met",
+            },
+        ),
+        (
+            {
+                "elasticsearch.custom_inference_configured": True,
+                "elasticsearch.custom_inference_secret_configured": False,
+                "elasticsearch.inference_execution_allowed": True,
+            },
+            {
+                "elasticsearch.custom_inference_configured": "met",
+                "elasticsearch.custom_inference_secret_configured": "not_met",
+                "elasticsearch.inference_execution_allowed": "met",
+            },
+        ),
+    ],
+)
+def test_elasticsearch_custom_inference_cve_requires_all_target_bound_facts(observations, expected) -> None:
+    payload: dict[str, object] = {
+        "host": "es.qa.invalid",
+        "port": 9200,
+        "vendor": "elasticsearch",
+        "server_version": "8.19.18",
+        "auth_required": True,
+    }
+    sources = {
+        "elasticsearch.custom_inference_configured": "/_inference.endpoints[].service",
+        "elasticsearch.custom_inference_secret_configured": "/_inference.endpoints[].service_settings.secret_parameters",
+        "elasticsearch.inference_execution_allowed": "/_security/user/_privileges.cluster",
+    }
+    if observations:
+        payload["cve_condition_observations"] = {
+            condition_id: {
+                "value": value,
+                "source": sources[condition_id],
+                "module": "elastic",
+                "host": "es.qa.invalid",
+                "port": 9200,
+                "scope": "selected_identity" if condition_id.endswith("execution_allowed") else "selected_cluster",
+            }
+            for condition_id, value in observations.items()
+        }
+    result = enumerate_record(
+        "elastic",
+        payload,
+        catalog=load_catalog(),
+        confirmed=True,
+        credentials_provided=True,
+    )
+    assessment = next(item for item in result["assessments"] if item["id"] == "CVE-2026-78607")
+    requirement_statuses = {
+        requirement["id"]: requirement["status"]
+        for requirement in assessment["applicability"]["requirements"]
+        if requirement["id"].startswith("elasticsearch.")
+    }
+    assert requirement_statuses == expected
+    if all(status == "met" for status in expected.values()):
+        assert assessment["applicability"]["status"] == "conditions_met"
+    else:
+        assert (
+            assessment["applicability"]["status"] == "unknown"
+            if "unknown" in expected.values()
+            else (assessment["applicability"]["status"] == "not_applicable")
+        )
+
+
+@pytest.mark.parametrize(
+    ("cve_id", "condition_id", "version", "condition_value", "expected_status"),
+    [
+        ("CVE-2023-44981", "zookeeper.quorum_sasl_enabled", "3.8.1", True, "met"),
+        ("CVE-2023-44981", "zookeeper.quorum_sasl_enabled", "3.8.1", False, "not_met"),
+        ("CVE-2018-8012", "zookeeper.quorum_configuration_present", "3.4.9", True, "met"),
+        ("CVE-2018-8012", "zookeeper.quorum_configuration_present", "3.4.9", False, "not_met"),
+    ],
+)
+def test_zookeeper_quorum_applicability_requires_target_bound_conf_evidence(
+    cve_id: str, condition_id: str, version: str, condition_value: bool, expected_status: str
+) -> None:
+    payload = {
+        "host": "zk.qa.invalid",
+        "port": 2181,
+        "version": version,
+        "cve_condition_observations": {
+            condition_id: {
+                "value": condition_value,
+                "source": "ZooKeeper 4LW conf",
+                "module": "zookeeper",
+                "host": "zk.qa.invalid",
+                "port": 2181,
+                "scope": "selected_server",
+            }
+        },
+    }
+    result = enumerate_record("zookeeper", payload, catalog=load_catalog(), confirmed=True)
+    assessment = next(item for item in result["assessments"] if item["id"] == cve_id)
+    requirement = next(item for item in assessment["applicability"]["requirements"] if item["id"] == condition_id)
+    assert requirement["status"] == expected_status
+
+    payload["cve_condition_observations"] = {
+        condition_id: {
+            "value": condition_value,
+            "source": "ZooKeeper 4LW conf",
+            "module": "zookeeper",
+            "host": "another.invalid",
+            "port": 2181,
+            "scope": "selected_server",
+        }
+    }
+    result = enumerate_record("zookeeper", payload, catalog=load_catalog(), confirmed=True)
+    assessment = next(item for item in result["assessments"] if item["id"] == cve_id)
+    requirement = next(item for item in assessment["applicability"]["requirements"] if item["id"] == condition_id)
+    assert requirement["status"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("cve_id", "condition_id", "version"),
+    [
+        ("CVE-2026-11933", "mongodb.server_side_javascript_enabled", "8.3.3"),
+        ("CVE-2026-82067", "mongodb.authorization_disabled_by_config", "7.0.40"),
+        ("CVE-2026-82070", "mongodb.monitoring_privilege", "7.0.39"),
+        ("CVE-2026-82071", "mongodb.collection_write_privilege", "8.3.8"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("condition_value", "expected_status"),
+    [(None, "unknown"), (True, "met"), (False, "not_met")],
+)
+def test_mongodb_applicability_requires_target_bound_config_or_privilege_evidence(
+    cve_id: str,
+    condition_id: str,
+    version: str,
+    condition_value: bool | None,
+    expected_status: str,
+) -> None:
+    payload: dict[str, object] = {"host": "mongo.qa.invalid", "port": 27017, "version": version}
+    if condition_value is not None:
+        payload["cve_condition_observations"] = {
+            condition_id: {
+                "value": condition_value,
+                "source": "MongoDB read-only command",
+                "module": "mongodb",
+                "host": "mongo.qa.invalid",
+                "port": 27017,
+                "scope": "selected_server_or_identity",
+            }
+        }
+    result = enumerate_record("mongodb", payload, catalog=load_catalog(), confirmed=True, credentials_provided=True)
+    assessment = next(item for item in result["assessments"] if item["id"] == cve_id)
+    requirement = next(item for item in assessment["applicability"]["requirements"] if item["id"] == condition_id)
+    assert requirement["status"] == expected_status
+
+    if condition_value is True:
+        payload["cve_condition_observations"] = {
+            condition_id: {
+                "value": True,
+                "source": "MongoDB read-only command",
+                "module": "mongodb",
+                "host": "other.mongo.invalid",
+                "port": 27017,
+                "scope": "selected_server_or_identity",
+            }
+        }
+        result = enumerate_record("mongodb", payload, catalog=load_catalog(), confirmed=True, credentials_provided=True)
+        assessment = next(item for item in result["assessments"] if item["id"] == cve_id)
+        requirement = next(item for item in assessment["applicability"]["requirements"] if item["id"] == condition_id)
+        assert requirement["status"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("condition_value", "expected_status"),
+    [(None, "unknown"), (True, "met"), (False, "not_met")],
+)
+def test_gitlab_duo_applicability_uses_only_target_bound_instance_setting(
+    condition_value: bool | None, expected_status: str
+) -> None:
+    condition_id = "gitlab.duo_agent_platform_enabled"
+    payload: dict[str, object] = {
+        "host": "qa.invalid",
+        "port": 443,
+        "version": "18.10.5",
+        "auth_required": False,
+    }
+    if condition_value is not None:
+        payload["cve_condition_observations"] = {
+            condition_id: {
+                "value": condition_value,
+                "source": "/api/v4/application/settings.duo_agent_platform_enabled",
+                "module": "gitlab",
+                "host": "qa.invalid",
+                "port": 443,
+                "scope": "instance_application_settings",
+            }
+        }
+
+    result = enumerate_record("gitlab", payload, catalog=load_catalog(), confirmed=True)
+    assessment = next(item for item in result["assessments"] if item["id"] == "CVE-2026-75871")
+    requirement = next(item for item in assessment["applicability"]["requirements"] if item["id"] == condition_id)
+    assert requirement["status"] == expected_status
+    user_access = next(
+        item
+        for item in assessment["applicability"]["requirements"]
+        if item["id"] == "gitlab.duo_agent_platform_available"
+    )
+    assert user_access["status"] == "unknown"
+    if condition_value is True:
+        assert assessment["applicability"]["status"] == "unknown"
+    elif condition_value is False:
+        assert assessment["applicability"]["status"] == "not_applicable"
+
+    if condition_value is True:
+        payload["cve_condition_observations"] = {
+            condition_id: {
+                "value": True,
+                "source": "/api/v4/application/settings.duo_agent_platform_enabled",
+                "module": "gitlab",
+                "host": "another.invalid",
+                "port": 443,
+                "scope": "instance_application_settings",
+            }
+        }
+        result = enumerate_record("gitlab", payload, catalog=load_catalog(), confirmed=True)
+        assessment = next(item for item in result["assessments"] if item["id"] == "CVE-2026-75871")
+        requirement = next(item for item in assessment["applicability"]["requirements"] if item["id"] == condition_id)
+        assert requirement["status"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("condition_value", "observation_host", "expected_status"),
+    [
+        (None, "qa.invalid", "unknown"),
+        (True, "qa.invalid", "met"),
+        (False, "qa.invalid", "not_met"),
+        (True, "another.invalid", "unknown"),
+    ],
+)
+def test_gitlab_premium_subscription_uses_target_bound_license_fact(
+    condition_value: bool | None, observation_host: str, expected_status: str
+) -> None:
+    payload: dict[str, object] = {
+        "host": "qa.invalid",
+        "port": 443,
+        "version": "14.8.6",
+        "auth_required": False,
+    }
+    if condition_value is not None:
+        payload["cve_condition_observations"] = {
+            "gitlab.premium_subscription": {
+                "value": condition_value,
+                "source": "/api/v4/license.plan",
+                "module": "gitlab",
+                "host": observation_host,
+                "port": 443,
+                "scope": "instance_license",
+            }
+        }
+
+    result = enumerate_record("gitlab", payload, catalog=load_catalog(), confirmed=True)
+    assessment = next(item for item in result["assessments"] if item["id"] == "CVE-2022-1680")
+    requirement = next(
+        item for item in assessment["applicability"]["requirements"] if item["id"] == "gitlab.premium_subscription"
+    )
+    assert requirement["status"] == expected_status
+
+
+@pytest.mark.parametrize(
+    ("condition_value", "observation_host", "expected_status"),
+    [
+        (None, "qa.invalid", "unknown"),
+        (True, "qa.invalid", "met"),
+        (True, "another.invalid", "unknown"),
+    ],
+)
+def test_gitlab_mirror_permission_uses_target_bound_positive_only_fact(
+    condition_value: bool | None, observation_host: str, expected_status: str
+) -> None:
+    condition_id = "gitlab.project_maintainers_can_configure_mirroring"
+    payload: dict[str, object] = {
+        "host": "qa.invalid",
+        "port": 443,
+        "version": "13.1.9",
+        "auth_required": False,
+    }
+    if condition_value is not None:
+        payload["cve_condition_observations"] = {
+            condition_id: {
+                "value": condition_value,
+                "source": "/api/v4/application/settings.mirror_available",
+                "module": "gitlab",
+                "host": observation_host,
+                "port": 443,
+                "scope": "instance_application_settings",
+            }
+        }
+
+    result = enumerate_record("gitlab", payload, catalog=load_catalog(), confirmed=True)
+    assessment = next(item for item in result["assessments"] if item["id"] == "CVE-2020-13309")
+    requirement = next(item for item in assessment["applicability"]["requirements"] if item["id"] == condition_id)
+    assert requirement["status"] == expected_status
+    assert assessment["applicability"]["vulnerability_confirmed"] is False
+
+
+@pytest.mark.parametrize(
+    ("condition_value", "observation_host", "expected_status"),
+    [
+        (None, "qa.invalid", "unknown"),
+        (True, "qa.invalid", "met"),
+        (True, "another.invalid", "unknown"),
+    ],
+)
+def test_jenkins_cli_endpoint_uses_target_bound_positive_only_fact(
+    condition_value: bool | None, observation_host: str, expected_status: str
+) -> None:
+    condition_id = "jenkins.cli_endpoint_available"
+    payload: dict[str, object] = {
+        "host": "qa.invalid",
+        "port": 8080,
+        "version": "2.441",
+        "auth_required": False,
+    }
+    if condition_value is not None:
+        payload["cve_condition_observations"] = {
+            condition_id: {
+                "value": condition_value,
+                "source": "GET /cli (Jenkins CLI page)",
+                "module": "jenkins",
+                "host": observation_host,
+                "port": 8080,
+                "scope": "selected_jenkins_controller",
+            }
+        }
+
+    result = enumerate_record("jenkins", payload, catalog=load_catalog(), confirmed=True)
+    assessment = next(item for item in result["assessments"] if item["id"] == "CVE-2024-23897")
+    requirement = next(item for item in assessment["applicability"]["requirements"] if item["id"] == condition_id)
+    assert requirement["status"] == expected_status
+    assert assessment["applicability"]["vulnerability_confirmed"] is False
+
+
+@pytest.mark.parametrize(
     ("module", "payload", "expected"),
     [
         ("clickhouse", {"server_version": None}, {"CVE-2024-6873"}),
@@ -401,6 +1084,135 @@ def test_unknown_version_low_privilege_requires_access_and_keeps_products_separa
     )
     assert all(item["access_basis"] == "provided_credentials" for item in with_credentials["findings"])
     assert all(item["access_basis"] == "anonymous_access" for item in anonymous["findings"])
+
+
+@pytest.mark.parametrize(("value", "expected_status"), [(True, "met"), (False, "not_met")])
+def test_valkey_lua_cve_uses_target_bound_acl_dryrun_evidence(value: bool, expected_status: str) -> None:
+    payload = {
+        "host": "qa.invalid",
+        "port": 6379,
+        "implementation": "valkey",
+        "server_version": "7.2.10",
+        "auth_required": True,
+        "cve_condition_observations": {
+            "valkey.lua_script_command_allowed": {
+                "value": value,
+                "source": "ACL DRYRUN EVAL/EVALSHA",
+                "module": "redis",
+                "implementation": "valkey",
+                "host": "qa.invalid",
+                "port": 6379,
+                "scope": "selected_identity",
+            }
+        },
+    }
+
+    result = enumerate_record(
+        "redis",
+        payload,
+        catalog=load_catalog(),
+        confirmed=True,
+        credentials_provided=True,
+    )
+
+    matches = [item for item in result["findings"] if item["id"] == "CVE-2025-49844"]
+    if expected_status == "not_met":
+        assert matches == []
+        return
+    finding = matches[0]
+    requirement = next(
+        item for item in finding["applicability"]["requirements"] if item["id"] == "valkey.lua_script_command_allowed"
+    )
+    assert requirement["status"] == expected_status
+    assert finding["verification"]["status"] == "not_checked"
+
+
+@pytest.mark.parametrize(
+    ("cve_id", "condition_id", "version", "value", "expected_status"),
+    [
+        (
+            "CVE-2023-36824",
+            "redis.getkeys_or_acl_condition",
+            "7.0.1",
+            True,
+            "met",
+        ),
+        (
+            "CVE-2026-23479",
+            "redis.blocked_client_flow_available",
+            "7.2.0",
+            True,
+            "met",
+        ),
+        (
+            "CVE-2026-23479",
+            "redis.blocked_client_flow_available",
+            "7.2.0",
+            False,
+            "not_met",
+        ),
+    ],
+)
+def test_redis_cve_prerequisite_evidence_never_confirms_exploitation(
+    cve_id: str,
+    condition_id: str,
+    version: str,
+    value: bool,
+    expected_status: str,
+) -> None:
+    payload = {
+        "host": "redis.qa.invalid",
+        "port": 6379,
+        "implementation": "redis",
+        "server_version": version,
+        "auth_required": True,
+        "cve_condition_observations": {
+            condition_id: {
+                "value": value,
+                "source": "read-only Redis prerequisite evidence",
+                "module": "redis",
+                "implementation": "redis",
+                "host": "redis.qa.invalid",
+                "port": 6379,
+                "scope": "selected_identity_or_server_configuration",
+            }
+        },
+    }
+    result = enumerate_record(
+        "redis",
+        payload,
+        catalog=load_catalog(),
+        confirmed=True,
+        credentials_provided=True,
+    )
+    assessment = next(item for item in result["assessments"] if item["id"] == cve_id)
+    requirement = next(item for item in assessment["applicability"]["requirements"] if item["id"] == condition_id)
+    assert requirement["status"] == expected_status
+    assert assessment["verification"]["status"] == "not_checked"
+
+
+def test_redis_blocked_client_race_stays_unknown_when_read_only_config_is_unavailable() -> None:
+    result = enumerate_record(
+        "redis",
+        {
+            "host": "redis.qa.invalid",
+            "port": 6379,
+            "implementation": "redis",
+            "server_version": "7.2.0",
+            "auth_required": True,
+        },
+        catalog=load_catalog(),
+        confirmed=True,
+        credentials_provided=True,
+    )
+    assessment = next(item for item in result["assessments"] if item["id"] == "CVE-2026-23479")
+    requirement = next(
+        item
+        for item in assessment["applicability"]["requirements"]
+        if item["id"] == "redis.blocked_client_flow_available"
+    )
+    assert requirement["status"] == "unknown"
+    assert assessment["verification"]["status"] == "not_checked"
 
 
 def test_known_version_match_keeps_matched_status_with_another_unknown_product() -> None:

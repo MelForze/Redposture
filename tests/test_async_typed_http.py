@@ -56,7 +56,7 @@ def test_record_requests_and_state_match(monkeypatch, module, case):
             if case == "denied" and (("/version" not in path and module == "airflow") or module == "rabbitmq"):
                 code = 401
                 body = b'{"error":"unauthorized"}'
-                h = {"WWW-Authenticate": 'Basic realm="RabbitMQ"'} if module == "rabbitmq" else {}
+                h = {"WWW-Authenticate": 'Basic realm="RabbitMQ Management"'} if module == "rabbitmq" else {}
         return HttpResponse(code, body, h, request_url=url, final_url=url)
 
     monkeypatch.setattr(HttpSessionPool, "request", lambda self, method, url, **kw: response(url, kw.get("headers")))

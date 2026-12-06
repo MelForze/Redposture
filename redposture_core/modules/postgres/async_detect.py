@@ -13,6 +13,7 @@ from ...audit_config import AuditConfig
 from ...audit_models import AuditRecord
 from ...clients.async_detect_stream import close_stream, require_numeric_host
 from ...clients.async_http_detect import AsyncHttpFallback
+from ...detect_failures import note_detection_failure
 from . import actions
 
 
@@ -255,6 +256,7 @@ async def detect(ctx: Any, _http: Any) -> AuditRecord:
             }
             break
         except actions._PgAuditError as exc:
+            note_detection_failure(exc, operation="postgres_startup")
             status = (
                 "auth_required"
                 if exc.detected and exc.auth_required is True
@@ -276,6 +278,7 @@ async def detect(ctx: Any, _http: Any) -> AuditRecord:
             }
             break
         except (OSError, ValueError, ConnectionError) as exc:
+            note_detection_failure(exc, operation="postgres_startup")
             last_error = str(exc)
             if attempt < max(1, cfg.retries + 1) - 1:
                 from ...detect_backoff import detect_backoff

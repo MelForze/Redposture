@@ -9,11 +9,371 @@
     "credential_verification_status": "unavailable",
     "cve_enumeration": {
       "additional_evidence": [],
-      "catalog_version": "2026-10-21",
+      "assessments": [
+        {
+          "applicability": {
+            "basis": "product_version",
+            "reason": "version_outside_range",
+            "requirements": [
+              {
+                "id": "low_privilege_access",
+                "reason": "anonymous_access_does_not_prove_low_privilege_identity",
+                "status": "unknown"
+              }
+            ],
+            "status": "not_applicable",
+            "vulnerability_confirmed": false
+          },
+          "assessment": "not_applicable",
+          "detected_version": "2.9.2",
+          "id": "CVE-2017-15720",
+          "product": "apache_airflow",
+          "verification": {
+            "checker": "catalog_applicability",
+            "evidence": [],
+            "reason": "read_only_applicability_only_no_exploitation_probe",
+            "status": "not_checked"
+          },
+          "version_status": "outside_affected_range"
+        },
+        {
+          "applicability": {
+            "basis": "product_version",
+            "reason": "version_outside_range",
+            "requirements": [
+              {
+                "id": "airflow.cve_2020_11978_example_dag_present",
+                "label": "Affected example_trigger_target_dag is visible",
+                "reason": "condition_not_observed_with_target_bound_evidence",
+                "scope": null,
+                "source": null,
+                "status": "unknown"
+              },
+              {
+                "id": "low_privilege_access",
+                "reason": "anonymous_access_does_not_prove_low_privilege_identity",
+                "status": "unknown"
+              }
+            ],
+            "status": "not_applicable",
+            "vulnerability_confirmed": false
+          },
+          "assessment": "not_applicable",
+          "detected_version": "2.9.2",
+          "id": "CVE-2020-11978",
+          "product": "apache_airflow",
+          "verification": {
+            "checker": "catalog_applicability",
+            "evidence": [],
+            "reason": "read_only_applicability_only_no_exploitation_probe",
+            "status": "not_checked"
+          },
+          "version_status": "outside_affected_range"
+        },
+        {
+          "applicability": {
+            "basis": "product_version",
+            "reason": "version_outside_range",
+            "requirements": [],
+            "status": "not_applicable",
+            "vulnerability_confirmed": false
+          },
+          "assessment": "not_applicable",
+          "detected_version": "2.9.2",
+          "id": "CVE-2021-38540",
+          "product": "apache_airflow",
+          "verification": {
+            "checker": "catalog_applicability",
+            "evidence": [],
+            "reason": "read_only_applicability_only_no_exploitation_probe",
+            "status": "not_checked"
+          },
+          "version_status": "outside_affected_range"
+        },
+        {
+          "applicability": {
+            "basis": "product_version",
+            "reason": "version_outside_range",
+            "requirements": [
+              {
+                "id": "airflow.example_dags_present",
+                "label": "Affected example DAG is present",
+                "reason": "condition_not_observed_with_target_bound_evidence",
+                "scope": null,
+                "source": null,
+                "status": "unknown"
+              },
+              {
+                "id": "low_privilege_access",
+                "reason": "anonymous_access_does_not_prove_low_privilege_identity",
+                "status": "unknown"
+              }
+            ],
+            "status": "not_applicable",
+            "vulnerability_confirmed": false
+          },
+          "assessment": "not_applicable",
+          "detected_version": "2.9.2",
+          "id": "CVE-2022-24288",
+          "product": "apache_airflow",
+          "verification": {
+            "checker": "catalog_applicability",
+            "evidence": [],
+            "reason": "read_only_applicability_only_no_exploitation_probe",
+            "status": "not_checked"
+          },
+          "version_status": "outside_affected_range"
+        },
+        {
+          "applicability": {
+            "basis": "product_version",
+            "reason": "version_outside_range",
+            "requirements": [
+              {
+                "id": "low_privilege_access",
+                "reason": "anonymous_access_does_not_prove_low_privilege_identity",
+                "status": "unknown"
+              }
+            ],
+            "status": "not_applicable",
+            "vulnerability_confirmed": false
+          },
+          "assessment": "not_applicable",
+          "detected_version": "2.9.2",
+          "id": "CVE-2022-40127",
+          "product": "apache_airflow",
+          "verification": {
+            "checker": "catalog_applicability",
+            "evidence": [],
+            "reason": "read_only_applicability_only_no_exploitation_probe",
+            "status": "not_checked"
+          },
+          "version_status": "outside_affected_range"
+        },
+        {
+          "applicability": {
+            "basis": "product_version",
+            "reason": "one_or_more_required_conditions_unobserved",
+            "requirements": [
+              {
+                "id": "low_privilege_access",
+                "reason": "anonymous_access_does_not_prove_low_privilege_identity",
+                "status": "unknown"
+              }
+            ],
+            "status": "unknown",
+            "vulnerability_confirmed": false
+          },
+          "assessment": "applicability_unknown",
+          "detected_version": "2.9.2",
+          "id": "CVE-2024-39877",
+          "product": "apache_airflow",
+          "verification": {
+            "checker": "catalog_applicability",
+            "evidence": [],
+            "reason": "read_only_applicability_only_no_exploitation_probe",
+            "status": "not_checked"
+          },
+          "version_status": "affected_range"
+        },
+        {
+          "applicability": {
+            "basis": "product_version",
+            "reason": "one_or_more_required_conditions_unobserved",
+            "requirements": [
+              {
+                "id": "airflow.dag_folder_source_write",
+                "label": "Selected actor can add local settings to the DAG source folder",
+                "reason": "condition_not_observed_with_target_bound_evidence",
+                "scope": null,
+                "source": null,
+                "status": "unknown"
+              },
+              {
+                "id": "low_privilege_access",
+                "reason": "anonymous_access_does_not_prove_low_privilege_identity",
+                "status": "unknown"
+              }
+            ],
+            "status": "unknown",
+            "vulnerability_confirmed": false
+          },
+          "assessment": "applicability_unknown",
+          "detected_version": "2.9.2",
+          "id": "CVE-2024-45034",
+          "product": "apache_airflow",
+          "verification": {
+            "checker": "catalog_applicability",
+            "evidence": [],
+            "reason": "read_only_applicability_only_no_exploitation_probe",
+            "status": "not_checked"
+          },
+          "version_status": "affected_range"
+        },
+        {
+          "applicability": {
+            "basis": "product_version",
+            "reason": "version_outside_range",
+            "requirements": [
+              {
+                "id": "airflow.cve_2024_45498_example_dag_present",
+                "label": "Affected read_dataset_event_from_classic DAG is visible",
+                "reason": "condition_not_observed_with_target_bound_evidence",
+                "scope": null,
+                "source": null,
+                "status": "unknown"
+              },
+              {
+                "id": "low_privilege_access",
+                "reason": "anonymous_access_does_not_prove_low_privilege_identity",
+                "status": "unknown"
+              }
+            ],
+            "status": "not_applicable",
+            "vulnerability_confirmed": false
+          },
+          "assessment": "not_applicable",
+          "detected_version": "2.9.2",
+          "id": "CVE-2024-45498",
+          "product": "apache_airflow",
+          "verification": {
+            "checker": "catalog_applicability",
+            "evidence": [],
+            "reason": "read_only_applicability_only_no_exploitation_probe",
+            "status": "not_checked"
+          },
+          "version_status": "outside_affected_range"
+        },
+        {
+          "applicability": {
+            "basis": "product_version",
+            "reason": "version_outside_range",
+            "requirements": [
+              {
+                "id": "low_privilege_access",
+                "reason": "anonymous_access_does_not_prove_low_privilege_identity",
+                "status": "unknown"
+              }
+            ],
+            "status": "not_applicable",
+            "vulnerability_confirmed": false
+          },
+          "assessment": "not_applicable",
+          "detected_version": "2.9.2",
+          "id": "CVE-2026-33858",
+          "product": "apache_airflow",
+          "verification": {
+            "checker": "catalog_applicability",
+            "evidence": [],
+            "reason": "read_only_applicability_only_no_exploitation_probe",
+            "status": "not_checked"
+          },
+          "version_status": "outside_affected_range"
+        },
+        {
+          "applicability": {
+            "basis": "product_version",
+            "reason": "version_outside_range",
+            "requirements": [
+              {
+                "id": "airflow.dag_executor_config_author",
+                "label": "Selected DAG author can supply operator executor_config",
+                "reason": "condition_not_observed_with_target_bound_evidence",
+                "scope": null,
+                "source": null,
+                "status": "unknown"
+              },
+              {
+                "id": "low_privilege_access",
+                "reason": "anonymous_access_does_not_prove_low_privilege_identity",
+                "status": "unknown"
+              }
+            ],
+            "status": "not_applicable",
+            "vulnerability_confirmed": false
+          },
+          "assessment": "not_applicable",
+          "detected_version": "2.9.2",
+          "id": "CVE-2026-58076",
+          "product": "apache_airflow",
+          "verification": {
+            "checker": "catalog_applicability",
+            "evidence": [],
+            "reason": "read_only_applicability_only_no_exploitation_probe",
+            "status": "not_checked"
+          },
+          "version_status": "outside_affected_range"
+        },
+        {
+          "applicability": {
+            "basis": "product_version",
+            "reason": "version_outside_range",
+            "requirements": [
+              {
+                "id": "airflow.task_execution_next_kwargs_control",
+                "label": "Selected DAG author can control task next_kwargs",
+                "reason": "condition_not_observed_with_target_bound_evidence",
+                "scope": null,
+                "source": null,
+                "status": "unknown"
+              },
+              {
+                "id": "low_privilege_access",
+                "reason": "anonymous_access_does_not_prove_low_privilege_identity",
+                "status": "unknown"
+              }
+            ],
+            "status": "not_applicable",
+            "vulnerability_confirmed": false
+          },
+          "assessment": "not_applicable",
+          "detected_version": "2.9.2",
+          "id": "CVE-2026-67587",
+          "product": "apache_airflow",
+          "verification": {
+            "checker": "catalog_applicability",
+            "evidence": [],
+            "reason": "read_only_applicability_only_no_exploitation_probe",
+            "status": "not_checked"
+          },
+          "version_status": "outside_affected_range"
+        }
+      ],
+      "catalog_version": "2026-12-03",
+      "component_inventory": {
+        "complete": false,
+        "components": [],
+        "reason": "component_inventory_not_collected",
+        "scope": "returned_visible_inventory",
+        "source": "providers",
+        "status": "not_requested"
+      },
       "findings": [
         {
           "access_basis": "anonymous_access",
           "affected_range": "<2.10.1",
+          "applicability": {
+            "basis": "product_version",
+            "reason": "one_or_more_required_conditions_unobserved",
+            "requirements": [
+              {
+                "id": "airflow.dag_folder_source_write",
+                "label": "Selected actor can add local settings to the DAG source folder",
+                "reason": "condition_not_observed_with_target_bound_evidence",
+                "scope": null,
+                "source": null,
+                "status": "unknown"
+              },
+              {
+                "id": "low_privilege_access",
+                "reason": "anonymous_access_does_not_prove_low_privilege_identity",
+                "status": "unknown"
+              }
+            ],
+            "status": "unknown",
+            "vulnerability_confirmed": false
+          },
+          "assessment": "applicability_unknown",
           "detected_version": "2.9.2",
           "fixed_version": "2.10.1",
           "id": "CVE-2024-45034",
@@ -28,11 +388,32 @@
           "score": 8.8,
           "severity": "HIGH",
           "title": "Airflow remote code execution requiring low privileges",
-          "vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H"
+          "vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H",
+          "verification": {
+            "checker": "catalog_applicability",
+            "evidence": [],
+            "reason": "read_only_applicability_only_no_exploitation_probe",
+            "status": "not_checked"
+          },
+          "version_status": "affected_range"
         },
         {
           "access_basis": "anonymous_access",
           "affected_range": ">=2.4.0,<2.9.3",
+          "applicability": {
+            "basis": "product_version",
+            "reason": "one_or_more_required_conditions_unobserved",
+            "requirements": [
+              {
+                "id": "low_privilege_access",
+                "reason": "anonymous_access_does_not_prove_low_privilege_identity",
+                "status": "unknown"
+              }
+            ],
+            "status": "unknown",
+            "vulnerability_confirmed": false
+          },
+          "assessment": "applicability_unknown",
           "detected_version": "2.9.2",
           "fixed_version": "2.9.3",
           "id": "CVE-2024-39877",
@@ -47,12 +428,20 @@
           "score": 8.8,
           "severity": "HIGH",
           "title": "Airflow scheduler remote code execution requiring DAG-author privileges",
-          "vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H"
+          "vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H",
+          "verification": {
+            "checker": "catalog_applicability",
+            "evidence": [],
+            "reason": "read_only_applicability_only_no_exploitation_probe",
+            "status": "not_checked"
+          },
+          "version_status": "affected_range"
         }
       ],
       "products": [
         {
           "confidence": "confirmed",
+          "name": "Apache Airflow",
           "normalized_version": "2.9.2",
           "product_key": "apache_airflow",
           "version": "2.9.2"

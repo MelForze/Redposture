@@ -205,17 +205,18 @@ def test_mongo_rejects_foreign_acknowledgements(result, message):
         asyncio.run(mongo.AsyncMongoDetectClient(Driver()).hello())
 
 
-@pytest.mark.parametrize("topology", [None, SimpleNamespace(server_descriptions=None), "protocol", "transport"])
+@pytest.mark.parametrize(
+    "topology", [None, SimpleNamespace(server_descriptions=None), "protocol", "protocol_unknown", "transport"]
+)
 def test_mongo_selection_retains_protocol_or_transport_cause(topology):
     original = ServerSelectionTimeoutError("selection deadline")
-    if topology in ("protocol", "transport"):
-        nested = ProtocolError("foreign wire opcode") if topology == "protocol" else OSError("network down")
-        topology = SimpleNamespace(
-            server_descriptions=lambda: {
-                "unresolved": SimpleNamespace(error=None),
-                "numeric": SimpleNamespace(error=nested),
-            }
-        )
+    protocol_only = topology == "protocol"
+    if topology in ("protocol", "protocol_unknown", "transport"):
+        nested = ProtocolError("foreign wire opcode") if topology != "transport" else OSError("network down")
+        descriptions = {"numeric": SimpleNamespace(error=nested)}
+        if not protocol_only:
+            descriptions["unresolved"] = SimpleNamespace(error=None)
+        topology = SimpleNamespace(server_descriptions=lambda: descriptions)
     else:
         nested = None
 
@@ -228,10 +229,11 @@ def test_mongo_selection_retains_protocol_or_transport_cause(topology):
         async def command(self, command):
             raise original
 
-    if isinstance(nested, ProtocolError):
+    if protocol_only:
         with pytest.raises(mongo.helpers.MongoClientError, match="foreign wire opcode") as caught:
             asyncio.run(mongo.AsyncMongoDetectClient(Driver()).hello())
-        assert caught.value.__cause__ is original
+        assert caught.value.__cause__ is nested
+        assert caught.value.__context__ is original
     else:
         with pytest.raises(ServerSelectionTimeoutError) as selection_error:
             asyncio.run(mongo.AsyncMongoDetectClient(Driver()).hello())

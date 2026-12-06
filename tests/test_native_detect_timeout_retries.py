@@ -360,6 +360,7 @@ def test_mongodb_sdk_timeout_recovery_closes_every_client(verdict, monkeypatch):
 
 
 def test_clickhouse_explicit_http_preserves_driver_transport_retry_policy(monkeypatch):
+    from redposture_core.detect_fallback import DetectFallback
     from redposture_core.modules.clickhouse.stage import build_clickhouse_spec
 
     args, _ = make_runner("clickhouse")
@@ -374,7 +375,10 @@ def test_clickhouse_explicit_http_preserves_driver_transport_retry_policy(monkey
     monkeypatch.setattr(RetainedSocketIO, "open", raw)
     runner = AuditCommandRunner(args=args, spec=spec)
     try:
-        assert asyncio.run(runner._run_async_detect_with_state("127.0.0.1", 8123, None, debug.append)) is None
+        outcome = asyncio.run(runner._run_async_detect_with_state("127.0.0.1", 8123, None, debug.append))
+        assert isinstance(outcome, DetectFallback)
+        assert outcome.matches("clickhouse", "127.0.0.1", 8123, None)
+        assert dict(outcome.failures.counts)["timeout"] > 0
         assert calls == [("127.0.0.1", 8123)]
         assert any("original retry policy" in line for line in debug)
     finally:

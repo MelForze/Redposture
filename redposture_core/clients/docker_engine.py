@@ -17,6 +17,7 @@ from ..shell_capture import is_binary
 from .http_api import HttpResponse, decode_http_content
 from .http_redirects import follow_redirects, http_origin
 from .http_session import HttpSessionPool
+from .http_tls import STANDARD_HTTPS_CONNECTION, https_connection
 from .tls_cache import shared_client_ssl_context
 
 
@@ -140,6 +141,7 @@ class DockerEngineClient:
         self.key_file = key_file
         self.base_path = "/" + str(base_path or "").strip("/") if str(base_path or "").strip("/") else ""
         self.http_connection_cls = http_connection_cls or http.client.HTTPConnection
+        self._default_https_factory = https_connection_cls is None
         self.https_connection_cls = https_connection_cls or http.client.HTTPSConnection
         self._connection_origin = ("https" if self.transport == "tls" else "http", self.host, self.port)
         self._active_connection: http.client.HTTPConnection | None = None
@@ -158,8 +160,10 @@ class DockerEngineClient:
                 cert_file=self.cert_file,
                 key_file=self.key_file,
             )
-            connection: http.client.HTTPConnection = self.https_connection_cls(
-                host, port, timeout=self.timeout, context=context
+            connection: http.client.HTTPConnection = (
+                https_connection(host, port, timeout=self.timeout, context=context)
+                if self._default_https_factory and self.https_connection_cls is STANDARD_HTTPS_CONNECTION
+                else self.https_connection_cls(host, port, timeout=self.timeout, context=context)
             )
         else:
             connection = self.http_connection_cls(host, port, timeout=self.timeout)

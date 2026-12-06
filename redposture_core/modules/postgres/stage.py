@@ -18,6 +18,8 @@ from ...audit_config import AuditConfig
 from ...audit_models import AuditRecord
 from ...clients.session_handoff import SessionHandoff
 from ...console import Console
+from ...cve_collectors import collect_postgres_cves
+from ...detect_failures import note_detection_failure
 from ...discovery_spool import contains_spooled
 from ...scheduler import WorkPause, run_paused_sync
 from ...shell_capture import CommandResult, ShellView, read_shell_command
@@ -333,6 +335,7 @@ def _postgres_detect(ctx: AuditHookContext) -> AuditRecord:
                 ctx.lifecycle_state.detect_record = record
             return record
         except actions._PgAuditError as exc:
+            note_detection_failure(exc, operation="postgres_startup")
             status = (
                 "auth_required"
                 if exc.detected and exc.auth_required is True
@@ -365,6 +368,7 @@ def _postgres_detect(ctx: AuditHookContext) -> AuditRecord:
                 ctx.lifecycle_state.detect_record = record
             return record
         except (OSError, ValueError, ConnectionError) as exc:
+            note_detection_failure(exc, operation="postgres_startup")
             last_error = str(exc)
             if attempt < attempts - 1:
                 time.sleep(actions._retry_delay(attempt))
@@ -858,6 +862,7 @@ def build_postgres_spec(args: Any) -> ModuleAuditSpec:
         ),
         defer_phase_output_until_final=True,
         defer_discovery_findings_until_final=True,
+        cve_collect=collect_postgres_cves,
     )
 
 

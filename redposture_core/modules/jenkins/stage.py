@@ -12,6 +12,7 @@ from ...clients.http_api import http_target_context
 from ...clients.http_session import HttpSessionPool
 from ...clients.scoped_http import HttpLifecycleState
 from ...console import Console
+from ...cve_collectors import collect_jenkins_cves
 from ...detection_steps import with_async_http_detection
 from ...stage_runtime import (
     AuditCommandPlan,
@@ -149,7 +150,7 @@ def build_jenkins_spec(args: Any) -> ModuleAuditSpec:
         with http_target_context(
             ctx.target,
             route_state=getattr(ctx, "lifecycle_state", None),
-            api_prefixes=("/api", "/login", "/whoAmI", "/job", "/pluginManager", "/computer", "/queue"),
+            api_prefixes=("/api", "/login", "/whoAmI", "/job", "/pluginManager", "/computer", "/queue", "/config.xml"),
         ):
             value = action(ctx) if record is None else action(ctx, record.to_dict())
         return AuditRecord.from_mapping(value, module="jenkins", service="jenkins")
@@ -212,6 +213,7 @@ def build_jenkins_spec(args: Any) -> ModuleAuditSpec:
             else "identity not verified",
         ),
         record_skipped_credential_attempts=bool(getattr(args, "defcreds", False)),
+        cve_collect=collect_jenkins_cves,
         credential_attempt_detail_fields=(
             "credential_state",
             "credential_verification_reason",

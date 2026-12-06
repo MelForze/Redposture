@@ -5,7 +5,7 @@
     "assets": false,
     "auth_required": true,
     "auth_transport_attempts": 1,
-    "credentials_source": "anonymous",
+    "credentials_source": "provided",
     "data_transport_attempts": 1,
     "debug": false,
     "detection_signals": [
@@ -21,6 +21,7 @@
     "gitlab_error": null,
     "gitlab_info": null,
     "gitlab_repositories": null,
+    "gitlab_repository_count": null,
     "gitlab_repository_details": null,
     "harbor": true,
     "harbor_artifacts": [

@@ -90,6 +90,7 @@ def test_state_projection_keeps_known_zero_unknown_and_nested_capabilities():
         "anonymous_scopes": {"kv": {"ok": None, "count": None}},
         "timestamp": "varies",
         "version": "7.4.0",
+        "detection_protocol_evidence_count": 1,
     }
     assert gate.state_evidence(record) == {
         key: record[key]

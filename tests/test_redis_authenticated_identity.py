@@ -8,7 +8,7 @@ import pytest
 from redposture_core.audit_models import AuditRecord
 from redposture_core.modules.redis import actions
 from redposture_core.stage_runtime import AuditCredentialRun
-from tests.test_authenticated_implementations import VALKEY
+from tests.test_authenticated_implementations import REDIS, VALKEY
 
 
 class Socket:
@@ -116,6 +116,40 @@ def test_anonymous_detect_does_not_gain_authenticated_probe(monkeypatch):
     record = actions.redis_auth_hook(anonymous, detect)
     assert record.extra.get("server_implementation") is None
     assert not auths and not probes
+    actions.close_redis_lifecycle_state(state)
+
+
+def test_explicit_enum_cve_wires_only_the_lifecycle_cve_collector():
+    from redposture_core.cve_collectors import collect_redis_cves
+    from redposture_core.modules.redis import stage
+
+    spec = stage.build_redis_spec(SimpleNamespace(enum_cve=True, defcreds=False))
+    assert spec.cve_collect is collect_redis_cves
+
+
+@pytest.mark.parametrize(("arch_bits", "expected"), [("32", True), ("64", False), ("unknown", None)])
+def test_explicit_cve_mode_reuses_authenticated_info_for_bound_build_fact(monkeypatch, arch_bits, expected):
+    state, ctx, detect, auths, probes = setup(monkeypatch, "normal")
+    state.enum_cve = True
+    ctx("first").args.enum_cve = True
+    info = REDIS.replace("arch_bits:64", f"arch_bits:{arch_bits}")
+    monkeypatch.setattr(actions, "_send_cmd", lambda _sock, *parts: ("bulk", info))
+
+    record = actions.redis_auth_hook(ctx("first"), detect)
+    observation = record.extra.get("cve_condition_observations", {}).get("redis.32_bit_build")
+    if expected is None:
+        assert observation is None
+    else:
+        assert observation == {
+            "value": expected,
+            "source": "INFO SERVER arch_bits",
+            "module": "redis",
+            "host": "qa",
+            "port": 6379,
+            "scope": "server_build",
+        }
+    assert auths == ["first"]
+    assert probes == []
     actions.close_redis_lifecycle_state(state)
 
 

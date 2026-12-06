@@ -170,7 +170,8 @@ def test_redis_collect_data_covers_dump_show_and_query_error_paths(
     )
     monkeypatch.setattr(redis, "_dump_redis_key_value", lambda *_args: ("<error>", "GET failed"))
     redis._redis_collect_lifecycle_data_once(dump_state, dump_batch=10, dump_delay=0)
-    assert dump_state.key_count == 1
+    assert dump_state.key_count is None
+    assert dump_state.key_count_error == "DBSIZE unavailable"
     assert dump_state.keys == ["a"]
     assert dump_state.error == "DBSIZE unavailable; partial dump; GET failed"
 
@@ -179,7 +180,8 @@ def test_redis_collect_data_covers_dump_show_and_query_error_paths(
     monkeypatch.setattr(redis, "_scan_redis_keys", lambda *_args, **_kwargs: (["a", "b"], "SCAN partial"))
     monkeypatch.setattr(redis, "_dump_redis_key_value", lambda *_args: ("value", None))
     redis._redis_collect_lifecycle_data_once(show_state, dump_batch=10, dump_delay=0)
-    assert show_state.key_count == 2
+    assert show_state.key_count is None
+    assert show_state.keys == ["a", "b"]
     assert show_state.error == "SCAN partial"
     assert show_state.query_key_entry == {"key": "selected", "value": "value", "error": None}
 
@@ -225,7 +227,7 @@ def test_redis_reauthentication_and_data_failure_paths(
         lambda _state: (_ for _ in ()).throw(redis._RedisAuthenticationRejected("credentials revoked")),
     )
     rejected = redis.redis_data_hook(_ctx(retry_state), _record("valid_credentials"))
-    assert rejected.status == "auth_required"
+    assert rejected.status == "valid_credentials"
     assert rejected.extra["error"] == "credentials revoked"
 
     exhausted_state = _state(
@@ -249,7 +251,7 @@ def test_redis_reauthentication_and_data_failure_paths(
     monkeypatch.setattr(redis.time, "sleep", lambda _delay: None)
     exhausted = redis.redis_data_hook(_ctx(exhausted_state), _record("open_no_auth"))
     assert calls == 2
-    assert exhausted.status == "fail"
+    assert exhausted.status == "open_no_auth"
     assert exhausted.extra["error"] == "read reset"
 
 

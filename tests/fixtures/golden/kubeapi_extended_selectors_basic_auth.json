@@ -89,6 +89,7 @@
     ],
     "status": "auth_unverified_anonymous",
     "tls_auto_insecure": false,
+    "token": null,
     "version": "v1.31.6+k3s1"
   }
 ]

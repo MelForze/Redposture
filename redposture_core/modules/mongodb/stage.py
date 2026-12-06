@@ -6,6 +6,7 @@ from typing import Any
 
 from ...audit_config import AuditConfig
 from ...console import Console
+from ...cve_collectors import collect_mongodb_cves
 from ...stage_runtime import (
     AuditCommandPlan,
     AuditCommandRunner,
@@ -52,6 +53,7 @@ def build_mongodb_spec(args: Any) -> ModuleAuditSpec:
         preserve_completed_frontier=True,
         materialize_completed_data_checkpoint=completed_data.materialize_checkpoint,
         close_completed_data_checkpoint=completed_data.close_checkpoint,
+        cve_collect=collect_mongodb_cves,
     )
 
 

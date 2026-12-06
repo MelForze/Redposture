@@ -27,6 +27,7 @@ from redposture_core import web_panels
 from redposture_core.cli_args import parse_args
 from redposture_core.clients.async_http_detect import AsyncDetectionHttp
 from redposture_core.clients.http_session import HttpSessionPool
+from redposture_core.detect_fallback import DetectFallback
 from redposture_core.detection_steps import run_async_requests
 from redposture_core.module_registry import AUDIT_MODULE_NAMES
 from redposture_core.stage_runtime import AuditCommandRunner
@@ -119,18 +120,23 @@ def state_evidence(record: dict[str, Any]) -> dict[str, Any]:
     return {
         key: value
         for key, value in record.items()
-        if key in names
-        or key.startswith(("can_", "cap_"))
-        or key.endswith(
-            (
-                "_capability",
-                "_capabilities",
-                "_access",
-                "_count",
-                "_allowed",
-                "_enabled",
-                "_supported",
-                "_probe_performed",
+        # Native and SDK adapters may expose different transport diagnostics.
+        # Keep business counts and permissions, not this observation counter.
+        if key != "detection_protocol_evidence_count"
+        and (
+            key in names
+            or key.startswith(("can_", "cap_"))
+            or key.endswith(
+                (
+                    "_capability",
+                    "_capabilities",
+                    "_access",
+                    "_count",
+                    "_allowed",
+                    "_enabled",
+                    "_supported",
+                    "_probe_performed",
+                )
             )
         )
     }
@@ -248,9 +254,15 @@ def detect(module: str, port: int, mode: str, *, prefix: str = "", surface: str 
             outcome = asyncio.run(run_native())
         else:
             outcome = None
-        if outcome is None:
+        if outcome is None or isinstance(outcome, DetectFallback):
             fallback = mode == "async"
-            outcome = runner._run_detect_with_state(target.host, port, target, events.append)
+            outcome = runner._run_detect_with_state(
+                target.host,
+                port,
+                target,
+                events.append,
+                failure_seed=outcome if isinstance(outcome, DetectFallback) else None,
+            )
         record = outcome.record.to_dict()
         return {
             "detected": runner._is_detected(outcome.record),

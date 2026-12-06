@@ -11,6 +11,7 @@ import socket
 import ssl
 from typing import Any
 
+from ..detect_failures import note_detection_failure
 from .async_http_detect import AsyncHttpFallback
 from .async_retained_socket import RetainedSocketIO
 
@@ -228,6 +229,9 @@ class NativeClickHouseIO:
             except AsyncHttpFallback:
                 raise
             except Exception as exc:
+                # Observe the socket/codec exception before the driver's
+                # compatibility formatter discards errno and causal details.
+                note_detection_failure(exc, operation="clickhouse_native_probe")
                 # execute() disconnects on query/startup errors in the sync
                 # driver too, including a retained access-limited session.
                 if connecting:
@@ -245,6 +249,7 @@ class NativeClickHouseIO:
                 self._discard(client, sock)
             raise
         except Exception as exc:
+            note_detection_failure(exc, operation="clickhouse_native_connect")
             if sock is not None:
                 self._discard(client, sock)
             if connecting and client is not None:
@@ -276,7 +281,8 @@ class NativeClickHouseIO:
             except AsyncHttpFallback:
                 raise
             except Exception as exc:
-                error = actions._classify_clickhouse_exception(exc, "http")
+                note_detection_failure(exc, operation="clickhouse_http_probe")
+                error = self._http_probe_error(exc, transport)
                 if error.access_limited:
                     self.http_sessions[id(client)] = transport
                     return actions._probe_result(session, error)
@@ -289,10 +295,37 @@ class NativeClickHouseIO:
             transport.close()
             raise
         except Exception as exc:
+            note_detection_failure(exc, operation="clickhouse_http_connect")
             transport.close()
             if client is not None:
                 client.close()
-            return actions._probe_result(None, actions._classify_clickhouse_exception(exc, "http"))
+            return actions._probe_result(None, self._http_probe_error(exc, transport))
+
+    @staticmethod
+    def _http_probe_error(exc: Exception, transport: Any) -> Any:
+        from ..modules.clickhouse import actions
+        from .async_clickhouse_http_detect import ClickHouseHttpProtocolMismatch
+
+        if isinstance(exc, ClickHouseHttpProtocolMismatch):
+            return actions._ChProbeError(str(exc), kind="protocol_mismatch", protocol_evidence=exc.evidence)
+        error = actions._classify_clickhouse_exception(exc, "http")
+        evidence = getattr(transport, "last_response_evidence", None)
+        if evidence is not None:
+            status = evidence.get("http_status")
+            if (
+                not error.confirms_service
+                and evidence.get("response_complete") is True
+                and type(status) is int
+                and (status in {401, 403, 407, 429} or 500 <= status <= 599)
+            ):
+                # The original reader's complete HTTP status remains available
+                # even when an older SDK omits/redacts it in its exception.
+                # Preserve retry policy and genuine ClickHouse exceptions.
+                error = actions._ChProbeError(
+                    str(error), kind="identity_unconfirmed", retryable=error.retryable, code=error.code
+                )
+            error.protocol_evidence = dict(evidence)
+        return error
 
     @staticmethod
     def _connect_error(error: Exception, connection: Any, host: str, port: int) -> Exception:
@@ -300,6 +333,11 @@ class NativeClickHouseIO:
 
         if isinstance(error, OSError):
             message = connection._format_connection_error(error, host, port)
+            # The driver formatter keeps strerror but drops errno. In asyncio
+            # that can leave only "Connect call failed (...)" and hide whether
+            # the socket was refused, reset or unreachable.
+            if str(error) and str(error) not in message:
+                message += f"; {error}"
             return (
                 errors.SocketTimeoutError(message) if isinstance(error, TimeoutError) else errors.NetworkError(message)
             )
@@ -321,7 +359,8 @@ class NativeClickHouseIO:
                 rows = await transport.query("SELECT version()", rows=True)
             except AsyncHttpFallback:
                 raise
-            except Exception:
+            except Exception as exc:
+                note_detection_failure(exc, operation="clickhouse_version")
                 return None
             return str(rows[0][0] or "").strip() or None if rows and rows[0] else None
         entry = self.sessions.get(id(session.client))
@@ -348,7 +387,8 @@ class NativeClickHouseIO:
             rows = await self._query(client, sock, "SELECT version()")
         except AsyncHttpFallback:
             raise
-        except Exception:
+        except Exception as exc:
+            note_detection_failure(exc, operation="clickhouse_version")
             raise AsyncHttpFallback("ClickHouse advisory version query requires original driver cleanup") from None
         return str(rows[0][0] or "").strip() or None if rows and rows[0] else None
 

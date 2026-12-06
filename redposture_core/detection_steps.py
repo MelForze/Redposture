@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable, Generator
 from typing import Any, TypeVar
 
 from .clients.http_api import HttpResponse
+from .detect_diagnostics import HttpDetectionDiagnostics
 
 T = TypeVar("T")
 DetectionRequest = tuple[str, str] | tuple[str, str, dict[str, Any]]
@@ -14,13 +15,15 @@ NATIVE_DETECT_BODY_MAX_BYTES = 256 * 1024
 
 
 def run_requests(steps: Generator[DetectionRequest, HttpResponse, T], send: Callable[..., HttpResponse]) -> T:
+    diagnostics = HttpDetectionDiagnostics()
     try:
         request = next(steps)
         while True:
             response = send(*request)
+            diagnostics.observe(request[0] + request[1], response)
             request = steps.send(response)
     except StopIteration as result:
-        return result.value
+        return diagnostics.attach(result.value)
     finally:
         steps.close()
 
@@ -28,13 +31,15 @@ def run_requests(steps: Generator[DetectionRequest, HttpResponse, T], send: Call
 async def run_async_requests(
     steps: Generator[DetectionRequest, HttpResponse, T], send: Callable[..., Awaitable[HttpResponse]]
 ) -> T:
+    diagnostics = HttpDetectionDiagnostics()
     try:
         request = next(steps)
         while True:
             response = await send(*request)
+            diagnostics.observe(request[0] + request[1], response)
             request = steps.send(response)
     except StopIteration as result:
-        return result.value
+        return diagnostics.attach(result.value)
     finally:
         steps.close()
 

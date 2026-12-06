@@ -139,7 +139,8 @@ def test_kafka_sasl_first_keeps_handshake_fallback_native(monkeypatch):
     "builder,keeper", [(zookeeper_stage.build_zookeeper_spec, False), (keeper_stage.build_keeper_spec, True)]
 )
 @pytest.mark.parametrize("secure", [False, True])
-def test_zookeeper_keeper_full_root_identity_and_session(builder, keeper, secure, mtls_material, monkeypatch):
+@pytest.mark.parametrize("scan", [False, True])
+def test_zookeeper_keeper_full_root_identity_and_session(builder, keeper, secure, scan, mtls_material, monkeypatch):
     async def run():
         requests, diagnostics = [], []
         sync_ready = asyncio.Event()
@@ -203,14 +204,23 @@ def test_zookeeper_keeper_full_root_identity_and_session(builder, keeper, secure
             # first attempt when this fixture is explicitly TLS-only.
             cfg = replace(ctx.lifecycle_state.requested_config, mode="tls" if secure else "plaintext")
             ctx.lifecycle_state.requested_config = cfg
-            record = await spec.detect_async(ctx, None)
+            from redposture_core.clients.scan_tls import scan_tls_scope
+
+            scoped_args = SimpleNamespace(_scan_target_count=32) if scan else SimpleNamespace()
+            with scan_tls_scope(scoped_args, "keeper" if keeper else "zookeeper"):
+                record = await spec.detect_async(ctx, None)
             await asyncio.wait_for(sync_ready.wait(), 2)
             assert record.extra["is_keeper"] is keeper
             assert record.status == "open_no_auth"
             client = ctx.lifecycle_state.zookeeper_state.anonymous_client
             assert type(client) is zookeeper._ZkClient
             assert client.sock.gettimeout() == 1.0
-            assert isinstance(client.sock, ssl.SSLSocket) is secure
+            if secure and scan:
+                from redposture_core.clients.http_tls import BlockingHttpTlsSocket
+
+                assert type(client.sock) is BlockingHttpTlsSocket
+            else:
+                assert isinstance(client.sock, ssl.SSLSocket) is secure
             children, error, stat = client.get_children2("/")
             assert (children, error, stat) == ([], 0, {"data_length": 0, "num_children": 0})
             await asyncio.wait_for(consumed.wait(), 2)

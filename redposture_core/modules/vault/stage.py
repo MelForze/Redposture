@@ -11,6 +11,7 @@ from ...clients.http_api import http_target_context
 from ...clients.http_session import HttpSessionPool
 from ...clients.scoped_http import HttpLifecycleState
 from ...console import Console
+from ...cve_collectors import collect_vault_cves
 from ...stage_runtime import (
     AuditCommandPlan,
     AuditCredentialRun,
@@ -68,6 +69,7 @@ def build_vault_spec(args: Any) -> ModuleAuditSpec:
         detect=lambda ctx: _phase(ctx, actions.detect_record),
         auth=lambda ctx, record: _phase(ctx, actions.auth_record, record),
         data=lambda ctx, record: _phase(ctx, actions.data_record, record),
+        cve_collect=collect_vault_cves,
         render_module=render,
         colorize=render._render_colored_vault_line,
         is_detected=lambda record: record.extra.get("is_vault") is True,

@@ -303,7 +303,7 @@ def test_grafana_invalid_token_keeps_anonymous_access_and_data_cache(
     second = grafana.collect_grafana_data(
         ctx,
         auth_record,
-        _grafana_options(check_urls=["http://ignored.example"]),
+        _grafana_options(check_urls=["http://internal.example/ready"]),
     )
 
     assert auth_record["status"] == "invalid_credentials_anonymous"
@@ -314,6 +314,13 @@ def test_grafana_invalid_token_keeps_anonymous_access_and_data_cache(
     assert check_calls == ["http://internal.example/ready"]
     assert first["status"] == "auth_required"
     assert first["error"] == "datasources forbidden"
+
+    distinct = grafana.collect_grafana_data(
+        ctx, auth_record, _grafana_options(check_urls=["http://second.example/ready"])
+    )
+    assert distinct is not first
+    assert datasource_calls == 2
+    assert check_calls == ["http://internal.example/ready", "http://second.example/ready"]
 
 
 def test_grafana_failed_default_basic_auth_remains_auth_required(

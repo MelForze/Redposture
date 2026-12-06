@@ -2,7 +2,9 @@
   {
     "auth_db": "admin",
     "auth_required": false,
+    "auth_required_error": null,
     "capabilities": {
+      "can_count_documents": null,
       "can_list_collections": null,
       "can_list_databases": true,
       "can_list_indexes": null,
@@ -97,7 +99,9 @@
   {
     "auth_db": "admin",
     "auth_required": false,
+    "auth_required_error": null,
     "capabilities": {
+      "can_count_documents": null,
       "can_list_collections": null,
       "can_list_databases": true,
       "can_list_indexes": null,
@@ -192,7 +196,9 @@
   {
     "auth_db": "admin",
     "auth_required": false,
+    "auth_required_error": null,
     "capabilities": {
+      "can_count_documents": null,
       "can_list_collections": null,
       "can_list_databases": true,
       "can_list_indexes": null,
@@ -287,7 +293,9 @@
   {
     "auth_db": "admin",
     "auth_required": false,
+    "auth_required_error": null,
     "capabilities": {
+      "can_count_documents": null,
       "can_list_collections": null,
       "can_list_databases": true,
       "can_list_indexes": null,
@@ -382,7 +390,9 @@
   {
     "auth_db": "admin",
     "auth_required": false,
+    "auth_required_error": null,
     "capabilities": {
+      "can_count_documents": null,
       "can_list_collections": null,
       "can_list_databases": true,
       "can_list_indexes": null,

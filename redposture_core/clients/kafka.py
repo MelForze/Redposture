@@ -473,6 +473,11 @@ def _open_kafka_socket_detect_steps(
         except OSError:
             pass
         if tls_inferred:
+            from ..detect_failures import note_detection_failure
+
+            # A later plaintext failure must not replace the TLS evidence.
+            # Explicit TLS errors retain their cause for the outer catcher.
+            note_detection_failure(ssl_exc, operation="kafka_tls_handshake")
             fallback = yield _DetectCall(socket.create_connection, ((host, port),), {"timeout": timeout})
             yield _DetectCall(fallback.settimeout, (timeout,), {})
             return (fallback, "plaintext")

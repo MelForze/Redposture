@@ -756,7 +756,10 @@ def _audit_kafka_via_sasl_fallback(
             probe_write=probe_write,
             debug_emit=debug_emit,
         )
-    except (TimeoutError, ConnectionError, OSError, ValueError):
+    except (TimeoutError, ConnectionError, OSError, ValueError) as exc:
+        from ...detect_failures import note_detection_failure
+
+        note_detection_failure(exc, operation="kafka_sasl_fallback")
         return None
 
 
@@ -1103,6 +1106,9 @@ def _audit_kafka_host(
                 last_error = "plaintext read returned TLS record prelude"
                 break
             except (TimeoutError, ConnectionError, OSError, ValueError) as exc:
+                from ...detect_failures import note_detection_failure
+
+                note_detection_failure(exc, operation="kafka_legacy_detect")
                 last_error = _friendly_error_from_exception(exc)
                 if _is_sasl_probe_candidate(last_error):
                     fallback_record = _audit_kafka_via_sasl_fallback(
@@ -1249,7 +1255,10 @@ def _kafka_lifecycle_detection_record_detect_steps(ctx: Any, state: KafkaLifecyc
             record = _record(detected=True, status="auth_required", auth_required=True, error=None)
             record["auth_flow"] = "sasl_fallback"
             return record
-        except (TimeoutError, ConnectionError, OSError, ValueError):
+        except (TimeoutError, ConnectionError, OSError, ValueError) as exc:
+            from ...detect_failures import note_detection_failure
+
+            note_detection_failure(exc, operation="kafka_sasl_required_probe")
             return None
         finally:
             if candidate is not None:
@@ -1293,7 +1302,10 @@ def _kafka_lifecycle_detection_record_detect_steps(ctx: Any, state: KafkaLifecyc
                     state.protocol_requests += 1
                     try:
                         sasl_required = yield _DetectCall(session.probe_sasl, (), {})
-                    except (TimeoutError, ConnectionError, OSError, ValueError):
+                    except (TimeoutError, ConnectionError, OSError, ValueError) as exc:
+                        from ...detect_failures import note_detection_failure
+
+                        note_detection_failure(exc, operation="kafka_sasl_probe")
                         # A compatible gateway may advertise the API but close
                         # on handshake. Restore the original Metadata path on
                         # a fresh session; never discard the ApiVersions proof.
@@ -1305,6 +1317,7 @@ def _kafka_lifecycle_detection_record_detect_steps(ctx: Any, state: KafkaLifecyc
                                 {"use_tls": state.transport_mode == "tls", "tls_config": state.tls_config},
                             )
                         except (TimeoutError, ConnectionError, OSError, ValueError) as exc:
+                            note_detection_failure(exc, operation="kafka_metadata_reconnect")
                             state.is_kafka = True
                             state.auth_required = None
                             return _record(
@@ -1354,6 +1367,9 @@ def _kafka_lifecycle_detection_record_detect_steps(ctx: Any, state: KafkaLifecyc
                 last_error = "plaintext read returned TLS record prelude"
                 break
             except (TimeoutError, ConnectionError, OSError, ValueError) as exc:
+                from ...detect_failures import note_detection_failure
+
+                note_detection_failure(exc, operation="kafka_native_detect")
                 if session is not None:
                     session.close()
                 last_error = _friendly_error_from_exception(exc)
@@ -1399,6 +1415,9 @@ def _detect_kafka_detect_steps(ctx: Any, options: Mapping[str, Any]):
     if _audit_kafka_host is _KAFKA_PRODUCTION_AUDIT_HOST and production_helpers:
         record = yield _DetectCall(_kafka_lifecycle_detection_record, (ctx, state), {})
     else:
+        from ...detect_failures import mark_detection_failure_incomplete
+
+        mark_detection_failure_incomplete("custom_kafka_host_stage")
         record = yield _DetectCall(
             _audit_kafka_host,
             (

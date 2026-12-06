@@ -21,6 +21,7 @@ PYTHON_BIN="${VENV_DIR}/bin/python"
 
 if [ "${PROFILE}" = "min" ]; then
   "${PYTHON_BIN}" -m pip install \
+    'cryptography==44.0.0' \
     'clickhouse-connect==0.8.0' \
     'clickhouse-driver==0.2.9' \
     'h2==4.1.0' \

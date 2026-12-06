@@ -315,6 +315,10 @@ def wire_grpc_payload_record(
         if auth is None:
             continue
         if not any(c["path"] == HEALTH for c in own) or not any(c["path"] in REFLECTION for c in own):
+            # Secret-discrimination controls repeat only the protected RPC.
+            # Their frames and rejection were verified above against the peer.
+            if all(c["status"] == 16 for c in own):
+                continue
             return record, "incomplete received credential RPC pair"
         try:
             identity: tuple[str | None, str | None, str | None]

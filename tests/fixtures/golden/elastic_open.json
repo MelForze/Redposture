@@ -138,7 +138,7 @@
     "detection_status": "confirmed",
     "discover": true,
     "discover_coverage": {
-      "complete": true,
+      "complete": false,
       "documents_scanned": 16,
       "duplicate_documents": 7,
       "indices_closed": 0,
@@ -148,7 +148,8 @@
       "indices_scanned": 4,
       "limitations": [
         "secure keystore settings are not readable through the API",
-        "closed indices, snapshots, Watcher, connectors, Alerting, Notifications and stored scripts are not scanned",
+        "closed indices, snapshot contents, Watcher, connectors, Alerting and Notifications are not scanned",
+        "file-based users and role mappings, hidden security resources and server-redacted values may not be returned by APIs",
         "FLS/DLS and current authorization can hide documents or fields"
       ],
       "limits": {
@@ -174,7 +175,15 @@
           "index_templates",
           "component_templates",
           "legacy_templates",
-          "ingest_pipelines"
+          "ingest_pipelines",
+          "index_aliases",
+          "snapshot_repositories",
+          "stored_scripts",
+          "security_users",
+          "security_roles",
+          "security_role_mappings",
+          "lifecycle_policies",
+          "snapshot_lifecycle_policies"
         ],
         "documents": "open and hidden indices plus resolved data-stream backing indices"
       },
@@ -276,15 +285,95 @@
         {
           "complete": true,
           "denied": 0,
+          "id": "elastic.index_aliases",
+          "implemented": true,
+          "read": 4,
+          "requested": 1,
+          "scope": "selected_surface_objects",
+          "unsupported": false
+        },
+        {
+          "complete": true,
+          "denied": 0,
+          "id": "elastic.snapshot_repositories",
+          "implemented": true,
+          "read": 1,
+          "requested": 1,
+          "scope": "selected_surface_objects",
+          "unsupported": false
+        },
+        {
+          "complete": true,
+          "denied": 0,
+          "id": "elastic.stored_scripts",
+          "implemented": true,
+          "read": 1,
+          "requested": 1,
+          "scope": "selected_surface_objects",
+          "unsupported": false
+        },
+        {
+          "complete": false,
+          "denied": 0,
+          "id": "elastic.security_users",
+          "implemented": true,
+          "read": 0,
+          "requested": 1,
+          "scope": "selected_surface_objects",
+          "unsupported": true
+        },
+        {
+          "complete": false,
+          "denied": 0,
+          "id": "elastic.security_roles",
+          "implemented": true,
+          "read": 0,
+          "requested": 1,
+          "scope": "selected_surface_objects",
+          "unsupported": true
+        },
+        {
+          "complete": false,
+          "denied": 0,
+          "id": "elastic.security_role_mappings",
+          "implemented": true,
+          "read": 0,
+          "requested": 1,
+          "scope": "selected_surface_objects",
+          "unsupported": true
+        },
+        {
+          "complete": true,
+          "denied": 0,
           "id": "elastic.document_streams",
           "implemented": true,
           "read": 4,
           "requested": 4,
           "scope": "selected_complete_index_walks",
           "unsupported": false
+        },
+        {
+          "complete": true,
+          "denied": 0,
+          "id": "elastic.lifecycle_policies",
+          "implemented": true,
+          "read": 27,
+          "requested": 1,
+          "scope": "selected_surface_objects",
+          "unsupported": false
+        },
+        {
+          "complete": true,
+          "denied": 0,
+          "id": "elastic.snapshot_lifecycle_policies",
+          "implemented": true,
+          "read": 1,
+          "requested": 1,
+          "scope": "selected_surface_objects",
+          "unsupported": false
         }
       ],
-      "status": "complete",
+      "status": "partial",
       "surfaces": {
         "cluster_settings": {
           "objects_attempted": 1,
@@ -294,6 +383,11 @@
         "component_templates": {
           "objects_attempted": 27,
           "objects_scanned": 27,
+          "status": "complete"
+        },
+        "index_aliases": {
+          "objects_attempted": 4,
+          "objects_scanned": 4,
           "status": "complete"
         },
         "index_inventory": {
@@ -321,6 +415,11 @@
           "objects_scanned": 6,
           "status": "complete"
         },
+        "lifecycle_policies": {
+          "objects_attempted": 27,
+          "objects_scanned": 27,
+          "status": "complete"
+        },
         "mapping_configuration": {
           "objects_attempted": 1,
           "objects_scanned": 1,
@@ -332,6 +431,57 @@
           "status": "complete"
         },
         "node_settings": {
+          "objects_attempted": 1,
+          "objects_scanned": 1,
+          "status": "complete"
+        },
+        "security_role_mappings": {
+          "error": "Incorrect HTTP method for uri [/_security/role_mapping] and method [GET], allowed: [POST]",
+          "error_detail": {
+            "reason": "Incorrect HTTP method for uri [/_security/role_mapping] and method [GET], allowed: [POST]",
+            "root_cause": [],
+            "status": 405,
+            "type": "http_error"
+          },
+          "objects_attempted": 1,
+          "objects_scanned": 0,
+          "status": "unsupported"
+        },
+        "security_roles": {
+          "error": "Incorrect HTTP method for uri [/_security/role] and method [GET], allowed: [POST]",
+          "error_detail": {
+            "reason": "Incorrect HTTP method for uri [/_security/role] and method [GET], allowed: [POST]",
+            "root_cause": [],
+            "status": 405,
+            "type": "http_error"
+          },
+          "objects_attempted": 1,
+          "objects_scanned": 0,
+          "status": "unsupported"
+        },
+        "security_users": {
+          "error": "Incorrect HTTP method for uri [/_security/user] and method [GET], allowed: [POST]",
+          "error_detail": {
+            "reason": "Incorrect HTTP method for uri [/_security/user] and method [GET], allowed: [POST]",
+            "root_cause": [],
+            "status": 405,
+            "type": "http_error"
+          },
+          "objects_attempted": 1,
+          "objects_scanned": 0,
+          "status": "unsupported"
+        },
+        "snapshot_lifecycle_policies": {
+          "objects_attempted": 1,
+          "objects_scanned": 1,
+          "status": "complete"
+        },
+        "snapshot_repositories": {
+          "objects_attempted": 1,
+          "objects_scanned": 1,
+          "status": "complete"
+        },
+        "stored_scripts": {
           "objects_attempted": 1,
           "objects_scanned": 1,
           "status": "complete"

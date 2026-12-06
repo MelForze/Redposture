@@ -8,6 +8,7 @@ from typing import Any
 from ...audit_config import AuditConfig
 from ...audit_models import AuditRecord
 from ...console import Console
+from ...cve_collectors import collect_rabbitmq_cves
 from ...detection_io import with_async_io_detection
 from ...stage_runtime import (
     AuditCommandPlan,
@@ -73,6 +74,7 @@ def build_rabbitmq_spec(args: Any) -> ModuleAuditSpec:
         auth=auth,
         capabilities=capabilities,
         data=data,
+        cve_collect=collect_rabbitmq_cves,
         lifecycle_state_factory=actions.RabbitMQLifecycleState,
         lifecycle_state_close=lambda state: state.close(),
         render=render.RabbitMQTextRenderer(debug=bool(getattr(args, "debug", False))),

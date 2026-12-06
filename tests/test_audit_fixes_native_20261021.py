@@ -20,6 +20,7 @@ from redposture_core.modules.clickhouse.discover.reader import ReadResult
 from redposture_core.modules.kafka import http_surfaces, stage, ui
 from redposture_core.modules.mongodb import actions as mongo
 from redposture_core.modules.postgres import actions as pg
+from tests.clickhouse_config_fixture import app_events_configuration
 
 
 @pytest.mark.parametrize("database", ["Mixed DB", "DB.with.dot", 'a"b'])
@@ -122,12 +123,16 @@ def test_nat04_resume_rejects_changed_scope_before_reads(tmp_path, monkeypatch, 
     _, reads = _clickhouse_fixture(monkeypatch)
     path = tmp_path / "checkpoint.json"
     config = engine.DiscoverConfig(checkpoint=path, chunk_rows=2, exclusions=("app.events.password",))
-    engine.run_discovery(None, host="audit", port=9000, config=config, query_rows=None)
+    engine.run_discovery(None, host="audit", port=9000, config=config, query_rows=app_events_configuration)
     before = path.read_bytes()
     reads.clear()
     with pytest.raises(ValueError, match="incompatible.*checkpoint|checkpoint.*incompatible"):
         engine.run_discovery(
-            None, host="audit", port=9000, config=replace(config, resume=True, **change), query_rows=None
+            None,
+            host="audit",
+            port=9000,
+            config=replace(config, resume=True, **change),
+            query_rows=app_events_configuration,
         )
     assert reads == []
     assert path.read_bytes() == before
@@ -137,14 +142,16 @@ def test_nat04_resume_rejects_legacy_checkpoint_with_unverifiable_scope(tmp_path
     _, reads = _clickhouse_fixture(monkeypatch)
     path = tmp_path / "checkpoint.json"
     config = engine.DiscoverConfig(checkpoint=path, chunk_rows=2)
-    engine.run_discovery(None, host="audit", port=9000, config=config, query_rows=None)
+    engine.run_discovery(None, host="audit", port=9000, config=config, query_rows=app_events_configuration)
     document = json.loads(path.read_text())
     document["targets"]["audit:9000"].pop("scan_signature", None)
     path.write_text(json.dumps(document))
     before = path.read_bytes()
     reads.clear()
     with pytest.raises(ValueError, match="incompatible.*checkpoint|checkpoint.*incompatible"):
-        engine.run_discovery(None, host="audit", port=9000, config=replace(config, resume=True), query_rows=None)
+        engine.run_discovery(
+            None, host="audit", port=9000, config=replace(config, resume=True), query_rows=app_events_configuration
+        )
     assert reads == []
     assert path.read_bytes() == before
 
@@ -152,10 +159,14 @@ def test_nat04_resume_rejects_legacy_checkpoint_with_unverifiable_scope(tmp_path
 def test_nat04_same_scope_resume_preserves_occurrences_and_allows_budget_change(tmp_path, monkeypatch):
     _, reads = _clickhouse_fixture(monkeypatch)
     config = engine.DiscoverConfig(checkpoint=tmp_path / "checkpoint.json", chunk_rows=2)
-    first = engine.run_discovery(None, host="audit", port=9000, config=config, query_rows=None)
+    first = engine.run_discovery(None, host="audit", port=9000, config=config, query_rows=app_events_configuration)
     reads.clear()
     resumed = engine.run_discovery(
-        None, host="audit", port=9000, config=replace(config, resume=True, max_seconds=60), query_rows=None
+        None,
+        host="audit",
+        port=9000,
+        config=replace(config, resume=True, max_seconds=60),
+        query_rows=app_events_configuration,
     )
     assert reads == []
     assert resumed["occurrence_count"] == first["occurrence_count"]

@@ -19,6 +19,7 @@ from redposture_core.clients.http_api import HttpResponse
 from redposture_core.discovery_values import DiskBackedText
 from redposture_core.modules.kafka import ui as kafka_ui
 from redposture_core.modules.portainer import actions as portainer_actions
+from redposture_core.modules.portainer import service_specs as portainer_service_specs
 
 CORPUS = Path(__file__).resolve().parents[1] / "tests/fixtures/discovery_accuracy/ui-holdout-v4.json"
 SHA256 = "5d80ab03c46ea810edd4edfbe00f7d3f29a545deab9f65e5d2df6ea12afd3ee6"
@@ -173,7 +174,7 @@ class UIHTTP:
                 return 200, {"ServerVersion": "27.5.1", "Swarm": {"LocalNodeState": "inactive"}}, {}
             if path.endswith("/system/df"):
                 return 200, {"LayersSize": 0, "Images": [], "Containers": [], "Volumes": []}, {}
-            if path.endswith(("/configs", "/secrets")):
+            if path.endswith(("/configs", "/secrets", "/services")):
                 return 503, {"message": "not a swarm manager"}, {}
             if path == "/api/stacks" or path.endswith(("/images/json", "/networks")):
                 return 200, [], {}
@@ -266,6 +267,7 @@ def run_case(case: dict[str, Any]) -> dict[str, Any]:
     }
     with (
         patch.object(web_panels, "HttpSessionPool", lambda **kw: pool),
+        patch.object(portainer_service_specs, "HttpSessionPool", lambda **kw: pool),
         patch("redposture_core.clients.http_session.HttpSessionPool", lambda **kw: pool),
     ):
         if product in HTTP_SURFACES:

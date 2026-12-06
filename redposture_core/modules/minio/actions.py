@@ -1120,9 +1120,34 @@ def capabilities_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
             _admin_probe_debug(cap.evidence, ctx.debug_emit)
     # The Admin API carries the authoritative server version; it overrides any
     # unauthenticated Server-header guess captured at detection time.
-    admin_version = _admin_info_version(client.admin_info(signed=True))
+    admin_response = client.admin_info(signed=True)
+    admin_version = _admin_info_version(admin_response)
     if admin_version:
         merged["version"] = admin_version
+    if (
+        bool(getattr(ctx.args, "enum_cve", False))
+        and admin_response.http_status == 200
+        and not admin_response.truncated
+        and not admin_response.transport_error
+    ):
+        try:
+            info = json.loads(admin_response.body)
+        except (ValueError, UnicodeError):
+            info = None
+        if isinstance(info, dict) and isinstance(info.get("servers"), list):
+            servers = info["servers"]
+            # Multiple returned servers prove distribution. A single row can
+            # be a filtered/incomplete view and does not prove standalone mode.
+            if len(servers) >= 2 and all(isinstance(server, dict) for server in servers):
+                merged.setdefault("cve_condition_observations", {})["minio.distributed_deployment"] = {
+                    "value": True,
+                    "source": "/minio/admin/v3/info",
+                    "servers": len(servers),
+                    "module": "minio",
+                    "host": str(ctx.host),
+                    "port": int(ctx.port),
+                    "scope": "selected_endpoint",
+                }
     admin_plane = (
         "ok"
         if merged["admin_capability"] in {"confirmed", "partial"}

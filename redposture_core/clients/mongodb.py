@@ -10,16 +10,28 @@ import ssl
 import struct
 import time
 from collections.abc import Callable, Iterable
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from typing import Any
 from urllib.parse import quote
 
+from ..detect_failures import mark_detection_failure_incomplete, note_detection_failure
 from ..discovery_spool import SpoolingRecords
 from ..discovery_values import DiskBackedText
 from ..scheduler import NestedSchedulerCancelled
 
 _DEFAULT_SERVER_SELECTION_MS = 1000
 _SYSTEM_DATABASES = {"admin", "config", "local"}
+_SCAN_FACTORY: ContextVar[Any] = ContextVar("mongodb_scan_factory", default=None)
+
+
+@contextmanager
+def scan_client_factory(factory: Any):
+    token = _SCAN_FACTORY.set(factory)
+    try:
+        yield
+    finally:
+        _SCAN_FACTORY.reset(token)
 
 
 class MongoDependencyError(RuntimeError):
@@ -402,6 +414,8 @@ def open_mongodb_client(
     mongo_client_cls: Any | None = None,
 ) -> Any:
     client_cls = mongo_client_cls
+    if client_cls is None and username is None and password is None:
+        client_cls = _SCAN_FACTORY.get()
     if client_cls is None:
         client_cls = _load_pymongo().MongoClient
     timeout_ms = max(100, int(float(timeout) * 1000))
@@ -444,6 +458,7 @@ class MongoAuditClient:
         _close_mongodb_client(self.client)
 
     def hello(self) -> dict[str, Any]:
+        mark_detection_failure_incomplete("mongodb_sdk_internal_attempts")
         try:
             result = _command(self.client, "admin", "hello")
         except Exception as exc:
@@ -452,12 +467,18 @@ class MongoAuditClient:
             except ImportError:
                 # Embedded callers may supply a client without the optional
                 # driver. Preserve their actual failure rather than masking it.
+                note_detection_failure(exc, operation="mongodb_hello")
                 raise exc from None
 
             # Only an unsupported command justifies the legacy spelling. A
             # selection/socket timeout must not receive a second full budget.
             if isinstance(exc, OperationFailure) and exc.code == 59:
-                result = _command(self.client, "admin", "isMaster")
+                note_detection_failure(exc, operation="mongodb_hello")
+                try:
+                    result = _command(self.client, "admin", "isMaster")
+                except Exception as legacy_error:
+                    note_detection_failure(legacy_error, operation="mongodb_legacy_hello")
+                    raise
             else:
                 # PyMongo wraps wire errors in ServerSelectionTimeoutError;
                 # retain the actual protocol failure instead of triggering
@@ -466,10 +487,22 @@ class MongoAuditClient:
                     topology = getattr(self.client, "topology_description", None)
                     descriptions = getattr(topology, "server_descriptions", None)
                     if callable(descriptions):
+                        protocol_error: BaseException | None = None
+                        protocol_only = True
                         for server in descriptions().values():
                             error = getattr(server, "error", None)
-                            if isinstance(error, ProtocolError):
-                                raise MongoClientError(f"mongodb protocol error: {error}") from exc
+                            if isinstance(error, BaseException):
+                                note_detection_failure(error, operation="mongodb_topology")
+                            if not isinstance(error, ProtocolError):
+                                protocol_only = False
+                            elif protocol_error is None:
+                                protocol_error = error
+                        if protocol_only and protocol_error is not None:
+                            # Selection expiry is not a socket timeout. Keep
+                            # the actual wire error as cause, so a later audit
+                            # observation cannot reclassify the wrapper.
+                            raise MongoClientError(f"mongodb protocol error: {protocol_error}") from protocol_error
+                note_detection_failure(exc, operation="mongodb_hello")
                 raise
         if not isinstance(result, dict):
             raise MongoNotMongoError("hello did not return a document")
@@ -505,7 +538,8 @@ class MongoAuditClient:
         coll = self.client[database][collection]
         try:
             return int(coll.estimated_document_count())
-        except Exception:
+        except Exception as exc:
+            note_detection_failure(exc, operation="mongodb_count_documents")
             # The exact fallback is useful for views/engines that do not
             # support estimated counts.  If it also fails, surface that error
             # so the audit can report a partial collection result instead of

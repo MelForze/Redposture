@@ -109,6 +109,8 @@ class LabelledBackendEmulator:
             value = {"indices": [{"name": index, "attributes": ["open"]}]}
         elif "/_mapping" in request.path:
             value = {index: {"mappings": {"properties": {}}}}
+        elif "/_alias?" in request.path:
+            value = {index: {"aliases": {}}}
         elif "/_settings" in request.path and not request.path.startswith(("/_cluster", "/_nodes")):
             value = {index: {"settings": {}}}
         elif "/_pit?" in request.path:

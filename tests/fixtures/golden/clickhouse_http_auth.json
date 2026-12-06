@@ -11,7 +11,7 @@
       "sql": "not_requested",
       "tables": "ok"
     },
-    "admin_capability": false,
+    "admin_capability": true,
     "auth_required": true,
     "auth_status": "valid",
     "auth_transport_attempts": 1,
@@ -19,7 +19,7 @@
     "credential_attempts": [
       {
         "credential_capabilities": {
-          "admin_capability": false,
+          "admin_capability": true,
           "capability_error": null,
           "database_count": 7,
           "execute_capability": true,
@@ -40,7 +40,7 @@
       }
     ],
     "credential_capabilities": {
-      "admin_capability": false,
+      "admin_capability": true,
       "capability_error": null,
       "database_count": 7,
       "execute_capability": true,
@@ -67,6 +67,21 @@
     ],
     "default_credentials": false,
     "defcreds_enabled": false,
+    "detect_retry_evidence": {
+      "counts": {
+        "opaque": 1
+      },
+      "module": "clickhouse",
+      "observation_complete": false,
+      "opaque_reasons": [
+        "clickhouse_sdk_internal_attempts"
+      ],
+      "operations": {
+        "clickhouse_connect": 1
+      },
+      "source": "typed_transport_failures",
+      "timeout_seen": false
+    },
     "detection_error_kind": "auth",
     "detection_signals": [
       "clickhouse.probe",

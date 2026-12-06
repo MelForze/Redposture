@@ -2,23 +2,25 @@
   {
     "auth_db": "admin",
     "auth_required": true,
+    "auth_required_error": null,
     "capabilities": {
+      "can_count_documents": true,
       "can_list_collections": true,
       "can_list_databases": true,
       "can_list_indexes": null,
-      "can_read_documents": true,
+      "can_read_documents": null,
       "can_run_command": null
     },
     "capability_coverage": {
+      "can_count_documents": {
+        "failures": 0,
+        "state": "allowed",
+        "successes": 4
+      },
       "can_list_collections": {
         "failures": 0,
         "state": "allowed",
         "successes": 2
-      },
-      "can_read_documents": {
-        "failures": 0,
-        "state": "allowed",
-        "successes": 4
       }
     },
     "collection_targets": [],

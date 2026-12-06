@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import ssl
 import threading
@@ -20,7 +21,29 @@ from ..http_headers import merge_custom_http_headers
 from ..network_proxy import ProxyConfig, open_connection_via_proxy, parse_proxy_config
 from . import transport
 from .http_redirects import NoAutomaticRedirects, follow_redirects
+from .http_tls import STANDARD_HTTPS_CONNECTION, FragmentingHTTPSConnection
 from .tls_cache import shared_client_ssl_context
+
+_STANDARD_HTTPS_HANDLER = urllib.request.HTTPSHandler
+_STANDARD_HTTPS_OPEN = _STANDARD_HTTPS_HANDLER.https_open
+_STANDARD_HTTP_CONNECT = http.client.HTTPConnection.connect
+_STANDARD_HTTPS_CONNECT = http.client.HTTPSConnection.connect
+
+
+class _FragmentingHTTPSHandler(_STANDARD_HTTPS_HANDLER):
+    """Keep urllib's HTTP policy while sharing the existing target TLS framing."""
+
+    _context: ssl.SSLContext
+
+    def https_open(self, request: urllib.request.Request) -> Any:
+        if (
+            http.client.HTTPSConnection is not STANDARD_HTTPS_CONNECTION
+            or _STANDARD_HTTPS_HANDLER.https_open is not _STANDARD_HTTPS_OPEN
+            or getattr(http.client.HTTPConnection, "connect", None) is not _STANDARD_HTTP_CONNECT
+            or getattr(http.client.HTTPSConnection, "connect", None) is not _STANDARD_HTTPS_CONNECT
+        ):
+            return super().https_open(request)
+        return self.do_open(FragmentingHTTPSConnection, request, context=self._context)
 
 
 @dataclass(frozen=True)
@@ -58,6 +81,7 @@ class HttpResponse:
     request_url: str | None = None
     final_url: str | None = None
     redirect_history: tuple[str, ...] = ()
+    foreign_protocol: str | None = None
 
     @property
     def text(self) -> str:
@@ -313,7 +337,16 @@ def _url_origin(url: str) -> tuple[str, str, int | None]:
 def _open_http_request(
     request: urllib.request.Request, *, timeout: float, context: ssl.SSLContext | None = None
 ) -> Any:
-    opener = urllib.request.build_opener(NoAutomaticRedirects(), urllib.request.HTTPSHandler(context=context))
+    handler = (
+        _FragmentingHTTPSHandler
+        if urllib.request.HTTPSHandler is _STANDARD_HTTPS_HANDLER
+        and urllib.request.HTTPSHandler.https_open is _STANDARD_HTTPS_OPEN
+        and http.client.HTTPSConnection is STANDARD_HTTPS_CONNECTION
+        and getattr(http.client.HTTPConnection, "connect", None) is _STANDARD_HTTP_CONNECT
+        and getattr(http.client.HTTPSConnection, "connect", None) is _STANDARD_HTTPS_CONNECT
+        else urllib.request.HTTPSHandler
+    )
+    opener = urllib.request.build_opener(NoAutomaticRedirects(), handler(context=context))
     return opener.open(request, timeout=timeout)
 
 

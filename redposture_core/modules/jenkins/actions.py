@@ -1289,6 +1289,13 @@ def data_record(ctx: Any, prior: dict[str, Any]) -> dict[str, Any]:
                 for item in plugins
             ]
             valid.sort(key=lambda item: item["short_name"])
+            if bool(getattr(args, "enum_cve", False)):
+                result["cve_plugin_inventory"] = {
+                    "status": "partial" if result.get("plugins_partial") else "complete",
+                    "components": valid,
+                    "source": "/pluginManager/api/json",
+                    "scope": "selected_controller_access_context",
+                }
             result["plugins"] = valid[: _limit(getattr(args, "show_plugins", None), _MAX_PLUGINS, _MAX_PLUGINS)]
             result["plugins_access"] = "allowed"
             result["plugins_count"] = len(valid)

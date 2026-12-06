@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from functools import lru_cache
 from typing import Any
 
+from ...clients.foreign_protocol import TargetTlsForeignResponse, exception_protocol_evidence
 from ...clients.http_api import (
     HttpApiClient,
     HttpClientConfig,
@@ -21,6 +22,7 @@ from ...clients.http_api import (
 )
 from ...clients.http_redirects import follow_redirects, http_origin
 from ...clients.http_session import HttpSessionPool
+from ...clients.http_tls import https_connection
 from ...clients.tls_cache import clear_tls_context_cache, shared_client_ssl_context
 from ...http_headers import merge_custom_http_headers
 
@@ -122,7 +124,7 @@ class KubeApiHttpSession:
         self._stats["connections"] += 1
         scheme, host, port = self._connection_origin
         if scheme == "https":
-            return http.client.HTTPSConnection(
+            return https_connection(
                 host,
                 port,
                 timeout=self.timeout,
@@ -248,7 +250,15 @@ class KubeApiHttpSession:
                 return self._request_once(
                     method, path, headers, body, timeout=timeout, response_size_cap=response_size_cap
                 )
-            return HttpResponse(status=0, body=b"", headers={}, error=normalize_http_error(exc))
+            return HttpResponse(
+                status=0,
+                body=b"",
+                headers={},
+                error=normalize_http_error(exc),
+                foreign_protocol=exception_protocol_evidence(exc)
+                if isinstance(exc, TargetTlsForeignResponse)
+                else None,
+            )
         finally:
             if response is not None:
                 try:

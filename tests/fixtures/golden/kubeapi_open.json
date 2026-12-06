@@ -14,10 +14,175 @@
     "configmaps_error": "configmaps is forbidden: User \"system:anonymous\" cannot list resource \"configmaps\" in API group \"\" at the cluster scope",
     "configmaps_partial": true,
     "content_discovery": {
-      "bytes_inspected": 38,
-      "bytes_read": 57250,
+      "bytes_inspected": 7145,
       "emitted_fingerprints": [],
-      "findings": [],
+      "findings": [
+        {
+          "confidence": "medium",
+          "detectors": [
+            "sensitive_field",
+            "plausible_value"
+          ],
+          "fingerprint": "<DOCKER_ID>",
+          "locations": [
+            {
+              "namespace": "kube-system",
+              "object": "coredns",
+              "object_path": "$.workloads.deployments.kube-system.coredns.metadata.annotations[\"objectset.rio.cattle.io/applied\"].spec.template.spec.tolerations[0].key",
+              "resource": "deployments",
+              "resource_version": "448",
+              "source": "anonymous",
+              "source_kind": "workload_literal",
+              "uid": "a97757e6-43f5-4dff-b54e-<DOCKER_HEX>"
+            },
+            {
+              "namespace": "kube-system",
+              "object": "local-path-provisioner",
+              "object_path": "$.workloads.deployments.kube-system.local-path-provisioner.metadata.annotations[\"objectset.rio.cattle.io/applied\"].spec.template.spec.tolerations[0].key",
+              "resource": "deployments",
+              "resource_version": "427",
+              "source": "anonymous",
+              "source_kind": "workload_literal",
+              "uid": "3d411ac9-b427-41f7-b291-<DOCKER_HEX>"
+            },
+            {
+              "namespace": "kube-system",
+              "object": "coredns-ccb96694c",
+              "object_path": "$.workloads.replicasets.kube-system.coredns-ccb96694c.metadata.annotations[\"objectset.rio.cattle.io/applied\"].spec.template.spec.tolerations[0].key",
+              "resource": "replicasets",
+              "resource_version": "447",
+              "source": "anonymous",
+              "source_kind": "workload_literal",
+              "uid": "d329ab21-0881-4dc0-8bb6-<DOCKER_HEX>"
+            },
+            {
+              "namespace": "kube-system",
+              "object": "local-path-provisioner-5b5f758bcf",
+              "object_path": "$.workloads.replicasets.kube-system.local-path-provisioner-5b5f758bcf.metadata.annotations[\"objectset.rio.cattle.io/applied\"].spec.template.spec.tolerations[0].key",
+              "resource": "replicasets",
+              "resource_version": "426",
+              "source": "anonymous",
+              "source_kind": "workload_literal",
+              "uid": "5cf0ebc8-cc60-4d43-bf12-<DOCKER_HEX>"
+            }
+          ],
+          "object_path": "$.workloads.deployments.kube-system.coredns.metadata.annotations[\"objectset.rio.cattle.io/applied\"].spec.template.spec.tolerations[0].key",
+          "occurrence_count": 4,
+          "source": "anonymous",
+          "type": "generic_secret",
+          "value": "CriticalAddonsOnly"
+        },
+        {
+          "confidence": "medium",
+          "detectors": [
+            "sensitive_field",
+            "plausible_value"
+          ],
+          "fingerprint": "<DOCKER_ID>",
+          "locations": [
+            {
+              "namespace": "kube-system",
+              "object": "coredns",
+              "object_path": "$.workloads.deployments.kube-system.coredns.metadata.annotations[\"objectset.rio.cattle.io/applied\"].spec.template.spec.tolerations[1].key",
+              "resource": "deployments",
+              "resource_version": "448",
+              "source": "anonymous",
+              "source_kind": "workload_literal",
+              "uid": "a97757e6-43f5-4dff-b54e-<DOCKER_HEX>"
+            },
+            {
+              "namespace": "kube-system",
+              "object": "local-path-provisioner",
+              "object_path": "$.workloads.deployments.kube-system.local-path-provisioner.metadata.annotations[\"objectset.rio.cattle.io/applied\"].spec.template.spec.tolerations[1].key",
+              "resource": "deployments",
+              "resource_version": "427",
+              "source": "anonymous",
+              "source_kind": "workload_literal",
+              "uid": "3d411ac9-b427-41f7-b291-<DOCKER_HEX>"
+            },
+            {
+              "namespace": "kube-system",
+              "object": "coredns-ccb96694c",
+              "object_path": "$.workloads.replicasets.kube-system.coredns-ccb96694c.metadata.annotations[\"objectset.rio.cattle.io/applied\"].spec.template.spec.tolerations[1].key",
+              "resource": "replicasets",
+              "resource_version": "447",
+              "source": "anonymous",
+              "source_kind": "workload_literal",
+              "uid": "d329ab21-0881-4dc0-8bb6-<DOCKER_HEX>"
+            },
+            {
+              "namespace": "kube-system",
+              "object": "local-path-provisioner-5b5f758bcf",
+              "object_path": "$.workloads.replicasets.kube-system.local-path-provisioner-5b5f758bcf.metadata.annotations[\"objectset.rio.cattle.io/applied\"].spec.template.spec.tolerations[1].key",
+              "resource": "replicasets",
+              "resource_version": "426",
+              "source": "anonymous",
+              "source_kind": "workload_literal",
+              "uid": "5cf0ebc8-cc60-4d43-bf12-<DOCKER_HEX>"
+            }
+          ],
+          "object_path": "$.workloads.deployments.kube-system.coredns.metadata.annotations[\"objectset.rio.cattle.io/applied\"].spec.template.spec.tolerations[1].key",
+          "occurrence_count": 4,
+          "source": "anonymous",
+          "type": "generic_secret",
+          "value": "node-role.kubernetes.io/control-plane"
+        },
+        {
+          "confidence": "medium",
+          "detectors": [
+            "sensitive_field",
+            "plausible_value"
+          ],
+          "fingerprint": "<DOCKER_ID>",
+          "locations": [
+            {
+              "namespace": "kube-system",
+              "object": "coredns",
+              "object_path": "$.workloads.deployments.kube-system.coredns.metadata.annotations[\"objectset.rio.cattle.io/applied\"].spec.template.spec.tolerations[2].key",
+              "resource": "deployments",
+              "resource_version": "448",
+              "source": "anonymous",
+              "source_kind": "workload_literal",
+              "uid": "a97757e6-43f5-4dff-b54e-<DOCKER_HEX>"
+            },
+            {
+              "namespace": "kube-system",
+              "object": "local-path-provisioner",
+              "object_path": "$.workloads.deployments.kube-system.local-path-provisioner.metadata.annotations[\"objectset.rio.cattle.io/applied\"].spec.template.spec.tolerations[2].key",
+              "resource": "deployments",
+              "resource_version": "427",
+              "source": "anonymous",
+              "source_kind": "workload_literal",
+              "uid": "3d411ac9-b427-41f7-b291-<DOCKER_HEX>"
+            },
+            {
+              "namespace": "kube-system",
+              "object": "coredns-ccb96694c",
+              "object_path": "$.workloads.replicasets.kube-system.coredns-ccb96694c.metadata.annotations[\"objectset.rio.cattle.io/applied\"].spec.template.spec.tolerations[2].key",
+              "resource": "replicasets",
+              "resource_version": "447",
+              "source": "anonymous",
+              "source_kind": "workload_literal",
+              "uid": "d329ab21-0881-4dc0-8bb6-<DOCKER_HEX>"
+            },
+            {
+              "namespace": "kube-system",
+              "object": "local-path-provisioner-5b5f758bcf",
+              "object_path": "$.workloads.replicasets.kube-system.local-path-provisioner-5b5f758bcf.metadata.annotations[\"objectset.rio.cattle.io/applied\"].spec.template.spec.tolerations[2].key",
+              "resource": "replicasets",
+              "resource_version": "426",
+              "source": "anonymous",
+              "source_kind": "workload_literal",
+              "uid": "5cf0ebc8-cc60-4d43-bf12-<DOCKER_HEX>"
+            }
+          ],
+          "object_path": "$.workloads.deployments.kube-system.coredns.metadata.annotations[\"objectset.rio.cattle.io/applied\"].spec.template.spec.tolerations[2].key",
+          "occurrence_count": 4,
+          "source": "anonymous",
+          "type": "generic_secret",
+          "value": "node-role.kubernetes.io/master"
+        }
+      ],
       "live_emitted": false,
       "partial_reasons": [
         "secrets: access_denied: secrets is forbidden: User \"system:anonymous\" cannot list resource \"secrets\" in API group \"\" at the cluster scope",

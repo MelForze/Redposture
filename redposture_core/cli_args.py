@@ -395,7 +395,7 @@ def _add_scan_host_flags(parser: argparse.ArgumentParser, *, include_profiles: b
             dest="enum_cve",
             action="store_true",
             default=False,
-            help="Match the detected product version against the bundled offline CVE catalog.",
+            help="Match product/component versions against the bundled CVE catalog and evaluate read-only applicability evidence.",
         )
     parser.add_argument(
         "--proxy",
@@ -546,7 +546,10 @@ def _build_selfcert_option_parser() -> argparse.ArgumentParser:
 
 
 _ROOT_HELP_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
-    ("Functional modules", (("spray", "credential verification across services"),)),
+    (
+        "Functional modules",
+        (("scan", "service discovery across modules"), ("spray", "credential verification across services")),
+    ),
     (
         "Protocol & callback checks",
         (
@@ -577,6 +580,20 @@ _ROOT_HELP_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ("kubeapi", "namespaces and workloads"),
             ("proxmox", "nodes, VMs, storage"),
             ("rabbitmq", "users, queues, permissions"),
+            ("wazuh", "Manager, Indexer and Dashboard access"),
+        ),
+    ),
+    (
+        "Read-only inventory",
+        (
+            ("zabbix", "monitoring API metadata"),
+            ("veeam", "Backup & Replication server and repository metadata"),
+            ("ksc", "Administration Server, policies and task settings"),
+            ("awx", "automation inventory metadata"),
+            ("splunk", "management API metadata"),
+            ("graylog", "cluster metadata"),
+            ("netbox", "infrastructure inventory metadata"),
+            ("fleetdm", "device management inventory metadata"),
         ),
     ),
     (
@@ -600,6 +617,7 @@ _ROOT_HELP_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ("nexus", "repositories and components"),
         ),
     ),
+    ("VMware", (("vmware", "server credentials, CVEs and saved inventory"),)),
 )
 
 
@@ -732,7 +750,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if raw_argv[0] == COMMAND_LISTEN:
         parser.error("direct 'listen' mode removed; use 'exporters trigger ...'")
 
-    if raw_argv[0] == "scan" or (len(raw_argv) >= 2 and raw_argv[:2] == [COMMAND_EXPORTERS, "scan"]):
+    if len(raw_argv) >= 2 and raw_argv[:2] == [COMMAND_EXPORTERS, "scan"]:
         parser.error("'exporters scan' was removed; use 'exporters collect ...' or 'exporters trigger ...'")
     if raw_argv[0] == COMMAND_COLLECT:
         parser.error("direct 'collect' mode removed; use 'exporters collect ...'")

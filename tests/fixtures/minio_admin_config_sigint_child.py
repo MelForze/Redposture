@@ -238,8 +238,8 @@ def track(*arguments, **kwargs):
     try:
         return original(*arguments, **kwargs)
     finally:
-        DONE.set()
         save("worker_done.json", {"done": True})
+        DONE.set()
 
 
 for method_name, replacement in (("_run_target_pipeline", track),):

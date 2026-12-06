@@ -8,6 +8,7 @@ from ...audit_models import AuditRecord
 from ...clients.async_clickhouse_detect import NativeClickHouseIO
 from ...clients.async_http_detect import AsyncHttpFallback
 from ...detect_backoff import detect_backoff
+from ...detect_failures import note_detection_failure
 from ...detection_io import DetectCall, DetectDelay
 from . import actions
 
@@ -50,6 +51,7 @@ async def detect(ctx: Any, _http: Any, options: Any) -> AuditRecord:
             except AsyncHttpFallback:
                 raise
             except Exception as exc:
+                note_detection_failure(exc, operation="clickhouse_detect")
                 step = steps.throw(exc)
             else:
                 step = steps.send(value)

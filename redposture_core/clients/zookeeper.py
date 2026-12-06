@@ -52,7 +52,7 @@ _CONNECTION_REFUSED_PREFIX = "connection refused"
 _CONNECTION_TIMEOUT_PREFIX = "connection timeout"
 _UNEXPECTED_EOF_PREFIX = "unexpected eof"
 _ZK_FOUR_LETTER_MAX_RESPONSE = 1024 * 1024
-_ZK_FOUR_LETTER_COMMANDS = frozenset({"srvr", "stat", "mntr", "isro"})
+_ZK_FOUR_LETTER_COMMANDS = frozenset({"srvr", "stat", "mntr", "isro", "conf"})
 
 ZkTransportMode = Literal["auto", "plaintext", "tls"]
 
@@ -421,7 +421,13 @@ def _open_zk_socket_detect_steps(
         return raw_sock
     try:
         context = _build_tls_context(config)
-        wrapped = yield _DetectCall(context.wrap_socket, (raw_sock,), {"server_hostname": host})
+        from .scan_tls import scan_tls_enabled, wrap_scan_tls
+
+        wrapped = yield (
+            _DetectCall(wrap_scan_tls, (context, raw_sock), {"server_hostname": host})
+            if scan_tls_enabled()
+            else _DetectCall(context.wrap_socket, (raw_sock,), {"server_hostname": host})
+        )
         yield _DetectCall(wrapped.settimeout, (timeout,), {})
         return wrapped
     except Exception:
@@ -832,6 +838,9 @@ class _ZkClient:
                 self.selected_transport = transport
                 return
             except (TimeoutError, ConnectionError, OSError, ValueError, ssl.SSLError) as exc:
+                from ..detect_failures import note_detection_failure
+
+                note_detection_failure(exc, operation=transport + "_connect")
                 failures.append((transport, exc))
                 self._close_socket_only()
                 if not _transport_error_allows_fallback(
@@ -863,6 +872,9 @@ class _ZkClient:
             try:
                 yield _DetectCall(self._connect_once, (transport,), {})
             except (TimeoutError, ConnectionError, OSError, ValueError, ssl.SSLError) as exc:
+                from ..detect_failures import note_detection_failure
+
+                note_detection_failure(exc, operation=transport + "_connect")
                 failures.append((transport, exc))
                 self._close_socket_only()
                 if not _transport_error_allows_fallback(
@@ -873,6 +885,9 @@ class _ZkClient:
             try:
                 root = yield _DetectCall(self.get_children2, ("/",), {})
             except (TimeoutError, ConnectionError, OSError, ValueError, ssl.SSLError) as exc:
+                from ..detect_failures import note_detection_failure
+
+                note_detection_failure(exc, operation=transport + "_root")
                 failures.append((transport, exc))
                 self._close_socket_only()
                 if not _transport_error_allows_fallback(

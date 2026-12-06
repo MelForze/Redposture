@@ -497,9 +497,12 @@ def test_cursor_failure_is_not_a_complete_count_and_getmore_is_not_replayed(monk
     client.close()
 
 
-def test_large_metadata_count_spills_dedup_and_removes_the_temporary_database(monkeypatch):
+def test_large_metadata_count_spills_dedup_and_removes_the_temporary_database(monkeypatch, tmp_path):
     import tempfile
-    from pathlib import Path
+
+    # Other Python CI jobs create and remove discovery spools concurrently.
+    # Check this test's own files rather than the shared system temp directory.
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
 
     peer = Peer()
     original = peer.reply
@@ -514,8 +517,7 @@ def test_large_metadata_count_spills_dedup_and_removes_the_temporary_database(mo
         return original(doc)
 
     monkeypatch.setattr(peer, "reply", pages)
-    before = set(Path(tempfile.gettempdir()).glob("redposture-discover-*"))
     client = connect(monkeypatch, peer)
     assert client.count_collection_names("analytics") == 1000
-    assert set(Path(tempfile.gettempdir()).glob("redposture-discover-*")) == before
+    assert not list(tmp_path.iterdir())
     client.close()

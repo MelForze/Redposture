@@ -10,6 +10,7 @@ from ...audit_models import AuditRecord
 from ...clients.http_api import infer_http_base_path
 from ...clients.http_session import HttpSessionPool
 from ...console import Console
+from ...cve_collectors import collect_consul_cves
 from ...scheduler import NestedSchedulerCancelled
 from ...show_limits import dump_flag_enabled, dump_flag_limit
 from ...stage_runtime import (
@@ -185,6 +186,7 @@ def build_consul_spec(args: Any) -> ModuleAuditSpec:
             "credential_state",
             "credential_verification_reason",
         ),
+        cve_collect=collect_consul_cves,
     )
 
     from .async_detect import bind

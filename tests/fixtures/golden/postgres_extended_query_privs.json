@@ -77,7 +77,7 @@
       {
         "description": "OS command execution via server program role",
         "error": null,
-        "evidence": "pg_has_role(..., 'pg_execute_server_program', 'MEMBER')=True",
+        "evidence": "usable or assumable pg_execute_server_program role=True",
         "id": "pg_execute_server_program_role",
         "severity": "HIGH",
         "vulnerable": true

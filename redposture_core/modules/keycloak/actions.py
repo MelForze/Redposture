@@ -163,6 +163,46 @@ def _token_realm_hint(token: str) -> str | None:
         return None
 
 
+def _token_has_master_admin_role(token: str) -> bool:
+    """Return whether an accepted token explicitly carries Keycloak's server-admin role.
+
+    The caller must first establish that this exact token was accepted by the
+    target. Decoding claims alone is not authentication. This role is required
+    before an incomplete-looking accessible-realm inventory can support a
+    server-wide negative CVE fact.
+    """
+    parts = token.split(".")
+    if len(parts) != 3 or len(parts[1]) > 16384:
+        return False
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+    except (ValueError, UnicodeError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    issuer = payload.get("iss")
+    if not isinstance(issuer, str):
+        return False
+    try:
+        issuer_url = urlsplit(issuer)
+    except ValueError:
+        return False
+    match = _REALM_PATH.match(issuer_url.path)
+    if (
+        issuer_url.scheme not in {"http", "https"}
+        or not issuer_url.hostname
+        or issuer_url.query
+        or issuer_url.fragment
+        or match is None
+        or issuer_url.path != f"{match.group('base')}/realms/{match.group('realm')}"
+        or unquote(match.group("realm")) != "master"
+    ):
+        return False
+    realm_access = payload.get("realm_access")
+    roles = realm_access.get("roles") if isinstance(realm_access, dict) else None
+    return isinstance(roles, list) and "admin" in roles
+
+
 def _json_object(response: HttpResponse) -> dict[str, Any] | None:
     if response.error or response.status != 200 or response.truncated:
         return None

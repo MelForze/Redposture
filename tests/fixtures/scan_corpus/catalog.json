@@ -1,0 +1,470 @@
+{
+  "schema_version": 2,
+  "kind": "wire_mocks_not_real_products",
+  "products": [
+    {
+      "module": "airflow",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "consul",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "docker",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "elastic",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "etcd",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "gitlab",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "grafana",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "jenkins",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "keycloak",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "vault",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "nomad",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "jupyter",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "kubeapi",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "minio",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "proxmox",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "qdrant",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "rabbitmq",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "docker-registry",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "harbor",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "nexus",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "spark",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "yarn",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "portainer",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "clickhouse",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": false,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "grpc",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": false,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "kafka",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": false,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "keeper",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": false,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "mongodb",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": false,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "oracle",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": false,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "postgres",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": false,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "redis",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": false,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "zookeeper",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": false,
+      "version_variants": 1,
+      "reference": "tests/test_network_fingerprint_matrix.py"
+    },
+    {
+      "module": "zabbix",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 2,
+      "reference": "tests/test_inventory_zabbix.py"
+    },
+    {
+      "module": "veeam",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 2,
+      "reference": "tests/test_inventory_cli.py"
+    },
+    {
+      "module": "ksc",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 2,
+      "reference": "tests/test_inventory_ksc.py"
+    },
+    {
+      "module": "awx",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 2,
+      "reference": "tests/test_inventory_awx.py"
+    },
+    {
+      "module": "splunk",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 2,
+      "reference": "tests/test_inventory_splunk.py"
+    },
+    {
+      "module": "graylog",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 2,
+      "reference": "tests/test_inventory_graylog.py"
+    },
+    {
+      "module": "netbox",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 2,
+      "reference": "tests/test_inventory_netbox.py"
+    },
+    {
+      "module": "fleetdm",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 2,
+      "reference": "tests/test_inventory_fleetdm.py"
+    },
+    {
+      "module": "vmware",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 2,
+      "reference": "tests/test_vmware_live.py"
+    },
+    {
+      "module": "wazuh",
+      "positive": true,
+      "direct": true,
+      "socks_one_tunnel": true,
+      "tls": true,
+      "base_path": true,
+      "version_variants": 2,
+      "reference": "tests/test_wazuh_http.py"
+    }
+  ],
+  "cross_product_matrix": {
+    "total_pairs": 1764,
+    "existing_legacy_pairs": 1024,
+    "existing_new_product_pairs": 420,
+    "added_legacy_to_new_pairs": 320,
+    "status": "declared_contracts_runtime_results_separate",
+    "existing_reference": "tests/test_network_fingerprint_matrix.py; tests/test_scan_corpus.py",
+    "added_reference": "tests/test_scan_corpus.py::test_missing_legacy_product_to_new_api_detector_pairs_are_negative"
+  },
+  "wire_models": {
+    "timing": "opt_in_response_delay_and_fragment_pause",
+    "framing": "opt_in_fragment_bytes",
+    "reuse": "opt_in_http_keep_alive",
+    "redis_foreign": "opt_in_resp_arity_unknown_command_post_close_tls_silence",
+    "routes": "opt_in_exact_method_path_overrides",
+    "notes": "Wire mocks, not measurements of real products. No latency or foreign response changes enabled by default."
+  },
+  "scale_layout": {
+    "builder": "tests.scan_scale_catalog.scale_product_assignments",
+    "products": 42,
+    "replicas": 3,
+    "expected_positive_labels": 126,
+    "ports": 50000,
+    "run_status": "not_run",
+    "notes": "Label preparation only. Stand caller must select independent negatives and measure results."
+  },
+  "quality_layout": {
+    "builder": "tests.scan_scale_catalog.build_scale_manifest",
+    "preparer": ".redposture/qa/scan-followthrough-20261204/prepare_42type_layout.py",
+    "products": 42,
+    "replicas": 3,
+    "target_count": 504,
+    "logical_checks": 21168,
+    "expected_positive_labels": 126,
+    "negative_targets": 378,
+    "negative_profiles": [
+      "http_404",
+      "generic_version_json",
+      "ssh_banner",
+      "opaque_auth_wall"
+    ],
+    "run_status": "not_run",
+    "notes": "Prepare and serve separately; this is branch/identity quality coverage, not a 50000-target resource benchmark."
+  }
+}

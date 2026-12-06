@@ -136,6 +136,24 @@ def test_partial_native_version_response_requests_original_client(monkeypatch):
         )
 
 
+@pytest.mark.parametrize("native", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("status", [401, 403])
+@pytest.mark.parametrize("version", [VERSION, {"version": "11.0.0"}, None])
+def test_generic_auth_wall_needs_independent_proxmox_version(monkeypatch, native, status, version):
+    record, calls = _detect(
+        monkeypatch,
+        native=native,
+        replies={
+            "/access": (status, {"message": "Unauthorized"}, {"Server": "nginx"}, None),
+            "/version": (200, {"data": version}, {"Server": "nginx"}, None),
+        },
+    )
+    assert [path for path, _ in calls] == ["/access", "/version"]
+    assert record["is_proxmox"] is (version == VERSION)
+    assert record["auth_required"] is (True if version == VERSION else None)
+    assert record["auth_attempts"] == []
+
+
 def test_unknown_auth_banner_is_honest_and_ansi_free():
     record = {"host": "127.0.0.1", "port": 8006, "is_proxmox": True, "status": "auth_unknown", "auth_required": None}
     line = actions._format_detect_record(record, "txt")

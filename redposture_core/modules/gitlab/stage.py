@@ -11,6 +11,9 @@ from ...audit_config import AuditConfig
 from ...audit_models import AuditRecord
 from ...clients.http_api import http_target_context, infer_http_base_path
 from ...console import Console
+from ...cve_collectors import collect_gitlab_cves
+from ...cve_enrichment import CveCollectorChain
+from ...cve_readonly_gitlab_nexus import collect_gitlab_additional_cves
 from ...scheduler import NestedSchedulerCancelled
 from ...stage_runtime import (
     AuditCommandPlan,
@@ -353,6 +356,9 @@ def build_gitlab_spec(args: Any) -> ModuleAuditSpec:
         data=_data if use_lifecycle_hooks else None,
         lifecycle_state_factory=gitlab_combined_state_factory if use_lifecycle_hooks else None,
         lifecycle_state_close=(lambda state: state.close()) if use_lifecycle_hooks else None,
+        cve_collect=CveCollectorChain(collect_gitlab_cves, collect_gitlab_additional_cves)
+        if use_lifecycle_hooks
+        else None,
         deep_gate=(
             lambda record: (
                 str(record.status or "") in {"detected", "valid_credentials", "invalid_credentials"},

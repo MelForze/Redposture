@@ -87,6 +87,10 @@ class _GrafanaDestinationHandler(BaseHTTPRequestHandler):
 
 class _TunnelProxy(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
+    # The fixture must admit a normal Scan worker burst before the handler
+    # threads start. The stdlib default of five silently resets queued tunnels
+    # on macOS and can hide even a known-positive service from the test.
+    request_queue_size = 128
     daemon_threads = True
 
     def __init__(self, scheme: str) -> None:
@@ -179,8 +183,15 @@ class _TunnelHandler(socketserver.BaseRequestHandler):
                 _recv_exact(client, count)
                 client.sendall(b"\x05\x00")
                 version, command, _reserved, atyp = _recv_exact(client, 4)
-                assert (version, command, atyp) == (5, 1, 3)
-                host = _recv_exact(client, _recv_exact(client, 1)[0]).decode("idna")
+                assert (version, command) == (5, 1)
+                if atyp == 3:
+                    host = _recv_exact(client, _recv_exact(client, 1)[0]).decode("idna")
+                elif atyp == 1:
+                    host = socket.inet_ntop(socket.AF_INET, _recv_exact(client, 4))
+                elif atyp == 4:
+                    host = socket.inet_ntop(socket.AF_INET6, _recv_exact(client, 16))
+                else:
+                    raise ValueError("unsupported SOCKS5 address type")
                 port = int.from_bytes(_recv_exact(client, 2), "big")
                 server.record(host, port)
                 upstream = socket.create_connection(("127.0.0.1", port), timeout=2)

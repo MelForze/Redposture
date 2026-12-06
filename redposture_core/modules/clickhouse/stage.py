@@ -8,6 +8,7 @@ from typing import Any
 from ...audit_config import AuditConfig
 from ...audit_models import AuditRecord
 from ...console import Console
+from ...cve_collectors import collect_clickhouse_cves
 from ...discovery_options import DEFAULT_DISCOVER_TIME
 from ...shell_capture import CommandResult, ShellView
 from ...show_limits import dump_flag_enabled, dump_flag_limit, show_flag_enabled, show_flag_limit
@@ -192,6 +193,7 @@ def build_clickhouse_spec(args: Any) -> ModuleAuditSpec:
         async_detect_sync_hook=_detect if use_lifecycle_hooks else None,
         auth=_auth if use_lifecycle_hooks else None,
         data=_data if use_lifecycle_hooks else None,
+        cve_collect=collect_clickhouse_cves,
         lifecycle_state_factory=_state_factory if use_lifecycle_hooks else None,
         lifecycle_state_close=(lambda state: state.close()) if use_lifecycle_hooks else None,
         deep_gate=_deep_gate,

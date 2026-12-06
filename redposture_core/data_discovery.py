@@ -81,6 +81,7 @@ DISCOVERY_MODULES = frozenset(
     }
 )
 _FIELDS: dict[str, tuple[str, ...]] = {
+    "vmware": ("vmware_metadata",),
     "docker": ("docker_metadata",),
     "rabbitmq": ("rabbitmq_metadata",),
     "grafana": ("grafana_metadata",),
@@ -391,6 +392,12 @@ def _items(module: str, record: Mapping[str, Any]) -> Iterable[tuple[str, Any]]:
 
 def _source_items(module: str, record: Mapping[str, Any]) -> Iterable[tuple[str, Any, dict[str, Any]]]:
     """Attach real IDs or explicit read-order locators without guessing keys."""
+    if module == "vmware":
+        sources = record.get("vmware_metadata")
+        if isinstance(sources, Mapping):
+            for endpoint, value in sources.items():
+                yield str(endpoint), value, {"source_kind": "api_response", "object": str(endpoint)}
+        return
     if module == "mongodb":
         for field in _FIELDS[module]:
             documents = record.get(field)

@@ -230,6 +230,39 @@ def _redis_server_identity(response_type: str, response_value: Any) -> tuple[str
     return None, None
 
 
+def _redis_info_arch_bits(response_value: Any) -> int | None:
+    if not isinstance(response_value, (str, bytes)):
+        return None
+    text = response_value.decode("utf-8", errors="replace") if isinstance(response_value, bytes) else response_value
+    fields: dict[str, str] = {}
+    for line in text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        key, separator, value = line.partition(":")
+        if not separator or key in fields:
+            return None
+        fields[key] = value.strip()
+    raw = fields.get("arch_bits")
+    return int(raw) if raw in {"32", "64"} else None
+
+
+def _capture_redis_cve_build_observation(state: RedisAuditLifecycleState, response_value: Any) -> None:
+    implementation, version = _redis_server_identity("bulk", response_value)
+    if not state.enum_cve or implementation != "redis" or not version:
+        return
+    arch_bits = _redis_info_arch_bits(response_value)
+    if arch_bits not in {32, 64}:
+        return
+    state.cve_condition_observations["redis.32_bit_build"] = {
+        "value": arch_bits == 32,
+        "source": "INFO SERVER arch_bits",
+        "module": "redis",
+        "host": state.host,
+        "port": state.port,
+        "scope": "server_build",
+    }
+
+
 def _capture_redis_server_identity(state: RedisAuditLifecycleState) -> None:
     return _run_detect_sync(_capture_redis_server_identity_detect_steps(state))
 
@@ -278,6 +311,7 @@ def _capture_authenticated_redis_identity(state: RedisAuditLifecycleState, args:
                 implementation, version = _redis_server_identity(kind, value)
                 if implementation and version:
                     state.implementation, state.server_version = implementation, version
+            _capture_redis_cve_build_observation(state, value)
         elif kind == "error":
             state.implementation_probe_error = str(value)
     except Exception as exc:
@@ -305,6 +339,7 @@ def _capture_redis_server_identity_detect_steps(state: RedisAuditLifecycleState)
     if implementation and version:
         state.implementation = implementation
         state.server_version = version
+        _capture_redis_cve_build_observation(state, response_value)
 
 
 def _capture_anonymous_redis_keys(state: RedisAuditLifecycleState) -> None:
@@ -804,6 +839,8 @@ class RedisAuditLifecycleState:
     server_version: str | None = None
     server_implementation: dict[str, str] | None = None
     implementation_probe_error: str | None = None
+    enum_cve: bool = False
+    cve_condition_observations: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 class _RedisAuthenticationRejected(Exception):
@@ -865,6 +902,7 @@ def redis_lifecycle_state_factory(ctx: Any) -> RedisAuditLifecycleState:
         tls_cert=str(getattr(ctx.args, "tls_cert", "") or "").strip() or None,
         tls_key=str(getattr(ctx.args, "tls_key", "") or "").strip() or None,
         transport_mode="tls" if use_tls else "plaintext",
+        enum_cve=bool(getattr(ctx.args, "enum_cve", False)),
     )
 
 
@@ -927,6 +965,8 @@ def _redis_lifecycle_record(state: RedisAuditLifecycleState, *, include_data: bo
         "valkey_version": state.server_version if state.implementation == "valkey" else None,
         "tls_client_cert_used": bool(state.use_tls and state.tls_cert and state.tls_key),
     }
+    if state.enum_cve and state.cve_condition_observations:
+        payload["cve_condition_observations"] = dict(state.cve_condition_observations)
     if state.protected_mode:
         payload.update(_protected_mode_metadata())
     if state.credential_verification_status is not None:
@@ -1047,6 +1087,7 @@ def redis_auth_hook(ctx: Any, _detect_record: AuditRecord) -> AuditRecord:
     exhaustive_credentials = bool(getattr(ctx.args, "defcreds", False))
     state.server_implementation = None
     state.implementation_probe_error = None
+    state.cve_condition_observations = {}
     state.credential_verification_status = None
     state.credential_verification_reason = None
     if credential.username is None and credential.password is None:

@@ -32,6 +32,7 @@ from ...clients.mongodb import (
 from ...clients.session_handoff import SessionHandoff, SessionLease
 from ...console import Console
 from ...credential_evidence import attempt_capabilities
+from ...detect_failures import note_detection_failure
 from ...discovery_spool import SpoolingRecords
 from ...discovery_values import iter_json_chunks
 from ...rendering import (
@@ -397,6 +398,7 @@ def _try_list_databases(client: MongoAuditClient) -> tuple[list[str] | None, str
     try:
         return client.list_database_names(), None
     except Exception as exc:
+        note_detection_failure(exc, operation="mongodb_list_databases")
         return None, _database_listing_error(exc)
 
 
@@ -881,6 +883,7 @@ def _collect_mongodb_data(
         except NestedSchedulerCancelled:
             raise
         except Exception as exc:
+            note_detection_failure(exc, operation="mongodb_list_collections")
             error = normalize_mongodb_error(exc)
             if discovery_collector is not None:
                 discovery_collector.partial(
@@ -919,6 +922,7 @@ def _collect_mongodb_data(
             except NestedSchedulerCancelled:
                 raise
             except Exception as exc:
+                note_detection_failure(exc, operation="mongodb_count_documents")
                 count = None
                 error = normalize_mongodb_error(exc)
                 note(
@@ -1327,7 +1331,8 @@ def _audit_mongodb_host(
                 try:
                     info = client.server_info()
                     version = str(info.get("version") or "").strip() or None
-                except Exception:
+                except Exception as exc:
+                    note_detection_failure(exc, operation="mongodb_version")
                     version = str(hello.get("version") or "").strip() or None
                 _check_mongodb_cancelled(cancelled)
                 anon_databases, anon_error = _try_list_databases(client)
@@ -1649,6 +1654,7 @@ def _audit_mongodb_host(
             audit_complete = True
             return record
         except (MongoNotMongoError, MongoDependencyError) as exc:
+            note_detection_failure(exc, operation="mongodb_detect")
             # A9 fix: fail-fast on terminal classifications. A non-MongoDB
             # endpoint (banner does not match) or a missing pymongo install
             # will never succeed on a retry — burning the retry budget just
@@ -1661,6 +1667,7 @@ def _audit_mongodb_host(
                 raise _MongoFrontierCancelled(str(exc), last_frontier) from exc
             raise
         except Exception as exc:
+            note_detection_failure(exc, operation="mongodb_detect")
             _check_mongodb_cancelled(cancelled)
             if is_legacy_wire_error(exc):
                 try:
@@ -1673,7 +1680,8 @@ def _audit_mongodb_host(
                         tls_certificate_key_file=tls_cert_key,
                         tls_insecure=tls_insecure,
                     )
-                except Exception:
+                except Exception as legacy_error:
+                    note_detection_failure(legacy_error, operation="mongodb_legacy_hello")
                     legacy_hello = None
                 if legacy_hello is not None:
                     record = dict(record_template)

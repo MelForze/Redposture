@@ -12,14 +12,18 @@ import time
 import urllib.parse
 import zlib
 from collections import defaultdict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
+from functools import partial
 from typing import Any, cast
 
 from ..http_headers import merge_custom_http_headers
 from ..network_proxy import ProxyConfig, open_connection_via_proxy
+from ..scan_trace import scan_span
 from . import transport
+from .foreign_protocol import TargetTlsForeignResponse, exception_protocol_evidence
 from .http_api import HttpResponse, decode_http_content, normalize_http_error, pin_http_redirect_path
 from .http_redirects import RequestPreparer, follow_redirects
+from .http_tls import BlockingHttpTlsSocket, https_connection, wrap_http_tls
 from .tls_cache import shared_client_ssl_context
 
 
@@ -150,6 +154,41 @@ class _LayeredTlsSocket:
             pass
 
 
+class _ObservedRawReader(io.RawIOBase):
+    """Count bytes below buffering, including a prefix followed by reset."""
+
+    def __init__(self, raw: Any, received: list[int]) -> None:
+        self.raw, self.received = raw, received
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int | None:
+        count = self.raw.readinto(buffer)
+        if count:
+            self.received[0] += count
+        return cast(int | None, count)
+
+    def close(self) -> None:
+        try:
+            self.raw.close()
+        finally:
+            super().close()
+
+
+class _ObservedReadSocket:
+    def __init__(self, sock: Any, received: list[int]) -> None:
+        self.sock, self.received = sock, received
+
+    def makefile(self, mode: str) -> io.BufferedReader:
+        return io.BufferedReader(_ObservedRawReader(self.sock.makefile(mode, buffering=0), self.received))
+
+
+class _ObservedHTTPResponse(http.client.HTTPResponse):
+    def __init__(self, sock: Any, *args: Any, received: list[int], **kwargs: Any) -> None:
+        super().__init__(cast(Any, _ObservedReadSocket(sock, received)), *args, **kwargs)
+
+
 class HttpSessionPool:
     """Thread-safe connection pool scoped to one target lifecycle."""
 
@@ -195,7 +234,7 @@ class HttpSessionPool:
         scheme, host, port = key
         if self.proxy is None:
             if scheme == "https":
-                connection: http.client.HTTPConnection = http.client.HTTPSConnection(
+                connection: http.client.HTTPConnection = https_connection(
                     host, port, timeout=timeout, context=self._target_context()
                 )
             else:
@@ -209,7 +248,11 @@ class HttpSessionPool:
                 if self.proxy.scheme == "https":
                     transport = _LayeredTlsSocket(tunnel, context, host)
                 else:
-                    transport = context.wrap_socket(tunnel, server_hostname=host)
+                    try:
+                        transport = wrap_http_tls(tunnel, context, host)
+                    except BaseException:
+                        tunnel.close()
+                        raise
                 transport.settimeout(timeout)
             connection = http.client.HTTPConnection(host, port, timeout=timeout)
             connection.sock = transport
@@ -281,7 +324,10 @@ class HttpSessionPool:
         except (OSError, ValueError):
             return False
         if scheme == "https":
-            if not isinstance(sock, ssl.SSLSocket) or tls_context is not self._target_context():
+            if (
+                not (isinstance(sock, ssl.SSLSocket) or type(sock) is BlockingHttpTlsSocket)
+                or tls_context is not self._target_context()
+            ):
                 return False
             if sock.context is not tls_context or (sock.server_hostname or "").lower() != host.lower():
                 return False
@@ -377,13 +423,19 @@ class HttpSessionPool:
             preserve_partial_body=preserve_partial_body,
             deadline=deadline,
         )
-        response, error, reused, handed_off = self._request_attempt(method, url, **options)
+        with scan_span("http_exchange") as trace:
+            response, error, reused, handed_off = self._request_attempt(method, url, **options)
+            if trace is not None:
+                trace.observe_response(response, error)
         if not response.body and self._handoff_disconnected(method, handed_off, error):
             # One explicitly permitted reconnect of an anonymously detected
             # socket. No POST, timeout retry, or replay of accepted body data.
             with self._lock:
                 self._stats["retries"] += 1
-            response, error, reused, _ = self._request_attempt(method, url, **options)
+            with scan_span("http_exchange") as trace:
+                response, error, reused, _ = self._request_attempt(method, url, **options)
+                if trace is not None:
+                    trace.observe_response(response, error)
         return response, error, reused
 
     def _request_attempt(
@@ -406,26 +458,34 @@ class HttpSessionPool:
         reusable = False
         active_sock: Any | None = None
         received = bytearray()
+        target_status_read = False
+        response_bytes: list[int] | None = None
+        response_factory: Any = None
         try:
-            connection, reused = self._acquire(key, timeout, method.upper() in {"GET", "HEAD"})
-            handed_off = self._claim_handoff(connection)
+            with scan_span("transport_setup"):
+                connection, reused = self._acquire(key, timeout, method.upper() in {"GET", "HEAD"})
+                handed_off = self._claim_handoff(connection)
+                if handed_off and connection.response_class is http.client.HTTPResponse:
+                    response_bytes = [0]
+                    response_factory = connection.response_class
+                    connection.response_class = cast(Any, partial(_ObservedHTTPResponse, received=response_bytes))
 
-            def apply_deadline() -> None:
-                if deadline is None:
-                    return
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("HTTP request timeout budget exhausted while reading response")
-                connection.timeout = remaining
-                if connection.sock is not None:
-                    connection.sock.settimeout(remaining)
+                def apply_deadline() -> None:
+                    if deadline is None:
+                        return
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("HTTP request timeout budget exhausted while reading response")
+                    connection.timeout = remaining
+                    if connection.sock is not None:
+                        connection.sock.settimeout(remaining)
 
-            request_headers = {str(name): str(value) for name, value in headers.items()}
-            lowered = {name.lower() for name in request_headers}
-            if "connection" not in lowered:
-                request_headers["Connection"] = "keep-alive"
-            apply_deadline()
-            connection.request(method, _request_path(url), body=body, headers=request_headers)
+                request_headers = {str(name): str(value) for name, value in headers.items()}
+                lowered = {name.lower() for name in request_headers}
+                if "connection" not in lowered:
+                    request_headers["Connection"] = "keep-alive"
+                apply_deadline()
+                connection.request(method, _request_path(url), body=body, headers=request_headers)
             active_sock = getattr(connection, "sock", None)
             if active_sock is not None:
                 with self._lock:
@@ -435,27 +495,30 @@ class HttpSessionPool:
                 if closed:
                     active_sock.shutdown(socket.SHUT_RDWR)
             apply_deadline()
-            response = connection.getresponse()
-            cap = max(0, int(response_size_cap))
-            if preserve_partial_body or deadline is not None:
-                while len(received) <= cap:
-                    apply_deadline()
-                    chunk = response.read1(min(64 * 1024, cap + 1 - len(received)))
-                    if not chunk:
-                        break
-                    received.extend(chunk)
-                payload = bytes(received)
-            else:
-                payload = response.read(cap + 1)
-            truncated = len(payload) > cap
-            remaining_length = getattr(response, "length", None)
-            if not truncated and remaining_length is not None and remaining_length > 0:
-                raise ConnectionError(
-                    f"unexpected EOF: incomplete HTTP response body "
-                    f"({len(payload)} bytes received, {remaining_length} more expected)"
-                )
-            if truncated:
-                payload = payload[:cap]
+            target_status_read = True
+            with scan_span("headers"):
+                response = connection.getresponse()
+            with scan_span("body"):
+                cap = max(0, int(response_size_cap))
+                if preserve_partial_body or deadline is not None:
+                    while len(received) <= cap:
+                        apply_deadline()
+                        chunk = response.read1(min(64 * 1024, cap + 1 - len(received)))
+                        if not chunk:
+                            break
+                        received.extend(chunk)
+                    payload = bytes(received)
+                else:
+                    payload = response.read(cap + 1)
+                truncated = len(payload) > cap
+                remaining_length = getattr(response, "length", None)
+                if not truncated and remaining_length is not None and remaining_length > 0:
+                    raise ConnectionError(
+                        f"unexpected EOF: incomplete HTTP response body "
+                        f"({len(payload)} bytes received, {remaining_length} more expected)"
+                    )
+                if truncated:
+                    payload = payload[:cap]
             reusable = not truncated and not response.will_close
             with self._lock:
                 self._stats["requests"] += 1
@@ -501,22 +564,46 @@ class HttpSessionPool:
                     handed_off,
                 )
             return (
-                HttpResponse(status=0, body=b"", headers={}, error=normalize_http_error(exc)),
+                HttpResponse(
+                    status=0,
+                    body=b"",
+                    headers={},
+                    error=normalize_http_error(exc),
+                    foreign_protocol=(
+                        exception_protocol_evidence(exc)
+                        if target_status_read or isinstance(exc, TargetTlsForeignResponse)
+                        else None
+                    ),
+                ),
                 exc,
                 reused,
-                handed_off,
+                # Count below BufferedReader: even an unterminated status or
+                # header consumed before a reset must prohibit special replay.
+                handed_off and (not target_status_read or response_bytes is not None and response_bytes[0] == 0),
             )
         finally:
-            if active_sock is not None:
-                with self._lock:
-                    self._active_sockets.discard(active_sock)
-            if response is not None:
-                try:
-                    response.close()
-                except OSError:
-                    reusable = False
-            if connection is not None:
-                self._release(key, connection, reusable)
+            with scan_span("cleanup"):
+                if active_sock is not None:
+                    with self._lock:
+                        self._active_sockets.discard(active_sock)
+                if response is not None:
+                    try:
+                        response.close()
+                    except OSError:
+                        reusable = False
+                if connection is not None:
+                    if response_factory is not None:
+                        connection.response_class = response_factory
+                    self._release(key, connection, reusable)
+
+    def socket_free(self) -> bool:
+        """Prove this pool owns no open or handed-off socket before a pause."""
+        with self._lock:
+            return (
+                not self._active_sockets
+                and not self._retained_claims
+                and all(getattr(connection, "sock", None) is None for connection in self._connections)
+            )
 
     def request(
         self,
@@ -534,16 +621,65 @@ class HttpSessionPool:
         prepare_request: RequestPreparer | None = None,
         preserve_partial_body: bool = False,
     ) -> HttpResponse:
+        from ..scheduler import run_paused_sync
+
+        return run_paused_sync(
+            self.request_steps(
+                method,
+                url,
+                headers=headers,
+                body=body,
+                timeout=timeout,
+                response_size_cap=response_size_cap,
+                retries=retries,
+                replay_safe=replay_safe,
+                allow_cross_origin_redirects=allow_cross_origin_redirects,
+                preserve_authorization_on_cross_origin=preserve_authorization_on_cross_origin,
+                prepare_request=prepare_request,
+                preserve_partial_body=preserve_partial_body,
+            )
+        )
+
+    def request_steps(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        body: bytes | str | None = None,
+        timeout: float | None = None,
+        response_size_cap: int = 10 * 1024 * 1024,
+        retries: int | None = None,
+        replay_safe: bool | None = None,
+        allow_cross_origin_redirects: bool = True,
+        preserve_authorization_on_cross_origin: bool = True,
+        prepare_request: RequestPreparer | None = None,
+        preserve_partial_body: bool = False,
+        pause_allowed: Callable[[], bool] | None = None,
+    ) -> Generator[float, None, HttpResponse]:
         if self._closed:
             raise RuntimeError("HTTP session pool is closed")
         timeout_value = self.timeout if timeout is None else max(0.001, float(timeout))
         deadline = time.monotonic() + timeout_value if timeout is not None else None
         safe = str(method or "GET").upper() in {"GET", "HEAD"} if replay_safe is None else bool(replay_safe)
         request_count = 0
+        from .scan_audit_handoff import after_request, before_request
+
+        before_request(
+            self,
+            method,
+            url,
+            headers=headers,
+            body=body,
+            timeout=timeout,
+            retries=retries,
+            replay_safe=replay_safe,
+            prepare_request=prepare_request,
+        )
 
         def send(
             method_value: str, current_url: str, headers_value: dict[str, str], body_value: bytes | None
-        ) -> HttpResponse:
+        ) -> Generator[float, None, HttpResponse]:
             nonlocal request_count
             headers_value = merge_custom_http_headers(headers_value)
             if not preserve_authorization_on_cross_origin and _origin(current_url) != _origin(url):
@@ -604,11 +740,17 @@ class HttpSessionPool:
                 delay = min(1.5, 0.2 * (2**attempt))
                 if deadline is not None:
                     delay = min(delay, max(0.0, deadline - time.monotonic()))
-                time.sleep(delay)
+                # Extra scheduler/admission wait must not consume an explicit
+                # request deadline. Those requests retain their original sleep.
+                if deadline is None and pause_allowed is not None and pause_allowed() and self.socket_free():
+                    yield delay
+                else:
+                    time.sleep(delay)
             raise AssertionError("unreachable")
 
-        response = follow_redirects(
-            send,
+        from .http_redirects import _redirect_requests
+
+        steps = _redirect_requests(
             method,
             url,
             headers=merge_custom_http_headers(headers),
@@ -617,7 +759,32 @@ class HttpSessionPool:
             preserve_authorization=preserve_authorization_on_cross_origin,
             prepare_request=prepare_request,
         )
+        try:
+            request = next(steps)
+            while True:
+                try:
+                    response = yield from send(*request)
+                except Exception as exc:
+                    request = steps.throw(exc)
+                else:
+                    request = steps.send(response)
+        except StopIteration as result:
+            response = result.value
+        finally:
+            steps.close()
         pin_http_redirect_path(response, method=method)
+        after_request(
+            self,
+            method,
+            url,
+            response,
+            headers=headers,
+            body=body,
+            timeout=timeout,
+            retries=retries,
+            replay_safe=replay_safe,
+            prepare_request=prepare_request,
+        )
         return response
 
     def request_stream(

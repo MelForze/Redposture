@@ -38,7 +38,11 @@ APP = {
 
 @contextmanager
 def server(
-    material: dict[str, Path] | None = None, *, mutual: bool = False, protected: bool = False
+    material: dict[str, Path] | None = None,
+    *,
+    mutual: bool = False,
+    protected: bool = False,
+    scheduler_store: str | None = None,
 ) -> Iterator[tuple[str, list[tuple[str, str]]]]:
     calls: list[tuple[str, str]] = []
     connect = socket.create_connection
@@ -100,7 +104,12 @@ def server(
             elif self.command != "GET":
                 self.send(405, {})
             elif path == "/conf" and self.command == "GET":
-                self.send(200, {"properties": []})
+                rows = (
+                    [{"key": "yarn.scheduler.configuration.store.class", "value": scheduler_store}]
+                    if scheduler_store is not None
+                    else []
+                )
+                self.send(200, {"properties": rows})
             elif path == "/ws/v1/cluster/apps":
                 self.send(200, {"apps": {"app": [APP]}})
             elif path == "/ws/v1/cluster/apps/application_1234_0001":
@@ -175,13 +184,44 @@ def test_runner_prefix_tls_discovery_inventory_and_plain_outputs(
         assert "\x1b" not in saved_txt
         assert "\x1b" not in capsys.readouterr().out
         assert all(
-            method == "GET" and (path.startswith("/proxy/ws/v1/cluster/") or path == "/proxy/conf")
+            method == "GET"
+            and (
+                path.startswith("/proxy/ws/v1/cluster/")
+                or path in {"/proxy/conf", "/proxy/conf?name=yarn.scheduler.configuration.store.class"}
+            )
             for method, path in calls
         )
         config_source = next(
             row for row in record["content_discovery"]["sources"] if row["id"] == "yarn.exposed_rm_configuration"
         )
         assert config_source["read"] == 0 and config_source["complete"] is True
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("store,expected", [("zk", True), ("memory", False), ("custom-store", None)])
+@pytest.mark.parametrize("suffix", ["", "/ws/v1/cluster/info"])
+def test_cve_scheduler_property_is_read_only_scoped_and_explicit(
+    enabled: bool, store: str, expected: bool | None, suffix: str, capsys: Any
+) -> None:
+    with server(scheduler_store=store) as (url, calls):
+        args = ["yarn", "-t", url + suffix, "--timeout", "1", "-r", "0", "--no-color", "-f", "json"]
+        if enabled:
+            args.append("--enum-cve")
+        assert main(args) == 0
+        raw = capsys.readouterr().out
+        result = json.loads(raw)
+        observed = result.get("cve_condition_observations", {}).get("yarn.zk_configuration_store_used")
+        if enabled and expected is not None:
+            assert observed["value"] is expected
+            assert observed["scope"] == "selected_yarn_resource_manager"
+            assert observed["host"] == "localhost"
+            assert observed["port"] == urlsplit(url).port
+        else:
+            assert observed is None
+        conf_calls = [path for _method, path in calls if urlsplit(path).path == "/proxy/conf"]
+        assert conf_calls == (["/proxy/conf?name=yarn.scheduler.configuration.store.class"] if enabled else [])
+        assert all(method == "GET" and path.startswith("/proxy/") for method, path in calls)
+        assert "\x1b" not in raw
 
 
 @pytest.mark.parametrize("protected,expected", [(False, "allowed"), (True, "denied")])

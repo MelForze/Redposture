@@ -15,6 +15,7 @@
     ],
     "clone_scope": "token",
     "container_registry": null,
+    "credential_verification_reason": null,
     "credentials_source": "web_token",
     "detection_signals": [
       "gitlab.probe",
@@ -94,24 +95,31 @@
       }
     ],
     "status": "valid_credentials",
+    "token": "glpat-redposture-lab-analyst-2026",
     "token_access": [
       {
         "access_level": null,
+        "feature_errors": {
+          "issues_enabled": "project metadata did not provide a boolean (NoneType)",
+          "merge_requests_enabled": "project metadata did not provide a boolean (NoneType)",
+          "snippets_enabled": "project metadata did not provide a boolean (NoneType)",
+          "wiki_enabled": "project metadata did not provide a boolean (NoneType)"
+        },
         "http_url_to_repo": "http://127.0.0.1:18080/redposture-lab/public-api.git",
         "id": 1,
-        "issues_enabled": false,
+        "issues_enabled": null,
         "issues_error": null,
         "issues_read": true,
         "members_error": null,
         "members_read": true,
-        "merge_requests_enabled": false,
+        "merge_requests_enabled": null,
         "path_with_namespace": "redposture-lab/public-api",
         "repo_error": null,
         "repo_read": true,
-        "snippets_enabled": false,
+        "snippets_enabled": null,
         "visibility": null,
         "web_url": "http://127.0.0.1:18080/redposture-lab/public-api",
-        "wiki_enabled": false
+        "wiki_enabled": null
       }
     ],
     "token_capability": "identity",

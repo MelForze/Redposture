@@ -7,6 +7,7 @@ import ssl
 import struct
 from typing import Any
 
+from ..detect_failures import mark_detection_failure_incomplete, note_detection_failure
 from . import mongodb as helpers
 from .async_detect_stream import close_stream, require_numeric_host, reraise_fallback
 from .async_http_detect import AsyncHttpFallback
@@ -20,27 +21,48 @@ class AsyncMongoDetectClient:
         await self.client.close()
 
     async def hello(self) -> dict[str, Any]:
+        mark_detection_failure_incomplete("mongodb_sdk_internal_attempts")
         try:
             result = await self.client["admin"].command("hello")
         except Exception as exc:
-            reraise_fallback(exc)
+            try:
+                reraise_fallback(exc)
+            except BaseException:
+                note_detection_failure(exc, operation="mongodb_hello")
+                raise
             try:
                 from pymongo.errors import OperationFailure, ProtocolError, ServerSelectionTimeoutError
             except ImportError:
+                note_detection_failure(exc, operation="mongodb_hello")
                 raise exc from None
             if isinstance(exc, OperationFailure) and exc.code == 59:
-                result = await self.client["admin"].command("isMaster")
+                note_detection_failure(exc, operation="mongodb_hello")
+                try:
+                    result = await self.client["admin"].command("isMaster")
+                except Exception as legacy_error:
+                    note_detection_failure(legacy_error, operation="mongodb_legacy_hello")
+                    raise
             else:
                 if isinstance(exc, ServerSelectionTimeoutError):
                     topology = getattr(self.client, "topology_description", None)
                     descriptions = getattr(topology, "server_descriptions", None)
                     if callable(descriptions):
+                        protocol_error: BaseException | None = None
+                        protocol_only = True
                         for server in descriptions().values():
                             error = getattr(server, "error", None)
                             if isinstance(error, BaseException):
+                                note_detection_failure(error, operation="mongodb_topology")
                                 reraise_fallback(error)
-                            if isinstance(error, ProtocolError):
-                                raise helpers.MongoClientError(f"mongodb protocol error: {error}") from exc
+                            if not isinstance(error, ProtocolError):
+                                protocol_only = False
+                            elif protocol_error is None:
+                                protocol_error = error
+                        if protocol_only and protocol_error is not None:
+                            raise helpers.MongoClientError(
+                                f"mongodb protocol error: {protocol_error}"
+                            ) from protocol_error
+                note_detection_failure(exc, operation="mongodb_hello")
                 raise
         if not isinstance(result, dict):
             raise helpers.MongoNotMongoError("hello did not return a document")
@@ -68,6 +90,7 @@ class AsyncMongoDetectClient:
             return int(await coll.estimated_document_count())
         except Exception as exc:
             reraise_fallback(exc)
+            note_detection_failure(exc, operation="mongodb_count_documents")
             return int(await coll.count_documents({}))
 
 

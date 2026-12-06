@@ -1,5 +1,10 @@
+x-qa-resources: &qa-resources
+  cpus: 4
+  mem_limit: 8g
+
 services:
   postgres:
+    <<: *qa-resources
     image: postgres:16.4-alpine
     environment:
       POSTGRES_USER: redposture
@@ -9,6 +14,7 @@ services:
       - "127.0.0.1:15432:5432"
 
   mongodb:
+    <<: *qa-resources
     image: mongo:7.0.14
     environment:
       MONGO_INITDB_ROOT_USERNAME: redposture
@@ -17,6 +23,7 @@ services:
       - "127.0.0.1:27027:27017"
 
   elasticsearch:
+    <<: *qa-resources
     image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
     environment:
       discovery.type: single-node
@@ -28,6 +35,7 @@ services:
       - "127.0.0.1:19200:9200"
 
   rabbitmq:
+    <<: *qa-resources
     image: rabbitmq:3.13.7-management-alpine
     environment:
       RABBITMQ_DEFAULT_USER: redposture
@@ -36,6 +44,7 @@ services:
       - "127.0.0.1:15682:15672"
 
   kafka:
+    <<: *qa-resources
     image: apache/kafka:3.7.2
     environment:
       KAFKA_NODE_ID: 1

@@ -6,6 +6,8 @@ from typing import Any
 from ...audit_config import AuditConfig
 from ...audit_models import AuditRecord
 from ...console import Console
+from ...cve_enrichment import CveCollectorChain
+from ...cve_readonly_platform_services import collect_nomad_additional_cves
 from ...stage_runtime import run_basic_host_audit
 from ..execution_api import finish, run_os_shell
 from ..rce_probe import probe_execution
@@ -26,7 +28,11 @@ def build_nomad_spec(args: Any) -> Any:
 
         return probe_execution(ctx, record, None, _execute, stateful=False)
 
-    spec = replace(spec, rce_probe=_rce_probe)
+    spec = replace(
+        spec,
+        rce_probe=_rce_probe,
+        cve_collect=CveCollectorChain(spec.cve_collect, collect_nomad_additional_cves),
+    )
     if bool(getattr(args, "os_shell", False)) and spec.data is not None:
 
         def _shell(ctx: Any, record: AuditRecord) -> AuditRecord:

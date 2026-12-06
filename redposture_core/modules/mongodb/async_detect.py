@@ -11,6 +11,7 @@ from ...clients import mongodb as client_helpers
 from ...clients.async_detect_stream import reraise_fallback
 from ...clients.async_http_detect import AsyncHttpFallback
 from ...clients.async_mongodb_detect import open_client, probe_legacy_hello
+from ...detect_failures import mark_detection_failure_incomplete, note_detection_failure
 from ...stage_runtime import StageTelemetryBuilder, _resolve_host_stage
 from . import actions
 
@@ -22,6 +23,7 @@ _OPEN_CLIENT = actions._open_client
 
 def detect_sync(ctx: Any) -> AuditRecord:
     """Bind the anonymous backend contract without relying on CLI-only fields."""
+    mark_detection_failure_incomplete("mongodb_sdk_internal_attempts")
     cfg = AuditConfig.from_namespace(ctx.args)
     tls = bool(getattr(ctx.args, "tls", False))
     tls_ca = getattr(ctx.args, "tls_ca", None)
@@ -111,6 +113,7 @@ async def _anonymous_data(
         collections = await client.list_collection_names(database)
         note("can_list_collections", True, "list_collections")
     except Exception as exc:
+        note_detection_failure(exc, operation="mongodb_list_collections")
         reraise_fallback(exc)
         collections = []
         error = client_helpers.normalize_mongodb_error(exc)
@@ -121,6 +124,7 @@ async def _anonymous_data(
             if count is not None:
                 note("can_count_documents", True, "count_documents", collection)
         except Exception as exc:
+            note_detection_failure(exc, operation="mongodb_count_documents")
             reraise_fallback(exc)
             error = client_helpers.normalize_mongodb_error(exc)
             note(
@@ -232,16 +236,19 @@ async def detect(ctx: Any, _http: Any) -> AuditRecord:
                 tls_cert_key=tls_cert_key,
                 tls_insecure=tls_insecure,
             )
+            mark_detection_failure_incomplete("mongodb_sdk_internal_attempts")
             hello = await client.hello()
             try:
                 info = await client.server_info()
                 version = str(info.get("version") or "").strip() or None
             except Exception as exc:
+                note_detection_failure(exc, operation="mongodb_version")
                 reraise_fallback(exc)
                 version = str(hello.get("version") or "").strip() or None
             try:
                 names, error = await client.list_database_names(), None
             except Exception as exc:
+                note_detection_failure(exc, operation="mongodb_list_databases")
                 reraise_fallback(exc)
                 names = None
                 error = actions._database_listing_error(exc)
@@ -266,10 +273,12 @@ async def detect(ctx: Any, _http: Any) -> AuditRecord:
         except AsyncHttpFallback:
             raise
         except (client_helpers.MongoNotMongoError, client_helpers.MongoDependencyError) as exc:
+            note_detection_failure(exc, operation="mongodb_detect")
             last_error = client_helpers.normalize_mongodb_error(exc)
             last_error_detail = str(exc)
             break
         except Exception as exc:
+            note_detection_failure(exc, operation="mongodb_detect")
             reraise_fallback(exc)
             if client_helpers.is_legacy_wire_error(exc):
                 try:
@@ -283,6 +292,7 @@ async def detect(ctx: Any, _http: Any) -> AuditRecord:
                         tls_insecure=tls_insecure,
                     )
                 except Exception as legacy_error:
+                    note_detection_failure(legacy_error, operation="mongodb_legacy_hello")
                     reraise_fallback(legacy_error)
                     legacy_hello = None
                 if legacy_hello is not None:

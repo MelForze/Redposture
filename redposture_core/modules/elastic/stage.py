@@ -9,6 +9,7 @@ from ...audit_config import AuditConfig
 from ...audit_models import AuditRecord
 from ...clients.http_api import http_target_context
 from ...console import Console
+from ...cve_collectors import collect_elastic_cves
 from ...detection_io import with_async_io_detection
 from ...stage_runtime import (
     AuditCommandPlan,
@@ -313,6 +314,7 @@ def build_elastic_spec(args: Any) -> ModuleAuditSpec:
         # together with detection before live discovery can emit any findings.
         defer_phase_output_until_final=True,
         emit_capabilities_before_data=True,
+        cve_collect=collect_elastic_cves if use_lifecycle_hooks else None,
     )
     return with_async_io_detection(
         spec,

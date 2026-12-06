@@ -15,7 +15,7 @@
     "cap_backup": true,
     "cap_modify": true,
     "cap_read": true,
-    "checked_endpoints": 42,
+    "checked_endpoints": 44,
     "credential_hits": 21,
     "detection_signals": [
       "proxmox.probe",
@@ -33,6 +33,42 @@
         "read": 4,
         "requested": 4,
         "scope": "selected_api_responses",
+        "unsupported": false
+      },
+      {
+        "complete": false,
+        "denied": 0,
+        "diagnostics": {
+          "unsupported": 1
+        },
+        "id": "proxmox.global_storage_config",
+        "implemented": true,
+        "read": 0,
+        "requested": 1,
+        "scope": "selected_api_responses",
+        "unsupported": true
+      },
+      {
+        "complete": false,
+        "denied": 0,
+        "diagnostics": {
+          "unsupported": 1
+        },
+        "id": "proxmox.realm_catalog",
+        "implemented": true,
+        "read": 0,
+        "requested": 1,
+        "scope": "selected_api_responses",
+        "unsupported": true
+      },
+      {
+        "complete": false,
+        "denied": 0,
+        "diagnostics": {},
+        "id": "proxmox.realm_configs",
+        "implemented": true,
+        "read": 0,
+        "requested": 0,
         "unsupported": false
       },
       {
@@ -407,6 +443,18 @@
         "error": null,
         "method": "GET",
         "status": 200,
+        "truncated": false
+      },
+      {
+        "error": "unsupported",
+        "method": "GET",
+        "status": 404,
+        "truncated": false
+      },
+      {
+        "error": "unsupported",
+        "method": "GET",
+        "status": 404,
         "truncated": false
       }
     ],
@@ -874,8 +922,8 @@
     "module": "proxmox",
     "nodes": null,
     "nodes_error": null,
-    "partial": false,
-    "partial_error": null,
+    "partial": true,
+    "partial_error": "1 discovery endpoint(s) denied or unreadable",
     "permissions_error": null,
     "permissions_scope": "/",
     "port": 18006,

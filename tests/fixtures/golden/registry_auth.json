@@ -7,7 +7,7 @@
     "auth_transport_attempts": 1,
     "credential_verification_reason": "authentication rejected",
     "credential_verification_status": "available",
-    "credentials_source": "anonymous",
+    "credentials_source": "provided",
     "debug": false,
     "detection_signals": [
       "docker-registry.probe",

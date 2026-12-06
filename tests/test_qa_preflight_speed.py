@@ -266,7 +266,7 @@ def test_port_probe_with_no_containers_does_not_call_inspect(tmp_path, monkeypat
     assert "1 host ports checked" in capsys.readouterr().out
 
 
-def test_compose_snapshot_preserves_every_field_and_only_changes_container_names(tmp_path):
+def test_compose_snapshot_preserves_every_field_except_names_and_missing_limits(tmp_path):
     config = {
         "name": "qa-test",
         "services": {
@@ -298,10 +298,17 @@ def test_compose_snapshot_preserves_every_field_and_only_changes_container_names
     )
     assert result.returncode == 0, result.stderr
     merged = json.loads(destination.read_text())
-    assert merged["services"]["redis"]["container_name"] == "qa-test-manual-redis"
-    merged["services"]["redis"]["container_name"] = "manual-redis"
-    assert merged == config
-    assert json.loads(result.stdout) == {"services": {"redis": {"container_name": "qa-test-manual-redis"}}}
+    expected = json.loads(json.dumps(config))
+    expected["services"]["redis"]["container_name"] = "qa-test-manual-redis"
+    for service in expected["services"].values():
+        service.update(cpus=4, mem_limit="8g")
+    assert merged == expected
+    assert json.loads(result.stdout) == {
+        "services": {
+            "redis": {"container_name": "qa-test-manual-redis", "cpus": 4, "mem_limit": "8g"},
+            "seed": {"cpus": 4, "mem_limit": "8g"},
+        }
+    }
 
 
 @pytest.mark.parametrize(

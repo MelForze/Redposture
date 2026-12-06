@@ -2,7 +2,9 @@
   {
     "auth_db": "admin",
     "auth_required": false,
+    "auth_required_error": null,
     "capabilities": {
+      "can_count_documents": true,
       "can_list_collections": true,
       "can_list_databases": true,
       "can_list_indexes": true,
@@ -10,6 +12,11 @@
       "can_run_command": null
     },
     "capability_coverage": {
+      "can_count_documents": {
+        "failures": 0,
+        "state": "allowed",
+        "successes": 4
+      },
       "can_list_collections": {
         "failures": 0,
         "state": "allowed",
@@ -23,7 +30,7 @@
       "can_read_documents": {
         "failures": 0,
         "state": "allowed",
-        "successes": 8
+        "successes": 4
       }
     },
     "collection_targets": [],
@@ -50,7 +57,7 @@
       }
     ],
     "content_discovery": {
-      "bytes_inspected": 1475,
+      "bytes_inspected": 1529,
       "bytes_read": 1475,
       "emitted_fingerprints": [],
       "findings": [
@@ -274,6 +281,16 @@
           "read": 4,
           "requested": 4,
           "scope": "complete_selected_collection_cursors",
+          "unsupported": false
+        },
+        {
+          "complete": true,
+          "denied": 0,
+          "id": "mongodb.returned_server_options",
+          "implemented": true,
+          "read": 1,
+          "requested": 1,
+          "scope": "selected_identity_admin_getCmdLineOpts",
           "unsupported": false
         }
       ],

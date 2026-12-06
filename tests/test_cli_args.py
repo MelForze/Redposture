@@ -82,7 +82,7 @@ def test_root_help_groups_every_command_by_function_with_one_module_per_line() -
     expected = {"exporters", *(spec.name for spec in COMMAND_SPECS)}
     assert len(names) == len(set(names)) == len(expected)
     assert set(names) == expected
-    assert names[:6] == ["spray", "exporters", "grpc", "kafka", "keeper", "zookeeper"]
+    assert names[:7] == ["scan", "spray", "exporters", "grpc", "kafka", "keeper", "zookeeper"]
     assert all(len(line.split(maxsplit=1)) == 2 for line in command_lines)
     assert "--selfcert" in help_text
 
@@ -2780,7 +2780,7 @@ def test_zookeeper_timeout_default_unchanged() -> None:
     assert parse_args(["zookeeper", "-t", "127.0.0.1"]).timeout == 5.0
 
 
-@pytest.mark.parametrize("prefix", [["scan"], ["exporters", "scan"]])
+@pytest.mark.parametrize("prefix", [["exporters", "scan"]])
 def test_removed_exporter_scan_recommends_supported_workflows(prefix, capsys) -> None:
     with pytest.raises(SystemExit) as exc:
         parse_args([*prefix, "-t", "127.0.0.1", "-p", "9100"])

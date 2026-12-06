@@ -103,6 +103,7 @@
     ],
     "status": "auth_valid",
     "tls_auto_insecure": false,
+    "token": "<QA_AUTH_TOKEN>",
     "version": "v1.31.6+k3s1"
   }
 ]

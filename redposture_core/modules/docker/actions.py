@@ -273,6 +273,9 @@ def _detect_probe_docker_steps(
                 return client, version, transport, None, auth_required
             last_error = "not Docker Engine API endpoint (fingerprint mismatch)"
         except DockerEngineHTTPError as exc:
+            from ...detect_failures import note_detection_failure
+
+            note_detection_failure(exc, operation=transport, http_response=True)
             if exc.status in {401, 403} and _docker_http_error_has_fingerprint(exc):
                 auth_required = True
                 return client, None, transport, normalize_docker_error(exc), auth_required
@@ -284,6 +287,9 @@ def _detect_probe_docker_steps(
             else:
                 last_error = normalize_docker_error(exc)
         except DockerEngineConnectionError as exc:
+            from ...detect_failures import note_detection_failure
+
+            note_detection_failure(exc, operation=transport)
             last_error = normalize_docker_error(exc)
             if transport == "tls":
                 tls_error = last_error
@@ -291,6 +297,9 @@ def _detect_probe_docker_steps(
             # mTLS, not that it is Docker. Confirm auth-required Docker only
             # from a Docker-fingerprinted HTTP response above.
         except (DockerEngineError, ValueError, json.JSONDecodeError) as exc:
+            from ...detect_failures import note_detection_failure
+
+            note_detection_failure(exc, operation=transport)
             last_error = normalize_docker_error(exc)
             if transport == "tls":
                 tls_error = last_error

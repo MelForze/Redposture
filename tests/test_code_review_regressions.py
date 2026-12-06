@@ -398,13 +398,18 @@ def test_fix9_pg_tri_or_returns_unknown_when_any_input_unknown(
 
 
 # ---------------------------------------------------------------------------
-# Fix 10 — MongoDB: auth_required must be True whenever creds succeed and anon
-# listing failed for ANY reason (not only exact 'authentication required')
+# Fix 10 — MongoDB: successful credential verification and anonymous policy
+# require independent evidence.
 # ---------------------------------------------------------------------------
 
 
-def test_fix10_mongodb_auth_required_true_when_anon_failed_generic_and_creds_worked(
+@pytest.mark.parametrize(
+    "anon_error, expected_policy", [("authentication required", True), ("not authorized on admin", None)]
+)
+def test_fix10_mongodb_auth_policy_comes_from_anonymous_evidence(
     monkeypatch: pytest.MonkeyPatch,
+    anon_error: str,
+    expected_policy: bool | None,
 ) -> None:
     from redposture_core.modules.mongodb import actions as mongo_actions
 
@@ -427,14 +432,12 @@ def test_fix10_mongodb_auth_required_true_when_anon_failed_generic_and_creds_wor
     def _open_client(*_a, **kwargs):
         return _FakeClient()
 
-    # Simulate anon list failing with a NON-canonical error string.
     monkeypatch.setattr(mongo_actions, "_open_client", _open_client)
 
     def _try_list(client):  # noqa: ARG001
-        # Anon: fails with a generic "not authorized" instead of the sentinel.
         if not hasattr(_try_list, "called"):
             _try_list.called = True
-            return None, "not authorized on admin"
+            return None, anon_error
         # Auth'd: succeeds
         return ["admin", "config"], None
 
@@ -468,10 +471,8 @@ def test_fix10_mongodb_auth_required_true_when_anon_failed_generic_and_creds_wor
         projection=None,
     )
     assert record["status"] == "weak_default_creds"
-    assert record["auth_required"] is True, (
-        "mongo auth_required stayed False even though anon listing failed and "
-        "root:root then succeeded — fix 10 regressed"
-    )
+    assert record["auth_required"] is expected_policy
+    assert record["auth_required_error"] == (anon_error if expected_policy is None else None)
 
 
 # ---------------------------------------------------------------------------

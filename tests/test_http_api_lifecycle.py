@@ -322,8 +322,14 @@ def test_kubeapi_credential_file_reuses_anonymous_classification_and_selected_na
     assert result.records[0]["can_list_pods"] is True
 
 
-def test_gitlab_invalid_token_runs_public_data_once_without_reclassification(
+@pytest.mark.parametrize(
+    ("identity_response", "expected_status"),
+    [(b'{"message":"401 Unauthorized"}', "invalid_credentials"), (b"", "detected")],
+)
+def test_gitlab_denied_token_runs_public_data_once_without_reclassification(
     monkeypatch: pytest.MonkeyPatch,
+    identity_response: bytes,
+    expected_status: str,
 ) -> None:
     requests: list[tuple[str, str | None]] = []
     paginations: list[str | None] = []
@@ -336,7 +342,7 @@ def test_gitlab_invalid_token_runs_public_data_once_without_reclassification(
         if path == "/api/v4/version":
             return 200, b'{"version":"17.0.0"}', {}, None
         if path == "/api/v4/user":
-            return 401, b"", {}, None
+            return 401, identity_response, {}, None
         if path.startswith("/api/v4/projects?"):
             paginations.append(token)
             return 200, b'[{"id":1,"path_with_namespace":"public/demo"}]', {}, None
@@ -350,7 +356,7 @@ def test_gitlab_invalid_token_runs_public_data_once_without_reclassification(
     assert [path for path, _token in requests].count("/api/v4/version") == 1
     assert ("/api/v4/user", "invalid") in requests
     assert paginations == [None]
-    assert result.records[0]["status"] == "invalid_credentials"
+    assert result.records[0]["status"] == expected_status
     assert result.records[0]["public_projects_count"] == 1
     assert result.records[0]["public_projects"] is None
 
@@ -677,12 +683,13 @@ def test_grpc_public_reflection_probe_retries_deep_descriptors_with_credentials(
 
     def fake_reflection_inventory(*_args, authorization=None, **_kwargs):
         list_headers.append(authorization)
+        accepted = authorization in {None, "Bearer admin"}
         return {
             "call": {"is_grpc": True},
             "reflection_enabled": True,
             "reflection_version": "v1",
-            "grpc_status": 0,
-            "services": ["demo.Service"],
+            "grpc_status": 0 if accepted else 16,
+            "services": ["demo.Service"] if accepted else [],
             "error": None,
         }
 
@@ -735,7 +742,9 @@ def test_grpc_public_reflection_probe_retries_deep_descriptors_with_credentials(
     result = runner.run_plan(plan)
 
     lifecycle_headers = [None, *_grpc_plan_headers(plan)] if use_defcreds else expected_headers
-    assert list_headers == lifecycle_headers
+    assert list_headers[:-1] == lifecycle_headers
+    assert list_headers[-1] is not None and list_headers[-1].startswith("Bearer ")
+    assert list_headers[-1] not in lifecycle_headers
     assert descriptor_headers == lifecycle_headers
     assert result.records[0]["status"] == (
         "weak_default_creds" if expected_source == "default" else "valid_credentials"

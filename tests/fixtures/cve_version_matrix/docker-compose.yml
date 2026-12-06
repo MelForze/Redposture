@@ -1,23 +1,31 @@
+x-qa-resources: &qa-resources
+  cpus: 4
+  mem_limit: 8g
+
 services:
   redis-vulnerable:
+    <<: *qa-resources
     image: redis:7.0.3-alpine
     command: ["redis-server", "--save", "", "--appendonly", "no"]
     ports:
       - "127.0.0.1:16370:6379"
 
   redis-fixed:
+    <<: *qa-resources
     image: redis:7.0.4-alpine
     command: ["redis-server", "--save", "", "--appendonly", "no"]
     ports:
       - "127.0.0.1:16371:6379"
 
   redis-next-fixed:
+    <<: *qa-resources
     image: redis:7.0.5-alpine
     command: ["redis-server", "--save", "", "--appendonly", "no"]
     ports:
       - "127.0.0.1:16374:6379"
 
   grafana-vulnerable:
+    <<: *qa-resources
     image: grafana/grafana:11.0.0
     environment:
       GF_AUTH_ANONYMOUS_ENABLED: "true"
@@ -26,6 +34,7 @@ services:
       - "127.0.0.1:13000:3000"
 
   grafana-fixed:
+    <<: *qa-resources
     image: grafana/grafana:11.0.5
     environment:
       GF_AUTH_ANONYMOUS_ENABLED: "true"
@@ -34,6 +43,7 @@ services:
       - "127.0.0.1:13005:3000"
 
   grafana-next-vulnerable:
+    <<: *qa-resources
     image: grafana/grafana:11.1.5
     environment:
       GF_AUTH_ANONYMOUS_ENABLED: "true"
@@ -42,6 +52,7 @@ services:
       - "127.0.0.1:13115:3000"
 
   grafana-next-fixed:
+    <<: *qa-resources
     image: grafana/grafana:11.1.6
     environment:
       GF_AUTH_ANONYMOUS_ENABLED: "true"
@@ -50,6 +61,7 @@ services:
       - "127.0.0.1:13116:3000"
 
   postgres-vulnerable:
+    <<: *qa-resources
     image: postgres:16.4-alpine
     environment:
       POSTGRES_PASSWORD: matrixpass
@@ -62,6 +74,7 @@ services:
       retries: 90
 
   postgres-fixed:
+    <<: *qa-resources
     image: postgres:16.5-alpine
     environment:
       POSTGRES_PASSWORD: matrixpass

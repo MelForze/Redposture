@@ -24,6 +24,7 @@ from redposture_core.modules.kafka.actions import _build_dump_coverage
 from redposture_core.modules.oracle import actions as oracle
 from redposture_core.modules.postgres import actions as postgres
 from redposture_core.modules.redis import actions as redis
+from tests.clickhouse_config_fixture import app_events_configuration
 
 OUT = Path()
 
@@ -69,7 +70,7 @@ def test_n01_unknown_total_resume():
             host="audit",
             port=9000,
             config=engine.DiscoverConfig(checkpoint=path, chunk_rows=2, max_total_bytes=6),
-            query_rows=None,
+            query_rows=app_events_configuration,
         )
         assert calls == [0, 2, 4]
         calls.clear()
@@ -78,7 +79,7 @@ def test_n01_unknown_total_resume():
             host="audit",
             port=9000,
             config=engine.DiscoverConfig(checkpoint=path, resume=True, chunk_rows=2),
-            query_rows=None,
+            query_rows=app_events_configuration,
         )
     assert first["status"] == "complete" and calls == [] and resumed["status"] == "complete"
     assert resumed["coverage_percent"] == 100
@@ -102,7 +103,11 @@ def test_n02_split_resume():
         patch.object(engine, "read_chunk", side_effect=read),
     ):
         first = engine.run_discovery(
-            None, host="audit", port=9000, config=engine.DiscoverConfig(checkpoint=path, chunk_rows=2), query_rows=None
+            None,
+            host="audit",
+            port=9000,
+            config=engine.DiscoverConfig(checkpoint=path, chunk_rows=2),
+            query_rows=app_events_configuration,
         )
         calls.clear()
         resumed = engine.run_discovery(
@@ -110,7 +115,7 @@ def test_n02_split_resume():
             host="audit",
             port=9000,
             config=engine.DiscoverConfig(checkpoint=path, resume=True, chunk_rows=2),
-            query_rows=None,
+            query_rows=app_events_configuration,
         )
     assert first["occurrence_count"] == resumed["occurrence_count"] == 2
     assert calls == [] and resumed["coverage_percent"] == 100
@@ -399,7 +404,7 @@ def test_n01_long_unknown_frontier_does_not_recurse(monkeypatch, tmp_path):
         host="audit",
         port=9000,
         config=engine.DiscoverConfig(checkpoint=checkpoint, chunk_rows=1),
-        query_rows=None,
+        query_rows=app_events_configuration,
     )
     chunks = {f"app.events|<all>|{offset}|1": {"status": "complete", "rows_scanned": 1} for offset in range(1100)}
     coverage = {
@@ -420,7 +425,7 @@ def test_n01_long_unknown_frontier_does_not_recurse(monkeypatch, tmp_path):
         host="audit",
         port=9000,
         config=engine.DiscoverConfig(checkpoint=checkpoint, resume=True, chunk_rows=1),
-        query_rows=None,
+        query_rows=app_events_configuration,
     )
     assert result["status"] == "complete" and result["coverage_percent"] == 100
     assert reads == [1100]
@@ -461,7 +466,11 @@ def test_n01_failed_unknown_frontier_can_finish_after_retry(monkeypatch):
     monkeypatch.setattr(engine, "collect_inventory", lambda _: ([table], []))
     monkeypatch.setattr(engine, "read_chunk", read)
     first = engine.run_discovery(
-        None, host="audit", port=9000, config=engine.DiscoverConfig(checkpoint=path, chunk_rows=2), query_rows=None
+        None,
+        host="audit",
+        port=9000,
+        config=engine.DiscoverConfig(checkpoint=path, chunk_rows=2),
+        query_rows=app_events_configuration,
     )
     assert first["status"] == "partial"
     attempts.clear()
@@ -476,7 +485,7 @@ def test_n01_failed_unknown_frontier_can_finish_after_retry(monkeypatch):
         host="audit",
         port=9000,
         config=engine.DiscoverConfig(checkpoint=path, resume=True, chunk_rows=2),
-        query_rows=None,
+        query_rows=app_events_configuration,
     )
     assert attempts == [2] and resumed["status"] == "complete"
     assert resumed["coverage_percent"] == 100

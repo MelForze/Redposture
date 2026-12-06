@@ -119,3 +119,52 @@ def test_unknown_output_ack_is_not_silently_accepted():
         collector.add("owned-source", {"password": "complete-value!42"})
     result = completed.materialize_checkpoint(capsule, AuditRecord.from_mapping(payload()), "json")
     assert list(result.extra["content_discovery"]["emitted_fingerprints"]) == []
+
+
+def test_cancelled_projection_preserves_finished_inventory_without_adopting_foreign_metadata():
+    from redposture_core.discovery_spool import SpoolingRecords
+
+    capsule, collector, _ = make()
+    collector.add("owned-source", {"password": "complete-value!42"})
+    jobs = SpoolingRecords()
+    jobs.append({"name": "finished-job"})
+    nodes = [{"name": "finished-node"}]
+    capsule.inventory(
+        {
+            "jobs": jobs,
+            "nodes": nodes,
+            "plugins": [{}] * 501,
+            "jobs_count": 1,
+            "nodes_access": "allowed",
+            "foreign_count": 999,
+            "credential_state": "invalid",
+        }
+    )
+    nodes[0]["name"] = "late-mutation"
+    result = completed.materialize_checkpoint(capsule, AuditRecord.from_mapping(payload()), "json").to_dict()
+    assert result["jobs"] is jobs and jobs._db is None
+    assert list(result["jobs"]) == [{"name": "finished-job"}]
+    assert result["nodes"] == [{"name": "finished-node"}]
+    assert result["jobs_count"] == 1 and result["nodes_access"] == "allowed"
+    assert "plugins" not in result and "foreign_count" not in result
+    assert result["credential_state"] == "valid"
+    assert [row["value"] for row in result["content_discovery"]["findings"]] == ["complete-value!42"]
+    completed.close_checkpoint(capsule)
+
+
+def test_successful_output_ack_survives_emission_journal_failure(monkeypatch):
+    capsule, collector, emitted = make(written=True)
+
+    def failed_journal(*_args):
+        raise OSError("emission journal full")
+
+    monkeypatch.setattr(completed.OccurrenceRegistry, "mark_emitted", failed_journal)
+    collector.add("owned-source", {"password": "complete-value!42"})
+    assert len(emitted) == 1
+    result = completed.materialize_checkpoint(capsule, AuditRecord.from_mapping(payload()), "txt").to_dict()
+    assert result["data_checkpoint_error"] == "emission journal full"
+    report = result["content_discovery"]
+    assert [row["value"] for row in report["findings"]] == ["complete-value!42"]
+    assert list(report["emitted_fingerprints"]) == [fingerprint("complete-value!42")]
+    assert "jenkins/checkpoint: checkpoint_failure" in report["partial_reasons"]
+    completed.close_checkpoint(capsule)

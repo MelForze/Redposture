@@ -10,6 +10,7 @@ from ...audit_models import AuditRecord
 from ...clients import zookeeper as _native_client
 from ...clients.async_retained_socket import with_native_detection as _with_native_detection
 from ...console import Console
+from ...cve_collectors import collect_zookeeper_cves
 from ...detection_io import DetectCall as _DetectCall
 from ...detection_io import run_sync as _run_detect_sync
 from ...show_limits import dump_flag_enabled, dump_flag_limit, show_flag_enabled, show_flag_limit
@@ -142,6 +143,7 @@ def build_zookeeper_spec(args: Any) -> ModuleAuditSpec:
         data=_data if use_lifecycle_hooks else None,
         lifecycle_state_factory=_state_factory if use_lifecycle_hooks else None,
         lifecycle_state_close=(lambda state: state.close()) if use_lifecycle_hooks else None,
+        cve_collect=collect_zookeeper_cves if use_lifecycle_hooks else None,
         render_module=render,
         colorize=render._render_colored_zookeeper_line,
         is_detected=_is_detected,

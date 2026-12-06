@@ -9,6 +9,7 @@ from ...audit_config import AuditConfig
 from ...audit_models import AuditRecord
 from ...clients.http_api import http_target_context
 from ...console import Console
+from ...cve_collectors import collect_grafana_cves
 from ...detection_io import with_async_io_detection
 from ...stage_runtime import (
     AuditCommandPlan,
@@ -118,6 +119,7 @@ def build_grafana_spec(args: Any) -> ModuleAuditSpec:
         lifecycle_state_close=(lambda state: state.close()) if use_lifecycle_hooks else None,
         render_module=render,
         colorize=render._render_colored_grafana_line,
+        cve_collect=collect_grafana_cves if use_lifecycle_hooks else None,
         is_detected=lambda record: record.extra.get("is_grafana") is True,
         credential_gate=_grafana_credential_gate,
         deep_gate=(

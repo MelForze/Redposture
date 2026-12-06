@@ -1,7 +1,7 @@
 [
   {
     "auth_required": true,
-    "banner": "Oracle AI Database 26ai Free Release 23.26.3.0.0 - Develop, Learn, and Run for Free\nVersion 23.26.3.0.0",
+    "banner": "Oracle AI Database 26ai Free Release 23.26.4.0.0 - Develop, Learn, and Run for Free\nVersion 23.26.4.0.0",
     "capabilities": {
       "can_list_dblinks": null,
       "can_list_tables": true,
@@ -20,7 +20,7 @@
       "can_list_tables": {
         "complete": true,
         "error": null,
-        "observed_count": 184,
+        "observed_count": 185,
         "scope": "ALL_TABLES in selected schema",
         "state": "allowed"
       },
@@ -55,8 +55,8 @@
     "connect_service": "FREEPDB1",
     "connect_sid": null,
     "content_discovery": {
-      "bytes_inspected": 3721198,
-      "bytes_read": 5917939,
+      "bytes_inspected": 3795120,
+      "bytes_read": 6036724,
       "emitted_fingerprints": [],
       "findings": [
         {
@@ -121,6 +121,38 @@
           "source": "authenticated",
           "type": "password",
           "value": "ReadOnlyOracle!2026"
+        },
+        {
+          "confidence": "high",
+          "detectors": [
+            "sensitive_field"
+          ],
+          "fingerprint": "<DOCKER_ID>",
+          "locations": [
+            {
+              "catalogue": "SYS.ALL_SOURCE",
+              "column": "TEXT",
+              "database": "FREEPDB1",
+              "first_line": 1,
+              "last_line": 2386,
+              "literal_end_char": 24810,
+              "literal_kind": "literal",
+              "literal_start_char": 24801,
+              "object": "SYS.ALL_SOURCE",
+              "object_name": "DBMS_ADDM_UTIL",
+              "object_path": "$.catalog.FREEPDB1[\"SYS.ALL_SOURCE\"].SYS.DBMS_ADDM_UTIL.PACKAGE.origin_con_id=1.text",
+              "object_type": "PACKAGE",
+              "origin_con_id": 1,
+              "owner": "SYS",
+              "source": "authenticated",
+              "source_kind": "stored_program_sources"
+            }
+          ],
+          "object_path": "$.catalog.FREEPDB1[\"SYS.ALL_SOURCE\"].SYS.DBMS_ADDM_UTIL.PACKAGE.origin_con_id=1.text",
+          "occurrence_count": 1,
+          "source": "authenticated",
+          "type": "session_cookie",
+          "value": "SESSION"
         },
         {
           "confidence": "low",
@@ -227,7 +259,7 @@
           "detectors": [
             "entropy_candidate"
           ],
-          "fingerprint": "<DOCKER_ID>",
+          "fingerprint": "<QA_ACL_FINGERPRINT>",
           "locations": [
             {
               "object": "table.XDB.XDB$H_INDEX",
@@ -240,14 +272,14 @@
           "occurrence_count": 1,
           "source": "authenticated",
           "type": "high_entropy",
-          "value": "OLAP_XS_ADMIN562039e330f7516e06317bf6b642ea1_acl"
+          "value": "OLAP_XS_ADMIN<QA_ACL_ID>_acl"
         },
         {
           "confidence": "low",
           "detectors": [
             "entropy_candidate"
           ],
-          "fingerprint": "<DOCKER_ID>",
+          "fingerprint": "<QA_ACL_FINGERPRINT>",
           "locations": [
             {
               "object": "table.XDB.XDB$H_INDEX",
@@ -260,14 +292,14 @@
           "occurrence_count": 1,
           "source": "authenticated",
           "type": "high_entropy",
-          "value": "OLAP_XS_ADMIN562039e330fd516e06317bf6b642ea1_acl"
+          "value": "OLAP_XS_ADMIN<QA_ACL_ID>_acl"
         },
         {
           "confidence": "low",
           "detectors": [
             "entropy_candidate"
           ],
-          "fingerprint": "<DOCKER_ID>",
+          "fingerprint": "<QA_ACL_FINGERPRINT>",
           "locations": [
             {
               "object": "table.XDB.XDB$H_INDEX",
@@ -280,14 +312,14 @@
           "occurrence_count": 1,
           "source": "authenticated",
           "type": "high_entropy",
-          "value": "OLAP_XS_ADMIN562039e3311516e06317bf6b642ea1_acl"
+          "value": "OLAP_XS_ADMIN<QA_ACL_ID>_acl"
         },
         {
           "confidence": "low",
           "detectors": [
             "entropy_candidate"
           ],
-          "fingerprint": "<DOCKER_ID>",
+          "fingerprint": "<QA_ACL_FINGERPRINT>",
           "locations": [
             {
               "object": "table.XDB.XDB$H_INDEX",
@@ -300,14 +332,14 @@
           "occurrence_count": 1,
           "source": "authenticated",
           "type": "high_entropy",
-          "value": "OLAP_XS_ADMIN562039e3315516e06317bf6b642ea1_acl"
+          "value": "OLAP_XS_ADMIN<QA_ACL_ID>_acl"
         },
         {
           "confidence": "low",
           "detectors": [
             "entropy_candidate"
           ],
-          "fingerprint": "<DOCKER_ID>",
+          "fingerprint": "<QA_ACL_FINGERPRINT>",
           "locations": [
             {
               "object": "table.XDB.XDB$H_INDEX",
@@ -320,7 +352,7 @@
           "occurrence_count": 1,
           "source": "authenticated",
           "type": "high_entropy",
-          "value": "OLAP_XS_ADMIN562039e3319516e06317bf6b642ea1_acl"
+          "value": "OLAP_XS_ADMIN<QA_ACL_ID>_acl"
         },
         {
           "confidence": "medium",
@@ -471,8 +503,8 @@
           "denied": 0,
           "id": "oracle.table_rows",
           "implemented": true,
-          "read": 180,
-          "requested": 184,
+          "read": 181,
+          "requested": 185,
           "scope": "complete_selected_table_row_streams",
           "unsupported": false
         },
@@ -490,7 +522,7 @@
           "denied": 0,
           "id": "oracle.stored_program_sources",
           "implemented": true,
-          "read": 1701,
+          "read": 1707,
           "requested": 1,
           "scope": "visible_returned_objects_on_selected_database_and_owner",
           "unsupported": false
