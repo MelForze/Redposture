@@ -773,51 +773,28 @@ def _simple_password_assignment(text: str, field_class: FieldClass) -> list[Dete
     ]
 
 
-def analyze_value(
-    value: Any,
-    *,
-    path: str = "",
-    field_classification: FieldClass | None = None,
-    allow_base64: bool = True,
-    sql_dialect: SQLDialect = "unknown",
-) -> list[DetectedSecret]:
-    """Analyze one scalar and return confidence-scored secret candidates."""
-
-    if isinstance(value, bool) or value is None:
-        return []
-    text = str(value)
-    stripped = text.strip()
-    field_class = field_classification or classify_field(path)
-    if (simple := _simple_password_assignment(text, field_class)) is not None:
-        return simple
-    normalized_path = normalize_field_name(path)
-    atomic = _syntax_free_token(text)
-    markup = stripped.startswith("<") and ("=" in stripped or "</" in stripped)
-    if _looks_placeholder(stripped) and not markup:
-        return [
+def _provider_format_candidates(text: str, detections: list[DetectedSecret]) -> None:
+    """Append the shared format rules in their established order."""
+    for match in _AWS_ACCESS_RE.finditer(text):
+        detections.append(
             DetectedSecret(
-                value="",
-                secret_type="secret_indicator",
+                value=match.group(1),
+                secret_type="aws_access_key_id",
                 score=0,
-                detectors=("placeholder", "sensitive_field") if field_class != "neutral" else ("placeholder",),
+                detectors=("aws_access_key_format",),
                 available=False,
             )
-        ]
-
-    from .discovery_credentials import COOKIE_HEAD, valid_basic_carrier, valid_cookie_carrier
-    from .discovery_dsn import dsn_carriers
-
-    dsns = [] if atomic else list(dsn_carriers(text))
-    if len(dsns) == 1 and dsns[0][0] == stripped:
-        return (
-            [_candidate(stripped, "connection_string", 96, "connection_dsn", span=dsns[0][1])]
-            if dsns[0][2]
-            else [DetectedSecret("", "secret_indicator", 0, ("placeholder",), available=False)]
         )
-    if not atomic and valid_cookie_carrier(stripped, body=normalized_path.endswith("cookie")):
-        return [_candidate(stripped, "session_cookie", 90, "cookie_carrier")]
-    if normalized_path.endswith("auth") and valid_basic_carrier(stripped, encoded=True):
-        return [_candidate(stripped, "encoded_credentials", 92, "registry_auth", "credential_pair")]
+    for regex, secret_type, detector, score in _candidate_provider_rules(text):
+        for match in regex.finditer(text):
+            detections.append(_candidate(match.group(1), secret_type, score, detector, span=match.span(1)))
+
+
+def _structured_format_candidates(
+    text: str, stripped: str, dsns: list[Any], sql_dialect: SQLDialect
+) -> tuple[list[DetectedSecret], AssignmentLiterals]:
+    """Apply syntax-dependent rules after the atomic grammar is excluded."""
+    from .discovery_credentials import COOKIE_HEAD, valid_cookie_carrier
 
     detections: list[DetectedSecret] = []
     if stripped.startswith("#cloud-config"):
@@ -847,41 +824,27 @@ def analyze_value(
                     field_name=assignment_literal.name,
                 )
             )
-    for match in () if atomic else _PRIVATE_KEY_RE.finditer(text):
+    for match in _PRIVATE_KEY_RE.finditer(text):
         detections.append(_candidate(match.group(0), "private_key", 100, "private_key_pem", span=match.span()))
-    for match in () if atomic else _JWE_RE.finditer(text):
+    for match in _JWE_RE.finditer(text):
         token = match.group(1)
         if _validated_jwe(token):
             detections.append(_candidate(token, "jwe", 95, "jwe_structure", span=match.span(1)))
-    for match in () if atomic else _JWT_RE.finditer(text):
+    for match in _JWT_RE.finditer(text):
         token = match.group(1)
         if _validated_jwt(token):
             detections.append(_candidate(token, "jwt", 95, "jwt_structure", span=match.span(1)))
-    for match in _AWS_ACCESS_RE.finditer(text):
-        detections.append(
-            DetectedSecret(
-                value=match.group(1),
-                secret_type="aws_access_key_id",
-                score=0,
-                detectors=("aws_access_key_format",),
-                available=False,
-            )
-        )
-    for regex, secret_type, detector, score in _candidate_provider_rules(text):
-        for match in regex.finditer(text):
-            detections.append(_candidate(match.group(1), secret_type, score, detector, span=match.span(1)))
+    _provider_format_candidates(text, detections)
     for regex, secret_type, score, rule_id in (
         (_PASSWORD_HASH_RE, "password_hash", 70, "password_hash"),
         (_WEBHOOK_RE, "webhook", 96, "webhook_url"),
         (_SESSION_RE, "session_cookie", 70, "session_assignment"),
     ):
-        if atomic:
-            break
         for match in regex.finditer(text):
             secret = match.group(1) if match.lastindex else match.group(0)
             if not _looks_placeholder(secret):
                 detections.append(_candidate(secret, secret_type, score, rule_id, span=match.span()))
-    for match in () if atomic else _AUTH_HEADER_RE.finditer(text):
+    for match in _AUTH_HEADER_RE.finditer(text):
         kind = match.group(1).lower()
         token = match.group(2)
         if kind == "basic":
@@ -892,7 +855,7 @@ def analyze_value(
                 )
         elif _plausible_opaque_secret(token):
             detections.append(_candidate(token, "bearer_token", 90, "bearer_auth"))
-    for match in () if atomic else _KEY_VALUE_RE.finditer(text):
+    for match in _KEY_VALUE_RE.finditer(text):
         if literals.overlap(*match.span()) is not None:
             continue
         raw_name = match.group(1)
@@ -906,7 +869,7 @@ def analyze_value(
                     secret, kind, 85, "credential_pair", "sensitive_field", span=match.span(), field_name=raw_name
                 )
             )
-    for match in () if atomic else chain(SQL_IDENTIFIED_HEAD.finditer(text), SQL_PASSWORD_HEAD.finditer(text)):
+    for match in chain(SQL_IDENTIFIED_HEAD.finditer(text), SQL_PASSWORD_HEAD.finditer(text)):
         sql_reader = SQLLiteral(match.group(1), portion=max(64, len(text)), dialect=sql_dialect)
         try:
             end = match.end() + sql_reader.feed(text[match.end() :], final=True)
@@ -929,12 +892,12 @@ def analyze_value(
             reader.finish()
         finally:
             reader.close()
-    for match in () if atomic else _XML_SECRET_RE.finditer(text):
+    for match in _XML_SECRET_RE.finditer(text):
         kind = _secret_key_kind(match.group(1))
         secret = html.unescape(match.group(2).strip())
         if kind and not _looks_placeholder(secret):
             detections.append(_candidate(secret, kind, 85, "xml_secret_element"))
-    for tag in () if atomic else _TAG_RE.finditer(text):
+    for tag in _TAG_RE.finditer(text):
         attributes = {name.lower(): html.unescape(raw) for name, _quote, raw in _ATTR_RE.findall(tag.group(2))}
         input_kind = _secret_key_kind(attributes.get("name", ""))
         if tag.group(1).lower() == "input" and input_kind:
@@ -951,21 +914,14 @@ def analyze_value(
             signature = urllib.parse.unquote(match.group(1))
             if len(signature) >= 16:
                 detections.append(_candidate(signature, "azure_sas_signature", 96, "azure_sas", span=match.span(1)))
-    for match in () if atomic else _AZURE_ACCOUNT_KEY_RE.finditer(text):
+    for match in _AZURE_ACCOUNT_KEY_RE.finditer(text):
         account_key = match.group(1)
         if not _looks_placeholder(account_key):
             detections.append(
-                _candidate(
-                    account_key,
-                    "azure_storage_key",
-                    98,
-                    "azure_storage_connection_string",
-                    "credential_pair",
-                )
+                _candidate(account_key, "azure_storage_key", 98, "azure_storage_connection_string", "credential_pair")
             )
-
     cookie_spans = []
-    for header in () if atomic else COOKIE_HEAD.finditer(text):
+    for header in COOKIE_HEAD.finditer(text):
         end = text.find("\n", header.start())
         end = len(text) if end < 0 else end
         raw = text[header.start() : end].rstrip("\r")
@@ -974,7 +930,7 @@ def analyze_value(
     carriers = (
         [(raw, "connection_string", span) for raw, span, _available in dsns]
         + cookie_spans
-        + ([] if atomic else list(_credential_uri_carriers(text)))
+        + list(_credential_uri_carriers(text))
     )
     outer_carriers = []
     maximum_end = -1
@@ -1016,7 +972,20 @@ def analyze_value(
             or "cookie_carrier" in d.detectors
             or not any(a <= d.span[0] and d.span[1] <= b for _v, _k, (a, b) in carriers)
         ]
+    return detections, literals
 
+
+def _finish_candidates(
+    text: str,
+    stripped: str,
+    path: str,
+    normalized_path: str,
+    field_class: FieldClass,
+    allow_base64: bool,
+    detections: list[DetectedSecret],
+    literals: AssignmentLiterals,
+) -> list[DetectedSecret]:
+    """Apply the shared field, entropy and deduplication policies."""
     if field_class in {"strong", "medium"}:
         normalized = normalized_path
         if any(name in normalized for name in ("password", "passwd", "pwd")):
@@ -1076,7 +1045,6 @@ def analyze_value(
             detections.append(
                 _candidate(text, secret_type, base_score, *detectors, span=(0, len(text)), field_name=path)
             )
-
     explicit_values = {item.value for item in detections if item.available and isinstance(item.value, str)}
     spans = sorted(item.span for item in detections if item.span is not None)
     if field_class != "excluded":
@@ -1084,7 +1052,6 @@ def analyze_value(
             _candidate(candidate, "high_entropy", 55, "entropy_candidate")
             for candidate in entropy_candidates(text, path, explicit_values, spans, literals)
         )
-
     unique: dict[object, DetectedSecret] = {}
     for detection in detections:
         identity = getattr(detection.value, "secret_digest", None)
@@ -1098,3 +1065,58 @@ def analyze_value(
                 preferred, detectors=tuple(dict.fromkeys((*previous.detectors, *detection.detectors)))
             )
     return list(unique.values())
+
+
+def analyze_value(
+    value: Any,
+    *,
+    path: str = "",
+    field_classification: FieldClass | None = None,
+    allow_base64: bool = True,
+    sql_dialect: SQLDialect = "unknown",
+) -> list[DetectedSecret]:
+    """Analyze one scalar and return confidence-scored secret candidates."""
+    if isinstance(value, bool) or value is None:
+        return []
+    text = str(value)
+    stripped = text.strip()
+    field_class = field_classification or classify_field(path)
+    if (simple := _simple_password_assignment(text, field_class)) is not None:
+        return simple
+    normalized_path = normalize_field_name(path)
+    atomic = _syntax_free_token(text)
+    markup = stripped.startswith("<") and ("=" in stripped or "</" in stripped)
+    if _looks_placeholder(stripped) and not markup:
+        return [
+            DetectedSecret(
+                value="",
+                secret_type="secret_indicator",
+                score=0,
+                detectors=("placeholder", "sensitive_field") if field_class != "neutral" else ("placeholder",),
+                available=False,
+            )
+        ]
+    from .discovery_credentials import valid_basic_carrier, valid_cookie_carrier
+    from .discovery_dsn import dsn_carriers
+
+    dsns = [] if atomic else list(dsn_carriers(text))
+    if len(dsns) == 1 and dsns[0][0] == stripped:
+        return (
+            [_candidate(stripped, "connection_string", 96, "connection_dsn", span=dsns[0][1])]
+            if dsns[0][2]
+            else [DetectedSecret("", "secret_indicator", 0, ("placeholder",), available=False)]
+        )
+    if not atomic and valid_cookie_carrier(stripped, body=normalized_path.endswith("cookie")):
+        return [_candidate(stripped, "session_cookie", 90, "cookie_carrier")]
+    if normalized_path.endswith("auth") and valid_basic_carrier(stripped, encoded=True):
+        return [_candidate(stripped, "encoded_credentials", 92, "registry_auth", "credential_pair")]
+    # Keep syntax-free scalars out of the larger parser frame: tracemalloc
+    # makes its otherwise unused local state expensive at high cardinality.
+    # Both paths still use the same format, field and entropy validators.
+    if atomic:
+        detections: list[DetectedSecret] = []
+        _provider_format_candidates(text, detections)
+        literals = AssignmentLiterals(text, lambda name: _secret_key_kind(name) is not None)
+    else:
+        detections, literals = _structured_format_candidates(text, stripped, dsns, sql_dialect)
+    return _finish_candidates(text, stripped, path, normalized_path, field_class, allow_base64, detections, literals)

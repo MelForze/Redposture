@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MODES = ("direct", "http", "socks5h", "proxychains4")
 
 
-def _scan_command(target: str, module: str, extra: list[str] | None = None) -> list[str]:
+def _scan_command(target: str, module: str, extra: list[str] | None = None, *, timeout: float = 0.5) -> list[str]:
     return [
         sys.executable,
         "redposture.py",
@@ -35,7 +35,7 @@ def _scan_command(target: str, module: str, extra: list[str] | None = None) -> l
         "--module",
         module,
         "--timeout",
-        "0.5",
+        str(timeout),
         "--workers",
         "4",
         "--retries",
@@ -363,16 +363,49 @@ def test_scan_all_rejects_broken_http_and_proxy_challenges(tmp_path: Path, mode:
 
 
 @pytest.mark.parametrize("mode", MODES)
-@pytest.mark.parametrize("fixture", tuple(PANEL_PRODUCTS))
-def test_scan_management_ui_identity_is_preserved(tmp_path: Path, mode: str, fixture: str) -> None:
+@pytest.mark.parametrize(
+    ("fixture", "response_delay"),
+    [
+        *(pytest.param(fixture, 0.0, id=fixture) for fixture in PANEL_PRODUCTS),
+        pytest.param("redis", 0.65, id="redis-delayed-info"),
+    ],
+)
+def test_scan_management_ui_identity_is_preserved(
+    tmp_path: Path, mode: str, fixture: str, response_delay: float
+) -> None:
     module = "elastic" if fixture.startswith("elastic_") else fixture.split("_")[0]
     routes = {path: (r.status, r.body, dict(r.headers)) for path, r in _FIXTURES[fixture].items()}
-    with response_peer(routes) as (port, requests), _transport_command(tmp_path, mode) as (host, prefix, extra, proxy):
-        report = _run_cli(prefix + _scan_command(f"http://{host}:{port}", module, extra))
+    delays = {"/api/info": response_delay} if response_delay else None
+    with (
+        response_peer(routes, response_delays=delays) as (port, requests),
+        _transport_command(tmp_path, mode) as (host, prefix, extra, proxy),
+    ):
+        # This checks identity, not a subsecond scheduling deadline. Keep the
+        # normal short budget for negative/timeout tests and allow CI jitter
+        # in this positive real-socket path, including a delayed healthy API.
+        report = _run_cli(prefix + _scan_command(f"http://{host}:{port}", module, extra, timeout=2.0))
         assert report["identified"] == 1, json.dumps(report)
         assert report["results"][0]["product"] == PANEL_PRODUCTS[fixture], json.dumps(report)
         assert requests
+        if fixture == "redis":
+            assert any(request.startswith(b"GET /api/info ") for request in requests)
         if proxy is not None:
+            assert all(address == (host, port) for address in proxy.requested_hosts)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_scan_delayed_redis_ui_still_requires_valid_api_info(tmp_path: Path, mode: str) -> None:
+    routes = {path: (r.status, r.body, dict(r.headers)) for path, r in _FIXTURES["redis"].items()}
+    routes["/api/info"] = (404, b"{}", {"Content-Type": "application/json"})
+    with (
+        response_peer(routes, response_delays={"/api/info": 0.65}) as (port, requests),
+        _transport_command(tmp_path, mode) as (host, prefix, extra, proxy),
+    ):
+        report = _run_cli(prefix + _scan_command(f"http://{host}:{port}", "redis", extra, timeout=2.0))
+        assert report["checks"] == 1 and report["identified"] == 0, json.dumps(report)
+        assert any(request.startswith(b"GET /api/info ") for request in requests)
+        if proxy is not None:
+            assert proxy.requested_hosts
             assert all(address == (host, port) for address in proxy.requested_hosts)
 
 

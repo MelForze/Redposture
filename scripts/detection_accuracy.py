@@ -146,6 +146,8 @@ def state_evidence(record: dict[str, Any]) -> dict[str, Any]:
 def response_peer(
     routes: dict[str, tuple[int, bytes, dict[str, str]]],
     responder: Callable[[str, str, dict[bytes, bytes], bytes], bytes] | None = None,
+    *,
+    response_delays: dict[str, float] | None = None,
 ) -> Iterator[tuple[int, list[bytes]]]:
     """Own all sockets/threads; generic wildcard responses are deliberate."""
     requests: list[bytes] = []
@@ -194,6 +196,8 @@ def response_peer(
                     self.request.sendall(reply)
                     return
                 status, body, headers = routes.get(path, routes.get("*", (404, b"{}", {})))
+                if response_delays and path in response_delays:
+                    time.sleep(response_delays[path])
                 response_head = f"HTTP/1.1 {status} Control\r\nContent-Length: {len(body)}\r\nConnection: close\r\n"
                 response_head += "".join(f"{k}: {v}\r\n" for k, v in headers.items())
                 self.request.sendall(response_head.encode() + b"\r\n" + body)

@@ -8,7 +8,8 @@ from redposture_core import discovery_rules as rules
 from tests.test_secret_detection_prefilter import SAMPLES
 
 
-def test_atomic_preselection_matches_unfiltered_rules(monkeypatch):
+@pytest.mark.parametrize("allow_base64", [False, True])
+def test_atomic_preselection_matches_unfiltered_rules(monkeypatch, allow_base64):
     rng = random.Random(20261109)
     original = rules._syntax_free_token
     original_assignment = rules._simple_password_assignment
@@ -46,13 +47,18 @@ def test_atomic_preselection_matches_unfiltered_rules(monkeypatch):
     for path in ("", "password", "version", "registry.auth", "cookie", "client_secret", "logs.secret"):
         monkeypatch.setattr(rules, "_syntax_free_token", lambda _text: False)
         monkeypatch.setattr(rules, "_simple_password_assignment", lambda *_args: None)
-        expected = [rules.analyze_value(value, path=path) for value in samples]
+        expected = [rules.analyze_value(value, path=path, allow_base64=allow_base64) for value in samples]
         monkeypatch.setattr(rules, "_syntax_free_token", original)
         monkeypatch.setattr(rules, "_simple_password_assignment", original_assignment)
-        assert [rules.analyze_value(value, path=path) for value in samples] == expected
+        assert [rules.analyze_value(value, path=path, allow_base64=allow_base64) for value in samples] == expected
 
 
 def test_atomic_provider_does_not_enter_impossible_grammars(monkeypatch):
+    def impossible_structured_state(*_args, **_kwargs):
+        pytest.fail("atomic value allocated syntax-dependent parser state")
+
+    monkeypatch.setattr(rules, "_structured_format_candidates", impossible_structured_state)
+
     class Impossible:
         def finditer(self, text):
             pytest.fail(f"syntax-bearing grammar scanned atom: {text}")
