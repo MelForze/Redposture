@@ -112,7 +112,16 @@ def test_docker_registry_defcreds_probe_without_challenge_is_verified(
     accepted = base64.b64encode(b"registry:registry").decode()
     calls: list[dict[str, str]] = []
 
-    def fake_request(_host: str, _port: int, _method: str, path: str, _timeout: float, *, headers=None):
+    def fake_request(
+        _host: str,
+        _port: int,
+        _method: str,
+        path: str,
+        _timeout: float,
+        *,
+        headers: dict[str, str] | None = None,
+        response_size_cap: int | None = None,
+    ):
         if path != "/v2/":
             return 404, b"", {}, None
         auth = dict(headers or {})
