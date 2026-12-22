@@ -54,7 +54,8 @@ def test_local_tox_and_github_ci_delegate_to_shared_runner() -> None:
     assert "bash scripts/run_ci_job.sh lint" in tox
     assert "bash scripts/run_ci_job.sh test" in tox
     assert "bash scripts/run_ci_job.sh lint" in workflow
-    assert "bash scripts/run_ci_job.sh test" in workflow
+    assert "bash scripts/run_ci_job.sh test-shard" in workflow
+    assert "bash scripts/run_ci_job.sh test-merge" in workflow
     assert "run_mutation_smoke.py" not in workflow
     assert "run_mutation_smoke.py" in (ROOT / "scripts/run_output_quality_audit.py").read_text(encoding="utf-8")
 
@@ -66,6 +67,59 @@ def test_ci_pytest_reports_and_exits_on_a_stalled_test() -> None:
     assert "-o faulthandler_timeout=180" in runner
     assert "-o faulthandler_exit_on_timeout=true" in runner
     assert "timeout-minutes: 60" in workflow
+    sharding = (ROOT / "scripts/ci_test_shards.py").read_text(encoding="utf-8")
+    assert '"faulthandler_timeout=180"' in sharding
+    assert '"faulthandler_exit_on_timeout=true"' in sharding
+
+
+def test_github_ci_keeps_two_independent_shards_and_required_merged_statuses() -> None:
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    shards, merged = workflow.split("\n  tests:\n", 1)
+    shards = shards.split("\n  test-shards:\n", 1)[1]
+    entries = re.findall(r'python-version: "(3\.\d+)"\s+lock-file: (\S+)\s+shard: ([01])', shards)
+    assert set(entries) == {
+        (f"3.{minor}", f"requirements/ci-py3{minor}.txt", str(index)) for minor in (12, 13, 14) for index in (0, 1)
+    }
+    assert len(entries) == 6
+    assert "fail-fast: false" in shards
+    assert 'run: bash scripts/run_ci_job.sh test-shard "${{ matrix.shard }}"' in shards
+    assert "name: Tests (py${{ matrix.python-version }})" in merged
+    assert re.findall(r'python-version: "(3\.\d+)"\s+lock-file: (\S+)', merged) == [
+        (f"3.{minor}", f"requirements/ci-py3{minor}.txt") for minor in (12, 13, 14)
+    ]
+    assert "needs: test-shards\n    if: ${{ always() }}" in merged
+    assert "SHARD_RESULT: ${{ needs.test-shards.result }}" in merged
+    assert "Re-run all jobs" in merged
+    assert 'if [[ "$SHARD_RESULT" != success ]]; then' in merged
+    assert "exit 1" in merged
+    assert "continue-on-error" not in workflow
+    assert "if-no-files-found: error" in shards
+    artifact_prefix = "coverage-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}-py${{ matrix.python-version }}-shard-"
+    assert artifact_prefix + "${{ matrix.shard }}" in shards
+    assert artifact_prefix + "0" in merged
+    assert artifact_prefix + "1" in merged
+    assert "pattern:" not in merged
+
+
+def test_partial_coverage_requires_unchanged_complete_suite_gates() -> None:
+    runner = (ROOT / "scripts/run_ci_job.sh").read_text(encoding="utf-8")
+    local_full = runner.split("\n  test)\n", 1)[1].split("\n  test-shard)\n", 1)[0]
+    merged = runner.split("\n  test-merge)\n", 1)[1]
+    sharding = (ROOT / "scripts/ci_test_shards.py").read_text(encoding="utf-8")
+    project = tomlkit.parse((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert project["tool"]["coverage"]["run"]["branch"] is True
+    assert project["tool"]["coverage"]["report"]["fail_under"] == 85
+    assert "--cov-fail-under=0" not in local_full
+    assert "--cov=redposture_core" in local_full
+    assert '"--cov-fail-under=0"' in sharding
+    assert "scripts.ci_test_shards merge" in merged
+    assert merged.index("scripts.ci_test_shards merge") < merged.index("coverage report --fail-under=85")
+    for path in (local_full, merged):
+        assert 'scripts/check_coverage_per_file.py "$coverage_json" --min 70' in path
+        assert 'scripts/check_quality_coverage.py "$coverage_json"' in path
+        assert "redposture --version" in path
+    focused = (ROOT / "scripts/check_quality_coverage.py").read_text(encoding="utf-8")
+    assert "MINIMUM = 85" in focused
 
 
 def test_supported_python_versions_match_metadata_and_ci() -> None:
@@ -102,6 +156,12 @@ def test_github_actions_and_runner_are_pinned() -> None:
     assert "python scripts/verify_release_artifact.py dist/*.whl" in release_workflow
     assert "PIP_CONSTRAINT:" in release_workflow
     assert 'test "$(redposture --version)" = "redposture ${expected_version}"' in release_workflow
+    ci_workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0" in ci_workflow
+    assert "actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0" in ci_workflow
+    uses = re.findall(r"uses: (\S+)", ci_workflow)
+    assert uses
+    assert all(re.fullmatch(r"actions/[a-z-]+@[0-9a-f]{40}", action) for action in uses)
 
 
 def test_release_smoke_checks_every_installed_cli_surface() -> None:

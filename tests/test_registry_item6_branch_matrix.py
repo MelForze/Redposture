@@ -20,6 +20,10 @@ def test_registry_detection_confirms_only_its_own_product(
 
     def request(_host: str, _port: int, _method: str, path: str, _timeout: float, **_kwargs: object):
         paths.append(path)
+        # A vendor REST probe can be hidden even though its UI is reachable.
+        # This cross-product fixture has no alternate Nexus UI.
+        if path == "/":
+            return 404, b"", {}, None
         assert path == "/v2/"
         if actual == "nexus":
             return 404, b"", {}, None
@@ -76,7 +80,10 @@ def test_registry_detection_confirms_only_its_own_product(
     }
     record = actions.detect_registry(ctx, options)
 
-    assert paths == ["/v2/"]
+    expected_paths = ["/v2/"]
+    if selected in {"nexus", "docker-registry"} and actual != "nexus":
+        expected_paths.append("/")
+    assert paths == expected_paths
     assert record["is_registry"] is (selected == actual)
     assert record["status"] in ({"open_no_auth", "auth_required"} if selected == actual else {"not_registry"})
     if selected == actual:

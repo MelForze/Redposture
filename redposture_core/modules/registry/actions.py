@@ -34,6 +34,7 @@ from ...clients.http_api import (
 from ...clients.http_session import HttpSessionPool
 from ...console import Console
 from ...detection_io import DetectCall, DetectDelay, HttpRead, run_sync
+from ...html_fingerprint import markup_evidence
 from ...rendering import CountColorRule, format_count_value, render_colored_marker_line, render_tagged_detail_line
 from ...utils import (
     is_signature_compat_typeerror,
@@ -1635,6 +1636,50 @@ def _nexus_status_info(response_headers: Mapping[str, str], payload: Mapping[str
     return info
 
 
+def _nexus_application_info(body: bytes) -> dict[str, Any] | None:
+    """Corroborate the actual Rapture app, never a title or embedded example."""
+    if len(body) > _DETECT_RESPONSE_CAP:
+        return None
+    # HTMLParser also recognizes tags inside a JSON string containing an
+    # example page. Only inspect an HTML document, not a quoted/JSON carrier.
+    if not body.lstrip().removeprefix(b"\xef\xbb\xbf").lstrip().startswith(b"<"):
+        return None
+    page = markup_evidence(body.decode("utf-8", errors="replace"))
+    if page is None or re.fullmatch(r"(?:Sonatype\s+)?Nexus\s+Repository(?:\s+Manager)?", page.title, re.I) is None:
+        return None
+    assets: dict[str, list[str]] = {"css": [], "js": []}
+    versions: list[str] = []
+    for tag, attribute, kind, pattern in (
+        (
+            "link",
+            "href",
+            "css",
+            r"(?:^|/)static/(?:rapture/resources/nexus-rapture(?:-prod)?|nexus-rapture-bundle)\.css$",
+        ),
+        ("script", "src", "js", r"(?:^|/)static/(?:rapture/nexus-rapture(?:-prod)?|nexus-rapture-bundle)\.js$"),
+    ):
+        for attrs in page.attributes.get(tag, ()):
+            if tag == "link" and "stylesheet" not in attrs.get("rel", "").lower().split():
+                continue
+            try:
+                url = urllib.parse.urlsplit(attrs.get(attribute, ""))
+                if url.scheme not in {"", "http", "https"} or re.search(pattern, url.path, re.I) is None:
+                    continue
+                assets[kind].append(url.path)
+                versions.extend(urllib.parse.parse_qs(url.query).get("_v", []))
+            except ValueError:
+                continue
+    if not all(assets.values()):
+        return None
+    info: dict[str, Any] = {"detected_by": "application_markup"}
+    releases = {_nexus_release_version(value) for value in versions}
+    if versions and None not in releases and len(releases) == 1:
+        info.update(version=releases.pop(), raw_version=versions[0], version_source="application_assets")
+    elif len(releases) > 1:
+        info["version_error"] = "conflicting Nexus version evidence"
+    return info
+
+
 def _fetch_nexus_info(
     host: str, port: int, timeout: float, *, headers: dict[str, str]
 ) -> tuple[dict[str, Any] | None, str | None]:
@@ -2102,17 +2147,39 @@ def _registry_probe_state(probe: _RegistryProbe) -> tuple[bool, str, bool | None
     return True, "unknown_auth", None
 
 
+def _registry_challenge_url(realm: str) -> urllib.parse.SplitResult | None:
+    """Optional vendor metadata cannot invalidate the proven OCI response."""
+    if any(character.isspace() or ord(character) < 33 or ord(character) == 127 for character in realm):
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(realm)
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.fragment
+            or parsed.port == 0
+        ):
+            return None
+    except ValueError:
+        # urlsplit rejects malformed IPv6/NFKC; .port also rejects invalid
+        # numeric ranges and nonnumeric ports. No network request is needed.
+        return None
+    return parsed
+
+
 def _gitlab_registry_challenge_info(headers: Mapping[str, str]) -> dict[str, Any] | None:
     """Recognize GitLab's auth challenge without requiring registry access."""
     scheme, params = _parse_www_authenticate(str(headers.get("www-authenticate") or ""))
     realm = str(params.get("realm") or "").strip()
     service = str(params.get("service") or "").strip()
-    parsed = urllib.parse.urlsplit(realm)
+    parsed = _registry_challenge_url(realm)
     if (
         scheme != "bearer"
         or service.lower() != "container_registry"
-        or parsed.scheme not in {"http", "https"}
-        or parsed.path.rstrip("/") != "/jwt/auth"
+        or parsed is None
+        or not parsed.path.rstrip("/").endswith("/jwt/auth")
     ):
         return None
     return {
@@ -2126,12 +2193,12 @@ def _gitlab_registry_challenge_info(headers: Mapping[str, str]) -> dict[str, Any
 
 def _has_harbor_registry_challenge(headers: Mapping[str, str]) -> bool:
     scheme, params = _parse_www_authenticate(str(headers.get("www-authenticate") or ""))
-    realm = urllib.parse.urlsplit(str(params.get("realm") or ""))
+    realm = _registry_challenge_url(str(params.get("realm") or ""))
     return (
         scheme == "bearer"
         and str(params.get("service") or "").strip().lower() == "harbor-registry"
-        and realm.scheme in {"http", "https"}
-        and realm.path.rstrip("/") == "/service/token"
+        and realm is not None
+        and realm.path.rstrip("/").endswith("/service/token")
     )
 
 
@@ -2188,7 +2255,12 @@ def _detect_registry_steps(ctx: Any, options: Mapping[str, Any]) -> Any:
         (yield DetectDelay(_retry_delay(attempt)))
     state.anonymous_probe = probe
     is_registry, status, auth_required = _registry_probe_state(probe)
-    is_nexus: bool | None = None
+    # A Nexus Docker connector can expose /v2/ while its management API is
+    # hidden by a proxy or served on another port. Its own exact product
+    # banner is independent evidence; a failed management probe cannot turn
+    # that connector into a plain Distribution registry.
+    nexus_probe_info = _nexus_status_info(probe[2], {}) if probe[3] is None else None
+    is_nexus: bool | None = True if nexus_probe_info is not None else None
     nexus_info: dict[str, Any] | None = None
     nexus_error: str | None = None
     product = str(options.get("product") or "registry")
@@ -2215,7 +2287,34 @@ def _detect_registry_steps(ctx: Any, options: Mapping[str, Any]) -> Any:
             status = "open_no_auth"
             auth_required = False
         elif nexus_error == "not nexus":
-            is_nexus = False
+            is_nexus = False if nexus_probe_info is None else True
+    if nexus_probe_info is not None:
+        if nexus_info is None:
+            nexus_info = nexus_probe_info
+        elif nexus_probe_info.get("version"):
+            if nexus_info.get("version") and nexus_info["version"] != nexus_probe_info["version"]:
+                nexus_info = {key: value for key, value in nexus_info.items() if key not in {"version", "release"}}
+                nexus_info["version_error"] = "conflicting Nexus version evidence"
+            elif not nexus_info.get("version_error"):
+                nexus_info = {**nexus_probe_info, **nexus_info}
+        if not is_registry:
+            is_registry = True
+            status, auth_required = "unknown_auth", None
+    if nexus_info is None and product in {"nexus", "docker-registry"} and probe[3] is None:
+        # A reverse proxy may expose only the UI while denying management
+        # paths and replacing Server headers. Corroborate real DOM assets;
+        # public application metadata says nothing about anonymous API access.
+        root_status, root_body, _root_headers, root_error = yield DetectCall(
+            _http_request,
+            (str(ctx.host), int(ctx.port), "GET", "/", float(getattr(ctx.args, "timeout", 5.0))),
+            {"headers": {}, "response_size_cap": _DETECT_RESPONSE_CAP},
+        )
+        if root_error is None and root_status == 200:
+            application_info = _nexus_application_info(root_body)
+            if application_info is not None:
+                nexus_info, is_nexus = application_info, True
+                if not is_registry:
+                    is_registry, status, auth_required = True, "unknown_auth", None
     payload = _registry_lifecycle_payload(
         ctx,
         options,

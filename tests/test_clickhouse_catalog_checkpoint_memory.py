@@ -5,11 +5,14 @@ from __future__ import annotations
 import json
 import math
 import tracemalloc
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
 from redposture_core.modules.clickhouse.discover.checkpoint import CheckpointStore, InMemoryCheckpointStore
 from redposture_core.modules.clickhouse.discover.inventory import collect_inventory
+from scripts.qa_memory_workload import run_memory_workload
 from tests.clickhouse_configuration_helpers import returned_configuration_response
 
 
@@ -31,18 +34,19 @@ def _catalog_query(table_count, column_count=1):
     return query
 
 
-def test_catalog_many_tables_keeps_exact_inventory_with_bounded_heap():
+def _check_catalog_many_tables(count: int) -> dict[str, int]:
     tracemalloc.start()
     try:
-        tables, errors = collect_inventory(_catalog_query(10_000))
+        tables, errors = collect_inventory(_catalog_query(count))
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
     assert errors == []
-    assert len(tables) == 10_000
-    assert tables[9999].to_dict() == {
+    assert len(tables) == count
+    last_table = f"t{count - 1:05d}"
+    assert tables[count - 1].to_dict() == {
         "database": "app",
-        "table": "t09999",
+        "table": last_table,
         "engine": "MergeTree",
         "partition_key": "",
         "sorting_key": "",
@@ -52,7 +56,7 @@ def test_catalog_many_tables_keeps_exact_inventory_with_bounded_heap():
         "columns": [
             {
                 "database": "app",
-                "table": "t09999",
+                "table": last_table,
                 "name": "c00000",
                 "type_name": "String",
                 "position": 1,
@@ -63,39 +67,68 @@ def test_catalog_many_tables_keeps_exact_inventory_with_bounded_heap():
         "partitions": [],
         "inventory_errors": [],
     }
-    assert peak < 4_000_000, f"catalog retained {peak} bytes for 10k tables"
+    assert peak < 4_000_000, f"catalog retained {peak} bytes for {count} tables"
+    return {"count": count, "peak": peak}
 
 
-def test_catalog_wide_table_keeps_columns_mutable_without_heap_growth():
+def test_catalog_table_records_remain_exact_under_coverage():
+    # Catalogs are disk-backed from the first record; cardinality adds no new
+    # branch. Keep record conversion and exact trailing metadata covered.
+    _check_catalog_many_tables(16)
+
+
+def test_catalog_many_tables_keeps_exact_inventory_with_bounded_heap():
+    run_memory_workload(__file__, "_check_catalog_many_tables", 10_000)
+
+
+def _check_catalog_wide_table(count: int) -> dict[str, int]:
     tracemalloc.start()
     try:
-        tables, errors = collect_inventory(_catalog_query(1, 30_000))
+        tables, errors = collect_inventory(_catalog_query(1, count))
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
     assert not errors
     table = tables[0]
-    assert len(table.columns) == 30_000
-    assert table.columns[-1].name == "c29999"
+    assert len(table.columns) == count
+    assert table.columns[-1].name == f"c{count - 1:05d}"
     table.partitions.append({"partition_id": "p", "rows": 7})
     table.inventory_errors.append("denied")
     assert tables[0].to_dict()["partitions"] == [{"partition_id": "p", "rows": 7}]
     assert tables[0].inventory_errors == ["denied"]
     assert peak < 4_000_000, f"wide catalog retained {peak} bytes"
+    return {"count": count, "peak": peak}
 
 
-def test_ephemeral_checkpoint_keeps_30k_chunks_without_heap_growth():
+def test_catalog_columns_and_live_children_remain_mutable_under_coverage():
+    _check_catalog_wide_table(64)
+
+
+def test_catalog_wide_table_keeps_columns_mutable_without_heap_growth():
+    run_memory_workload(__file__, "_check_catalog_wide_table", 30_000)
+
+
+def _check_ephemeral_checkpoint(count: int) -> dict[str, int]:
     tracemalloc.start()
     try:
         store = InMemoryCheckpointStore("qa:9000")
-        for number in range(30_000):
+        for number in range(count):
             store.update(chunk_id=f"app.t|<all>|{number}|1", chunk={"status": "complete", "rows_scanned": 1})
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
-    assert len(store.target_state()["chunks"]) == 30_000
-    assert store.is_complete("app.t|<all>|29999|1")
+    assert len(store.target_state()["chunks"]) == count
+    assert store.is_complete(f"app.t|<all>|{count - 1}|1")
     assert peak < 4_000_000, f"checkpoint retained {peak} bytes"
+    return {"count": count, "peak": peak}
+
+
+def test_ephemeral_checkpoint_disk_history_under_coverage():
+    _check_ephemeral_checkpoint(64)
+
+
+def test_ephemeral_checkpoint_keeps_30k_chunks_without_heap_growth():
+    run_memory_workload(__file__, "_check_ephemeral_checkpoint", 30_000)
 
 
 def test_durable_checkpoint_updates_do_not_reparse_unchanged_document(tmp_path, monkeypatch):
@@ -136,7 +169,7 @@ def test_checkpoint_interleaving_and_resume_preserve_nested_state(tmp_path):
     assert CheckpointStore(path, "b:9000", resume=True).is_complete("b0")
 
 
-def test_engine_catalog_report_keeps_10k_table_metadata_bounded():
+def _check_engine_catalog_report(count: int) -> dict[str, int]:
     from types import SimpleNamespace
 
     from redposture_core.modules.clickhouse.discover.engine import DiscoverConfig, run_discovery
@@ -148,16 +181,25 @@ def test_engine_catalog_report_keeps_10k_table_metadata_bounded():
             host="qa",
             port=9000,
             config=DiscoverConfig(max_seconds=900),
-            query_rows=_catalog_query(10_000),
+            query_rows=_catalog_query(count),
         )
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
     assert report["status"] == "complete"
-    assert report["tables_inventory_count"] == report["tables_scanned"] == 10_000
-    assert len(report["inventory"]) == len(report["coverage"]) == 10_000
-    assert report["coverage"]["app.t09999.c00000"]["coverage_percent"] == 100.0
-    assert peak < 6_000_000, f"engine retained {peak} bytes for 10k tables"
+    assert report["tables_inventory_count"] == report["tables_scanned"] == count
+    assert len(report["inventory"]) == len(report["coverage"]) == count
+    assert report["coverage"][f"app.t{count - 1:05d}.c00000"]["coverage_percent"] == 100.0
+    assert peak < 6_000_000, f"engine retained {peak} bytes for {count} tables"
+    return {"count": count, "peak": peak}
+
+
+def test_engine_catalog_report_keeps_exact_disk_metadata_under_coverage():
+    _check_engine_catalog_report(16)
+
+
+def test_engine_catalog_report_keeps_10k_table_metadata_bounded():
+    run_memory_workload(__file__, "_check_engine_catalog_report", 10_000)
 
 
 def test_new_catalog_metadata_record_batches_scalar_inserts():
@@ -377,33 +419,45 @@ def test_replacing_catalog_columns_and_partitions_updates_inventory():
     assert tables[0].partitions[0]["partition_id"] == "new"
 
 
-def test_checkpoint_import_many_chunk_and_coverage_keys_stays_bounded(tmp_path):
-    path = tmp_path / "large.json"
-    with path.open("w") as stream:
-        stream.write('{"schema_version":1,"targets":{"qa:9000":{"chunks":{')
-        for number in range(10_000):
-            if number:
-                stream.write(",")
-            stream.write(json.dumps(f"chunk-{number}") + ':{"status":"complete","rows_scanned":1}')
-        stream.write('},"coverage":{')
-        for number in range(10_000):
-            if number:
-                stream.write(",")
-            stream.write(json.dumps(f"app.t{number}.c") + ':{"rows_scanned":1,"completed_chunks":1}')
-        stream.write('},"findings":{},"future":{"keep":true}},"other:9000":{"future":17}}}')
-    tracemalloc.start()
-    try:
-        store = CheckpointStore(path, "qa:9000", resume=True)
-        state = store.target_state()
-        assert store.is_complete("chunk-9999")
-        peak = tracemalloc.get_traced_memory()[1]
-    finally:
-        tracemalloc.stop()
-    assert len(state["chunks"]) == len(state["coverage"]) == 10_000
-    assert state["coverage"]["app.t9999.c"]["completed_chunks"] == 1
-    assert state["future"]["keep"] is True
-    assert CheckpointStore(path, "other:9000", resume=True).target_state()["future"] == 17
-    assert peak < 4_000_000, f"checkpoint import retained {peak} bytes for 10k chunks and coverage keys"
+def _check_checkpoint_import(count: int) -> dict[str, int]:
+    with TemporaryDirectory(prefix="redposture-checkpoint-import-") as temporary:
+        path = Path(temporary) / "large.json"
+        with path.open("w") as stream:
+            stream.write('{"schema_version":1,"targets":{"qa:9000":{"chunks":{')
+            for number in range(count):
+                if number:
+                    stream.write(",")
+                stream.write(json.dumps(f"chunk-{number}") + ':{"status":"complete","rows_scanned":1}')
+            stream.write('},"coverage":{')
+            for number in range(count):
+                if number:
+                    stream.write(",")
+                stream.write(json.dumps(f"app.t{number}.c") + ':{"rows_scanned":1,"completed_chunks":1}')
+            stream.write('},"findings":{},"future":{"keep":true}},"other:9000":{"future":17}}}')
+        source_bytes = path.stat().st_size
+        tracemalloc.start()
+        try:
+            store = CheckpointStore(path, "qa:9000", resume=True)
+            state = store.target_state()
+            assert store.is_complete(f"chunk-{count - 1}")
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert len(state["chunks"]) == len(state["coverage"]) == count
+        assert state["coverage"][f"app.t{count - 1}.c"]["completed_chunks"] == 1
+        assert state["future"]["keep"] is True
+        assert CheckpointStore(path, "other:9000", resume=True).target_state()["future"] == 17
+        assert peak < 4_000_000, f"checkpoint import retained {peak} bytes for {count} chunks and coverage keys"
+    return {"count": count, "peak": peak, "source_bytes": source_bytes}
+
+
+def test_checkpoint_import_covers_multiple_input_blocks_under_coverage():
+    proof = _check_checkpoint_import(1024)
+    assert proof["source_bytes"] > 65_536
+
+
+def test_checkpoint_import_many_chunk_and_coverage_keys_stays_bounded():
+    run_memory_workload(__file__, "_check_checkpoint_import", 10_000)
 
 
 def test_catalog_retains_completed_table_prefix_after_source_error():

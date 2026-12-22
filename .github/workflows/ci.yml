@@ -40,11 +40,11 @@ jobs:
       - name: Lint and static checks
         run: bash scripts/run_ci_job.sh lint
 
-  tests:
-    name: Tests (py${{ matrix.python-version }})
+  test-shards:
+    name: Test shard (py${{ matrix.python-version }}, ${{ matrix.shard }})
     runs-on: ubuntu-24.04
-    # The full branch-coverage suite may exceed 30m on hosted runners.
-    # run_ci_job.sh still aborts an individual stalled test after 180s.
+    # Independent runners keep each version's full suite, split by whole files.
+    # Every test retains the 180s watchdog; only the merged job is a quality gate.
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -52,10 +52,22 @@ jobs:
         include:
           - python-version: "3.12"
             lock-file: requirements/ci-py312.txt
+            shard: 0
+          - python-version: "3.12"
+            lock-file: requirements/ci-py312.txt
+            shard: 1
           - python-version: "3.13"
             lock-file: requirements/ci-py313.txt
+            shard: 0
+          - python-version: "3.13"
+            lock-file: requirements/ci-py313.txt
+            shard: 1
           - python-version: "3.14"
             lock-file: requirements/ci-py314.txt
+            shard: 0
+          - python-version: "3.14"
+            lock-file: requirements/ci-py314.txt
+            shard: 1
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -76,5 +88,81 @@ jobs:
           python -m pip install --upgrade --requirement "${{ matrix.lock-file }}"
           python -m pip install --no-deps --no-build-isolation -e .
 
-      - name: Tests and coverage
-        run: bash scripts/run_ci_job.sh test
+      - name: Tests and partial branch coverage
+        env:
+          REDPOSTURE_CI_SHARD_DIR: ${{ runner.temp }}/redposture-ci-shard
+        run: bash scripts/run_ci_job.sh test-shard "${{ matrix.shard }}"
+
+      - name: Upload shard evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: coverage-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}-py${{ matrix.python-version }}-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/redposture-ci-shard/
+          if-no-files-found: error
+          retention-days: 7
+
+  tests:
+    # Preserve the existing required status names. These jobs must fail when a
+    # shard fails/cancels/skips, rather than become a skipped (green) required check.
+    name: Tests (py${{ matrix.python-version }})
+    needs: test-shards
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python-version: "3.12"
+            lock-file: requirements/ci-py312.txt
+          - python-version: "3.13"
+            lock-file: requirements/ci-py313.txt
+          - python-version: "3.14"
+            lock-file: requirements/ci-py314.txt
+    steps:
+      - name: Require every shard to succeed
+        env:
+          SHARD_RESULT: ${{ needs.test-shards.result }}
+        run: |
+          echo "Retry CI with 'Re-run all jobs'; every shard artifact must come from this attempt."
+          if [[ "$SHARD_RESULT" != success ]]; then
+            echo "::error::All test shards must succeed; result was $SHARD_RESULT"
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            ${{ matrix.lock-file }}
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade --requirement "${{ matrix.lock-file }}"
+          python -m pip install --no-deps --no-build-isolation -e .
+
+      - name: Download shard 0 evidence
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: coverage-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}-py${{ matrix.python-version }}-shard-0
+          path: ${{ runner.temp }}/redposture-ci-inputs/shard-0
+
+      - name: Download shard 1 evidence
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: coverage-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}-py${{ matrix.python-version }}-shard-1
+          path: ${{ runner.temp }}/redposture-ci-inputs/shard-1
+
+      - name: Complete-suite and merged coverage gates
+        env:
+          REDPOSTURE_COVERAGE_DIR: ${{ runner.temp }}/redposture-ci-coverage
+        run: bash scripts/run_ci_job.sh test-merge "${{ runner.temp }}/redposture-ci-inputs"

@@ -356,6 +356,10 @@ def _detect_http_json_request_steps(
                 response = yield DetectCall(
                     client.request, (method, url), {"headers": headers, "body": body_bytes, "timeout": timeout}
                 )
+            if response.error and response.status > 0:
+                # The peer already spoke HTTP on this scheme. A malformed
+                # redirect must not be hidden by trying plaintext on TLS.
+                break
             if response.error is None and not (
                 candidate_scheme == "http"
                 and http_response_requires_https(
@@ -1563,9 +1567,11 @@ def _detect_audit_etcd_host_steps(
                         v2_options,
                     )
                 except urllib.error.URLError as exc:
-                    if not is_etcd or "HTTP response exceeds limit" not in str(exc):
+                    if not is_etcd or attempt < attempts - 1:
                         raise
-                    if discovery_budget is None:
+                    if "HTTP response exceeds limit" not in str(exc):
+                        v2_probe_error = f"/v2/keys request failed: {exc}"
+                    elif discovery_budget is None:
                         # A strong /version fingerprint already confirmed etcd.
                         # The detect pass must not fail because inventory is large.
                         v2_probe_error = "v2 response exceeds buffered limit"
@@ -1607,9 +1613,15 @@ def _detect_audit_etcd_host_steps(
             v3_error: str | None = None
 
             if v3_supported:
-                auth_status, auth_body = yield DetectCall(
-                    _http_json_request, (host, port, "POST", "/v3/auth/status", timeout), {"payload": {}}
-                )
+                try:
+                    auth_status, auth_body = yield DetectCall(
+                        _http_json_request, (host, port, "POST", "/v3/auth/status", timeout), {"payload": {}}
+                    )
+                except urllib.error.URLError as exc:
+                    if attempt < attempts - 1:
+                        raise
+                    auth_status, auth_body = 0, ""
+                    v3_error = f"/v3/auth/status request failed: {exc}"
                 auth_json = _load_json(auth_body)
                 if auth_status == 200 and isinstance(auth_json, dict) and isinstance(auth_json.get("enabled"), bool):
                     v3_auth_required = bool(auth_json.get("enabled"))
@@ -1620,17 +1632,24 @@ def _detect_audit_etcd_host_steps(
                     v3_auth_required = True
 
                 if v3_auth_required is None or v3_auth_required is False:
-                    range_status, range_body = yield DetectCall(
-                        _http_json_request,
-                        (host, port, "POST", "/v3/kv/range", timeout),
-                        {
-                            "payload": {
-                                "key": _ETCD_V3_ALL_RANGE_KEY_B64,
-                                "range_end": _ETCD_V3_ALL_RANGE_KEY_B64,
-                                "count_only": True,
-                            }
-                        },
-                    )
+                    try:
+                        range_status, range_body = yield DetectCall(
+                            _http_json_request,
+                            (host, port, "POST", "/v3/kv/range", timeout),
+                            {
+                                "payload": {
+                                    "key": _ETCD_V3_ALL_RANGE_KEY_B64,
+                                    "range_end": _ETCD_V3_ALL_RANGE_KEY_B64,
+                                    "count_only": True,
+                                }
+                            },
+                        )
+                    except urllib.error.URLError as exc:
+                        if attempt < attempts - 1:
+                            raise
+                        range_status, range_body = 0, ""
+                        range_error = f"/v3/kv/range request failed: {exc}"
+                        v3_error = f"{v3_error}; {range_error}" if v3_error else range_error
                     if range_status == 200:
                         key_count_v3, key_count_v3_error = _parse_v3_key_count(range_body, require_range_evidence=True)
                         if key_count_v3 is not None:
@@ -1640,7 +1659,7 @@ def _detect_audit_etcd_host_steps(
                     elif range_status in (401, 403) or _body_indicates_auth_required(range_body):
                         v3_auth_required = True
                     elif v3_auth_required is None:
-                        v3_error = f"/v3/kv/range returned status {range_status}"
+                        v3_error = v3_error or f"/v3/kv/range returned status {range_status}"
 
             api_auth_required = {
                 "v2": v2_auth_required if v2_supported else None,

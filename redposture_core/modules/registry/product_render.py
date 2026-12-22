@@ -344,7 +344,7 @@ def _render_colored_registry_line(console: Console, line: str) -> bool:
             BooleanColorRule("auth required", true_color="bright_green", false_color="true_red"),
             BooleanColorRule("rce", true_color="true_red", false_color="bright_green"),
         ),
-        regexes=(RegexColorRule(r"\(rce:unknown\)", "orange"),),
+        regexes=(RegexColorRule(r"\((?:auth required|rce):unknown\)", "orange"),),
         counts=tuple(
             CountColorRule(name, "true_red", unknown_color="orange", zero_color="bright_green")
             for name in ("images", "projects", "repositories", "artifacts", "assets", "tags", "layers", "components")

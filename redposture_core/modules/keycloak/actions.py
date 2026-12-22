@@ -403,8 +403,15 @@ def _public_requests(url: str) -> Any:
     location = next((value for key, value in response.headers.items() if key.lower() == "location"), "")
     if not location:
         return response
-    target = urljoin(url, location)
-    original_url, target_url = urlsplit(url), urlsplit(target)
+    try:
+        target = urljoin(url, location)
+        original_url, target_url = urlsplit(url), urlsplit(target)
+        if target_url.port == 0:
+            return response
+    except ValueError:
+        # A malformed redirect is an unavailable endpoint, not a reason to
+        # discard product evidence already obtained from other public reads.
+        return response
     index = original_url.path.find("/realms/")
     endpoint_suffix = original_url.path[index:] if index >= 0 else original_url.path
     if (

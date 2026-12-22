@@ -487,7 +487,12 @@ def verify_gitlab_web_credentials(ctx: Any, username: str, password: str) -> tup
         return None, "GitLab login rate limited"
     login_location = str(login.headers.get("location") or login.headers.get("Location") or "")
     if login.status in {301, 302, 303, 307, 308} and login_location:
-        destination = urllib.parse.urlsplit(urllib.parse.urljoin(_url("/users/sign_in"), login_location))
+        try:
+            destination = urllib.parse.urlsplit(urllib.parse.urljoin(_url("/users/sign_in"), login_location))
+            if destination.port == 0:
+                raise ValueError("port 0 is not a valid login destination")
+        except ValueError as exc:
+            return None, f"GitLab login redirect URL invalid: {exc}"
         if destination.hostname and destination.hostname != host:
             state.web_auth_blocked = True
             return None, "GitLab login redirected to an identity provider"
@@ -534,10 +539,17 @@ def verify_gitlab_web_credentials(ctx: Any, username: str, password: str) -> tup
             return None, f"GitLab login inconclusive status={posted.status}; credential rejection was not confirmed"
     if posted.status not in {200, 302, 303}:
         return None, f"GitLab login inconclusive status={posted.status}"
-    location = str(posted.headers.get("location") or "")
-    if location and urllib.parse.urlsplit(urllib.parse.urljoin(_url("/users/sign_in"), location)).hostname != host:
-        state.web_auth_blocked = True
-        return None, "GitLab login redirected to an identity provider"
+    location = str(posted.headers.get("location") or posted.headers.get("Location") or "")
+    if location:
+        try:
+            destination = urllib.parse.urlsplit(urllib.parse.urljoin(_url("/users/sign_in"), location))
+            if destination.port == 0:
+                raise ValueError("port 0 is not a valid login destination")
+        except ValueError as exc:
+            return None, f"GitLab login redirect URL invalid: {exc}"
+        if destination.hostname != host:
+            state.web_auth_blocked = True
+            return None, "GitLab login redirected to an identity provider"
     session_cookie = _gitlab_session_cookie({str(k).lower(): str(v) for k, v in posted.headers.items()}) or cookie
     identity = state.http.request_once("GET", _url("/api/v4/user"), timeout=timeout, headers={"Cookie": session_cookie})
     if identity.error:

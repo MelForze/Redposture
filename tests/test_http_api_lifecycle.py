@@ -508,7 +508,7 @@ def test_grpc_token_auth_uses_one_protocol_detection_and_one_credential_attempt(
     assert result.records[0]["status"] == "valid_credentials"
 
 
-def test_grpc_defcreds_sweeps_every_candidate_and_keeps_the_first_success() -> None:
+def test_grpc_rejects_explicit_token_together_with_defcreds() -> None:
     # NEXT_QA #4: a supplied credential together with --defcreds is rejected at the CLI.
     with pytest.raises(SystemExit):
         parse_args(
@@ -828,23 +828,3 @@ def test_grpc_public_deep_reflection_does_not_falsely_validate_explicit_token(
     assert result.records[0]["auth_used"] is None
     assert result.records[0]["action_access_satisfied"] is True
     assert result.records[0]["provided_credential_source"] == "provided"
-
-
-def test_grpc_web_public_overall_health_retries_protected_service_health_with_next_credential() -> None:
-    # NEXT_QA #4: a supplied credential together with --defcreds is rejected at the CLI.
-    with pytest.raises(SystemExit):
-        parse_args(
-            [
-                "grpc",
-                "-t",
-                "127.0.0.1",
-                "--port",
-                "50051",
-                "--token",
-                "bad",
-                "--defcreds",
-                "--analyze",
-                "--format",
-                "json",
-            ]
-        )

@@ -242,11 +242,11 @@ def _same_origin_login_redirect(response: Any, base: str) -> bool:
     location = _header(response, "location")
     if not location:
         return False
-    target = urlsplit(urljoin(base, location))
-    origin = urlsplit(base)
-    target_scheme = target.scheme.lower()
-    origin_scheme = origin.scheme.lower()
     try:
+        target = urlsplit(urljoin(base, location))
+        origin = urlsplit(base)
+        target_scheme = target.scheme.lower()
+        origin_scheme = origin.scheme.lower()
         target_port = target.port or (443 if target_scheme == "https" else 80)
         origin_port = origin.port or (443 if origin_scheme == "https" else 80)
     except ValueError:

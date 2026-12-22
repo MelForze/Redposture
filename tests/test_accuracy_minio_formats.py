@@ -91,6 +91,7 @@ def test_formats_preserve_full_secret_and_report_actual_complete(kind, portion):
         ("broken-utf16.txt", b"\xff\xfep\x00a"),
         ("binary.txt", b"\x00\x01\x00\xffpassword=not-a-text-secret\x00\xff"),
     ],
+    ids=["incomplete-zip", "truncated-gzip", "truncated-utf16", "binary-payload"],
 )
 def test_unparsed_or_corrupt_payload_is_partial_and_next_object_survives(key, body):
     reader = Reader({key: body, "next.env": b'password="next-completed-secret"\n'})

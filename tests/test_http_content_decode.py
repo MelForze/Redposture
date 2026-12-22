@@ -20,7 +20,11 @@ def test_decode_http_content_handles_proxy_gzip_without_double_decoding() -> Non
     assert decode_http_content(decoded, max_bytes=1024) == decoded
 
 
-@pytest.mark.parametrize("payload", [b"not-gzip", gzip.compress(b"{}")[:-3], gzip.compress(b"{}") + b"junk"])
+@pytest.mark.parametrize(
+    "payload",
+    [b"not-gzip", gzip.compress(b"{}")[:-3], gzip.compress(b"{}") + b"junk"],
+    ids=["not-gzip", "truncated-gzip", "gzip-with-trailing-junk"],
+)
 def test_decode_http_content_rejects_malformed_payload(payload: bytes) -> None:
     decoded = decode_http_content(HttpResponse(200, payload, {"content-encoding": "gzip"}), max_bytes=1024)
     assert decoded.error == "invalid gzip HTTP response"

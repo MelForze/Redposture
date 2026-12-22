@@ -86,7 +86,11 @@ def test_unicode_path_extra_field_retains_original_local_name():
         assert actual.read(got) == expected.read(want) == b"contents"
 
 
-@pytest.mark.parametrize("prefix", [b"executable-prefix", _archive([("old", b"old archive")])])
+@pytest.mark.parametrize(
+    "prefix",
+    [b"executable-prefix", _archive([("old", b"old archive")])],
+    ids=["executable-prefix", "concatenated-archive"],
+)
 def test_prepended_and_concatenated_archive_offsets(prefix):
     raw = prefix + _archive([("new", b"new archive")])
     with zipfile.ZipFile(io.BytesIO(raw)) as expected, BoundedZipFile(io.BytesIO(raw)) as actual:
