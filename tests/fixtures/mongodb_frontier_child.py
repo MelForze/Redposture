@@ -140,8 +140,8 @@ def track_pipeline(self, host, *args, **kwargs):
         return original_pipeline(self, host, *args, **kwargs)
     finally:
         if host == "127.0.0.1":
-            WORKER_DONE.set()
             write_json(OUT / "worker_done.json", {"done": True})
+            WORKER_DONE.set()
 
 
 runtime.AuditCommandRunner.__init__ = track_init  # type: ignore[method-assign]

@@ -209,8 +209,8 @@ def track_pipeline(self, *args, **kwargs):
     try:
         return original_pipeline(self, *args, **kwargs)
     finally:
-        WORKER_DONE.set()
         write_json(OUT / "worker_done.json", {"done": True})
+        WORKER_DONE.set()
 
 
 runner_type: Any = runtime.AuditCommandRunner

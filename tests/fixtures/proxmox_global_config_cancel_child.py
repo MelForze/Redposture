@@ -208,8 +208,8 @@ def tracked_pipeline(*pipeline_args, **pipeline_kwargs):
     try:
         return original_pipeline(*pipeline_args, **pipeline_kwargs)
     finally:
-        WORKER_DONE.set()
         write_json("worker_done.json", {"done": True})
+        WORKER_DONE.set()
 
 
 patch.object(runner, "_run_target_pipeline", tracked_pipeline).start()

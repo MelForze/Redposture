@@ -184,8 +184,8 @@ def track(*arguments, **kwargs):
     try:
         return original_pipeline(*arguments, **kwargs)
     finally:
-        DONE.set()
         save("worker_done.json", {"done": True})
+        DONE.set()
 
 
 code = 0

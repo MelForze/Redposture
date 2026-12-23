@@ -27,6 +27,9 @@ DONE = threading.Event()
 
 
 def save(name, payload):
+    if name == "worker_done.json":
+        # Exercise a slow checkpoint publication before signalling completion.
+        time.sleep(0.05)
     temporary = OUT / (name + f".tmp.{os.getpid()}.{threading.get_ident()}")
     with temporary.open("w") as handle:
         json.dump(payload, handle)
@@ -161,8 +164,8 @@ def track(*arguments, **kwargs):
     try:
         return original(*arguments, **kwargs)
     finally:
-        DONE.set()
         save("worker_done.json", {"done": True})
+        DONE.set()
 
 
 for method_name, replacement in (("_run_target_pipeline", track),):

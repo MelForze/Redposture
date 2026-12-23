@@ -146,8 +146,8 @@ def track_pipeline(self, *args, **kwargs):
     try:
         return original_pipeline(self, *args, **kwargs)
     finally:
-        WORKER_DONE.set()
         write_json(OUT / "worker_done.json", {"done": True})
+        WORKER_DONE.set()
 
 
 for method_name, replacement in (("__init__", track_init), ("_run_target_pipeline", track_pipeline)):

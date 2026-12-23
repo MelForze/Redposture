@@ -145,8 +145,8 @@ def tracked(*args, **kwargs):
     try:
         return pipeline(*args, **kwargs)
     finally:
-        WORKER_DONE.set()
         write_json("worker_done.json", {"done": True})
+        WORKER_DONE.set()
 
 
 code = 0
