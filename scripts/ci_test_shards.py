@@ -217,9 +217,14 @@ def build_plan(
 
 
 def selection_config(config: pytest.Config) -> dict[str, Any]:
+    ini = dict(config.inicfg)
+    # Plugins append marker declarations in entry-point registration order.
+    # Only this registry is order-independent; keep definitions, duplicates
+    # and every ordered option (such as warning filters/testpaths) intact.
+    ini["markers"] = sorted(config.getini("markers"))
     return {
         "args": config.args,
-        "ini": dict(config.inicfg),
+        "ini": ini,
         "keyword": config.option.keyword,
         "markexpr": config.option.markexpr,
     }

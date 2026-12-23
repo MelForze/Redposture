@@ -7,6 +7,7 @@ import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -46,7 +47,14 @@ def _plan() -> dict[str, Any]:
         ],
         2,
         {"source": {"redposture_core/__init__.py": "verified-source"}},
-        {"collection_reports": [["tests/test_optional.py", "skipped"]]},
+        {
+            "collection_reports": [["tests/test_optional.py", "skipped"]],
+            "ini": {
+                "markers": ["plugin_a: first", "plugin_b: second"],
+                "filterwarnings": ["error", "ignore:expected"],
+                "testpaths": ["tests", "other_tests"],
+            },
+        },
         _weights(),
     )
 
@@ -114,6 +122,27 @@ def test_many_new_files_use_conservative_weights_and_are_never_filtered() -> Non
     assert sum(len(entry["nodeids"]) for entry in plan["shards"]) == len(nodes)
     assert sorted(entry["estimated_seconds"] for entry in plan["shards"]) == [25.0, 30.0]
     assert max(len(entry["files"]) for entry in plan["shards"]) == 6
+
+
+def test_selection_marker_registration_order_is_canonical_without_mutating_pytest() -> None:
+    markers = ["plugin_b: second", "plugin_a: first", "plugin_b: second"]
+    ini = {"markers": markers, "filterwarnings": ["error", "ignore:expected"], "testpaths": ["z", "a"]}
+    original = copy.deepcopy(ini)
+    config = SimpleNamespace(
+        args=["tests"],
+        inicfg=ini,
+        option=SimpleNamespace(keyword="selected", markexpr="not audit"),
+        getini=lambda name: markers if name == "markers" else ini[name],
+    )
+
+    selected = shards.selection_config(config)
+
+    assert selected["ini"]["markers"] == ["plugin_a: first", "plugin_b: second", "plugin_b: second"]
+    assert selected["ini"]["filterwarnings"] == original["filterwarnings"]
+    assert selected["ini"]["testpaths"] == original["testpaths"]
+    assert selected["args"] == ["tests"]
+    assert selected["keyword"] == "selected" and selected["markexpr"] == "not audit"
+    assert ini == original
 
 
 @pytest.mark.parametrize("count", [0, 1, True, 6])
@@ -264,6 +293,31 @@ def test_resealed_changed_selection_and_wrong_shard_identity_fail(tmp_path: Path
         shards.verify_artifacts(plan, inputs)
 
 
+@pytest.mark.parametrize("change", ["definition", "missing", "extra", "duplicate", "warning_order", "path_order"])
+def test_resealed_semantic_configuration_changes_are_rejected(tmp_path: Path, change: str) -> None:
+    plan, inputs = _artifacts(tmp_path)
+    directory = inputs / "shard-0"
+    changed = copy.deepcopy(plan)
+    ini = changed["selection"]["ini"]
+    if change == "definition":
+        ini["markers"][0] = "plugin_a: changed definition"
+    elif change == "missing":
+        ini["markers"].pop()
+    elif change == "extra":
+        ini["markers"].append("plugin_c: unexpected")
+    elif change == "duplicate":
+        ini["markers"].append(ini["markers"][0])
+    elif change == "warning_order":
+        ini["filterwarnings"].reverse()
+    else:
+        ini["testpaths"].reverse()
+    shards.write_json(directory / "plan.json", changed)
+    shards.write_json(directory / "execution.json", _result(changed, 0))
+    _seal(directory)
+    with pytest.raises(shards.ShardError, match="differs from the merge job"):
+        shards.verify_artifacts(plan, inputs)
+
+
 def test_branch_combine_keeps_both_shards_arcs_and_original_evidence(tmp_path: Path) -> None:
     plan, inputs = _artifacts(tmp_path)
     paths = shards.verify_artifacts(plan, inputs)
@@ -303,15 +357,25 @@ def test_stale_output_and_duplicate_json_keys_are_rejected(tmp_path: Path) -> No
         shards.read_json(bad_json)
 
 
-def test_real_pytest_selector_preserves_default_markers_skips_and_complete_execution(tmp_path: Path) -> None:
+@pytest.mark.parametrize("config_format", ["ini", "toml"])
+def test_real_pytest_selector_preserves_default_markers_skips_and_complete_execution(
+    tmp_path: Path, config_format: str
+) -> None:
     suite = tmp_path / "tests"
     suite.mkdir()
-    (tmp_path / "pytest.ini").write_text(
-        "[pytest]\naddopts = -m 'not audit'\nmarkers = audit: opt-in\n", encoding="utf-8"
-    )
+    if config_format == "ini":
+        (tmp_path / "pytest.ini").write_text(
+            "[pytest]\naddopts = -m 'not audit'\nmarkers = audit: opt-in\n", encoding="utf-8"
+        )
+    else:
+        (tmp_path / "pyproject.toml").write_text(
+            '[tool.pytest.ini_options]\naddopts = "-m \'not audit\'"\nmarkers = ["audit: opt-in"]\n',
+            encoding="utf-8",
+        )
     (suite / "test_a.py").write_text(
         "import pytest\n"
         "@pytest.mark.parametrize('value', [1, 2])\n"
+        "@pytest.mark.ci_first\n"
         "def test_params(value): assert value > 0\n"
         "@pytest.mark.skip(reason='existing skip')\n"
         "def test_skip(): assert False\n"
@@ -335,11 +399,18 @@ sys.path.insert(0, sys.argv[1])
 import pytest
 from scripts import ci_test_shards as shards
 mode = sys.argv[2]
+marker_order = ['ci_first: first plugin marker', 'ci_second: second plugin marker']
+if mode == '0':
+    marker_order.reverse()
+class MarkerRegistrar:
+    def pytest_configure(self, config):
+        for marker in marker_order:
+            config.addinivalue_line('markers', marker)
 plugin = shards.ShardPlugin(2, {}, index=None if mode == 'collect' else int(mode))
-args = ['--no-cov', '-q']
+args = ['--no-cov', '-q', '--strict-markers']
 if mode == 'collect':
     args.append('--collect-only')
-code = int(pytest.main(args, plugins=[plugin]))
+code = int(pytest.main(args, plugins=[plugin, MarkerRegistrar()]))
 assert code == 0, code
 plan = plugin.plan
 assert plan is not None
@@ -350,7 +421,8 @@ if mode != 'collect':
               'finished': plugin.finished, 'reports': dict(plugin.reports),
               'collection_reports': plugin.collection_reports}
     shards.validate_execution(plan, result, int(mode))
-Path('evidence-' + mode + '.json').write_text(json.dumps({'plan': plan, 'executed': plugin.finished}))
+Path('evidence-' + mode + '.json').write_text(json.dumps(
+    {'plan': plan, 'executed': plugin.finished, 'marker_order': marker_order}))
 """
     environment = {name: value for name, value in os.environ.items() if not name.startswith("PYTEST_")}
     for mode in ("collect", "0", "1"):
@@ -365,6 +437,7 @@ Path('evidence-' + mode + '.json').write_text(json.dumps({'plan': plan, 'execute
         assert completed.returncode == 0, completed.stdout + completed.stderr
     evidence = {mode: json.loads((tmp_path / f"evidence-{mode}.json").read_text()) for mode in ("collect", "0", "1")}
     baseline = evidence["collect"]["plan"]
+    assert evidence["0"]["marker_order"] == list(reversed(evidence["collect"]["marker_order"]))
     assert len(baseline["nodeids"]) == 5
     assert not any("opt_in" in node for node in baseline["nodeids"])
     assert baseline["selection"]["collection_reports"] == [["tests/test_optional.py", "skipped"]]
