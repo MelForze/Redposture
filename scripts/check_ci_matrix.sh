@@ -143,7 +143,19 @@ for py in "${AVAILABLE[@]}"; do
   venv="$(venv_for "$py")"
   echo "== prepare ${py} =="
   if [[ ! -x "$venv/bin/python" ]]; then
-    "$py" -m venv "$venv"
+    owns_venv=0
+    if [[ ! -e "$venv" && ! -L "$venv" ]]; then
+      owns_venv=1
+    fi
+    if "$py" -m venv "$venv"; then
+      :
+    else
+      venv_rc=$?
+      if [[ "$owns_venv" -eq 1 ]]; then
+        rm -rf -- "$venv"
+      fi
+      exit "$venv_rc"
+    fi
   fi
   if [[ "$SKIP_INSTALL" -ne 1 ]]; then
     lock_file="$(lock_for "$py")"

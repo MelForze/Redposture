@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 from dataclasses import fields, replace
 from pathlib import Path
@@ -193,6 +194,84 @@ def test_ack_close_linearizes_after_successful_atomic_write(tmp_path: Path) -> N
     assert returned == [True] and closed.is_set()
     assert (tmp_path / "saved").read_text() == LINE + "\n"
     assert sink.emit_many_ack([LINE]) is False
+
+
+@pytest.mark.parametrize("output_format", ["txt", "json"])
+def test_close_preserves_complete_report_when_flush_is_delayed(tmp_path: Path, output_format: str) -> None:
+    path = tmp_path / "report"
+    sink = runtime.LineOutputSink(str(path), lambda _line: None)
+    sink.prepare()
+    handle = sink._handle
+    flushing = threading.Event()
+    release_flush = threading.Event()
+    closing = threading.Event()
+    closed = threading.Event()
+    saved: list[bytes] = []
+    errors: list[BaseException] = []
+
+    class DelayedFlush:
+        def write(self, text: str) -> None:
+            handle.write(text)
+
+        def flush(self) -> None:
+            flushing.set()
+            assert release_flush.wait(timeout=5), "test did not release the report flush"
+            handle.flush()
+
+        def close(self) -> None:
+            handle.close()
+
+    sink._handle = DelayedFlush()
+
+    def write_report() -> None:
+        if output_format == "json":
+            sink.emit_json_chunks(['{"records":[', '{"count":2}', "]}"])
+        else:
+            sink.emit_many_ack(["Report heading", "2 records"])
+
+    def write_in_thread() -> None:
+        try:
+            write_report()
+        except BaseException as exc:
+            errors.append(exc)
+
+    def close_and_read() -> None:
+        closing.set()
+        try:
+            sink.close()
+            saved.append(path.read_bytes())
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            closed.set()
+
+    writer = threading.Thread(target=write_in_thread, daemon=True)
+    closer = threading.Thread(target=close_and_read, daemon=True)
+    writer.start()
+    try:
+        assert flushing.wait(timeout=5)
+        assert not sink.output_written
+        closer.start()
+        assert closing.wait(timeout=5)
+        assert not closed.wait(timeout=0.05)
+    finally:
+        release_flush.set()
+        writer.join(timeout=5)
+        if closer.ident is not None:
+            closer.join(timeout=5)
+        if not writer.is_alive() and not closer.is_alive() and not handle.closed:
+            handle.close()
+    assert not writer.is_alive() and not closer.is_alive()
+    assert not errors, errors
+    assert sink.output_written
+    (report,) = saved
+    if output_format == "json":
+        assert report.endswith(b"\n")
+        assert json.loads(report) == {"records": [{"count": 2}]}
+    else:
+        assert report == b"Report heading\n2 records\n"
+    write_report()
+    assert path.read_bytes() == report
 
 
 def test_optional_fields_append_without_changing_existing_context_positions() -> None:

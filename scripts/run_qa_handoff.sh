@@ -60,7 +60,7 @@ finished_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   fi
   if [ "${run_rc}" -ne 0 ]; then
     echo "last_console_lines:"
-    tail -n 20 "${ARTIFACT_DIR}/console.log"
+    tail -n 20 "${ARTIFACT_DIR}/console.log" || true
   fi
 } | tee "${ARTIFACT_DIR}/summary.txt"
 

@@ -1,12 +1,34 @@
 #!/usr/bin/env python3
-"""Remove only Compose image references absent before a local QA stand started."""
+"""Track Compose image references without assuming a QA run owns new tags."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 from pathlib import Path
+
+_IMAGE_NOT_FOUND = re.compile(r"(?:error(?: response from daemon)?:\s*)?no such (?:image|object)(?::[^\n]*)?", re.I)
+
+
+def inspect_image(reference: str) -> dict[str, object] | None:
+    """Return image evidence, None only for Docker's explicit not-found response."""
+    result = subprocess.run(
+        ["docker", "image", "inspect", reference], capture_output=True, text=True, check=False, timeout=30
+    )
+    if result.returncode:
+        message = (result.stderr or result.stdout).strip()
+        if _IMAGE_NOT_FOUND.fullmatch(message):
+            return None
+        raise RuntimeError(f"cannot inspect image {reference}: {message or f'exit {result.returncode}'}")
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"invalid image inspect response for {reference}") from exc
+    if not isinstance(payload, list) or len(payload) != 1 or not isinstance(payload[0], dict):
+        raise RuntimeError(f"unexpected image inspect response for {reference}")
+    return payload[0]
 
 
 def missing_images(references: list[str]) -> list[str]:
@@ -14,13 +36,7 @@ def missing_images(references: list[str]) -> list[str]:
     for reference in sorted(set(references)):
         if not reference:
             continue
-        present = subprocess.run(
-            ["docker", "image", "inspect", reference],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        if present.returncode:
+        if inspect_image(reference) is None:
             missing.append(reference)
     return missing
 
@@ -31,22 +47,24 @@ def compose_images(compose: list[str]) -> list[str]:
 
 
 def remove_images(references: list[str]) -> list[str]:
-    """Leave in-use images untouched; never prune unrelated Docker state."""
+    """Preserve images: Docker references do not prove ownership by this QA run.
+
+    A missing-at-baseline tag plus an image ID is not a run ownership proof: a
+    different actor may have populated it. Compose image metadata also has no
+    unique per-run label supplied by these callers, so deletion fails closed.
+    """
     errors = []
     for reference in sorted(set(references)):
         if not reference:
             continue
-        result = subprocess.run(
-            ["docker", "image", "rm", reference], capture_output=True, text=True, check=False, timeout=120
-        )
-        if result.returncode:
-            message = result.stderr.strip() or result.stdout.strip()
-            # A failed pull may never have created the reference. Other errors
-            # (including a stopped Docker daemon) must remain visible.
-            if "No such image" not in message and "No such object" not in message:
-                errors.append(f"{reference}: {message}")
-        else:
-            print(f"[qa-image-cleanup] removed {reference}", flush=True)
+        try:
+            proof = inspect_image(reference)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            errors.append(str(exc))
+            continue
+        if proof is None:
+            continue
+        print(f"[qa-image-cleanup] preserved {reference}: ownership by this QA run cannot be proven", flush=True)
     return errors
 
 

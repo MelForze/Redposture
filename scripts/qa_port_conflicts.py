@@ -50,14 +50,31 @@ def find_conflicts(containers: object, ports: set[int]) -> list[tuple[int, str, 
 
 def inspect_running() -> list[dict[str, Any]]:
     ids = subprocess.run(["docker", "ps", "-q"], check=True, text=True, capture_output=True, timeout=30)
-    if not ids.stdout.split():
+    requested = ids.stdout.split()
+    if not requested:
         return []
-    result = subprocess.run(
-        ["docker", "inspect", *ids.stdout.split()], check=True, text=True, capture_output=True, timeout=30
-    )
+    requested_ids = set(requested)
+    if len(requested_ids) != len(requested):
+        raise ValueError("Docker ps returned duplicate container IDs")
+    result = subprocess.run(["docker", "inspect", *requested], check=True, text=True, capture_output=True, timeout=30)
     payload = json.loads(result.stdout)
     if not isinstance(payload, list) or not all(isinstance(item, dict) for item in payload):
         raise ValueError("Docker inspect did not return container objects")
+    # `docker ps -q` commonly emits 12 character IDs while inspect returns full
+    # IDs. Require a bijection by prefix; count-only validation misses omissions,
+    # duplicates and unrelated inspect records.
+    if len(payload) != len(requested_ids):
+        raise ValueError("Docker ps and inspect returned inconsistent container counts or IDs")
+    lengths = {len(value) for value in requested_ids}
+    verified: set[str] = set()
+    for item in payload:
+        full_id = item.get("Id")
+        if not isinstance(full_id, str) or not full_id:
+            raise ValueError("Docker inspect returned a container without an ID")
+        matches = requested_ids.intersection(full_id[:length] for length in lengths)
+        if len(matches) != 1 or verified.intersection(matches):
+            raise ValueError("Docker ps and inspect returned inconsistent or ambiguous container IDs")
+        verified.update(matches)
     return payload
 
 

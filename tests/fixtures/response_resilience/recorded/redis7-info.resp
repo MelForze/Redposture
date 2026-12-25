@@ -1,0 +1,28 @@
+$620
+# Server
+redis_version:7.4.12
+redis_git_sha1:00000000
+redis_git_dirty:0
+redis_build_id:2d3dd1569b92d75e
+redis_mode:standalone
+os:Linux 7.0.14-linuxkit aarch64
+arch_bits:64
+monotonic_clock:POSIX clock_gettime
+multiplexing_api:epoll
+atomicvar_api:c11-builtin
+gcc_version:14.2.0
+process_id:7
+process_supervised:no
+run_id:431d93683fe721a6176dd442d46427e3476af50b
+tcp_port:6379
+server_time_usec:1798225013180645
+uptime_in_seconds:0
+uptime_in_days:0
+hz:10
+configured_hz:10
+lru_clock:3062901
+executable:/data/redis-server
+config_file:
+io_threads_active:0
+listener0:name=tcp,bind=*,bind=-::*,port=6379
+

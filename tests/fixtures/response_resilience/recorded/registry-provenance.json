@@ -1,0 +1,44 @@
+[
+  {
+    "file": "registry-0.body",
+    "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+    "kind": "fresh-owned-product-response",
+    "captured_utc": "2026-12-25T18:57:48.116365+00:00",
+    "image": "registry:2.8.3",
+    "image_id": "sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373",
+    "architecture": "arm64",
+    "sanitization": "none; only metadata, no credentials or session keys",
+    "request": "GET /v2/",
+    "status": 200,
+    "headers": {
+      "Content-Length": "2",
+      "Content-Type": "application/json; charset=utf-8",
+      "Docker-Distribution-Api-Version": "registry/2.0",
+      "X-Content-Type-Options": "nosniff",
+      "Date": "Fri, 25 Dec 2026 18:57:48 GMT",
+      "Connection": "close"
+    },
+    "framing": "body dechunked by stdlib http.client; not raw HTTP chunk framing"
+  },
+  {
+    "file": "registry-1.body",
+    "sha256": "d0d769475cc1551587a21bec9a1dd32ccbcbc65e6713cfa3c804d3873cb3795f",
+    "kind": "fresh-owned-product-response",
+    "captured_utc": "2026-12-25T18:57:48.116509+00:00",
+    "image": "registry:2.8.3",
+    "image_id": "sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373",
+    "architecture": "arm64",
+    "sanitization": "none; only metadata, no credentials or session keys",
+    "request": "GET /v2/_catalog",
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json; charset=utf-8",
+      "Docker-Distribution-Api-Version": "registry/2.0",
+      "X-Content-Type-Options": "nosniff",
+      "Date": "Fri, 25 Dec 2026 18:57:48 GMT",
+      "Content-Length": "20",
+      "Connection": "close"
+    },
+    "framing": "body dechunked by stdlib http.client; not raw HTTP chunk framing"
+  }
+]

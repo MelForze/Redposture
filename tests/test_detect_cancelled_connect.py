@@ -67,16 +67,19 @@ def test_connect_success_or_regular_failure_keeps_original_ownership(monkeypatch
 
 
 def test_real_pymongo_negative_detection_releases_fds_without_gc():
+    from redposture_core.clients.async_http_detect import AsyncHttpFallback
     from redposture_core.clients.async_mongodb_detect import open_client
+    from redposture_core.clients.mongodb import MongoAuditClient, open_mongodb_client
 
     directory = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
     if not os.path.isdir(directory):
         pytest.skip("OS has no per-process FD counter")
     # Import third-party modules before the baseline. Their one-time import
     # resources are not sockets belonging to these twenty failed probes.
-    import pymongo  # noqa: F401
+    import pymongo
     from pymongo.errors import ServerSelectionTimeoutError
 
+    native_async_available = callable(getattr(pymongo, "AsyncMongoClient", None))
     with socket.socket() as closed_port:
         closed_port.bind(("127.0.0.1", 0))
         port = closed_port.getsockname()[1]
@@ -84,12 +87,25 @@ def test_real_pymongo_negative_detection_releases_fds_without_gc():
         enabled = gc.isenabled()
         gc.disable()
 
+        def sync_probe():
+            client = MongoAuditClient(open_mongodb_client("127.0.0.1", port, timeout=0.1, auth_db="admin"))
+            try:
+                with pytest.raises(ServerSelectionTimeoutError):
+                    client.hello()
+            finally:
+                client.close()
+
         async def run():
             install_numeric_resolver()
             gate = asyncio.Semaphore(4)
 
             async def probe():
                 async with gate:
+                    if not native_async_available:
+                        with pytest.raises(AsyncHttpFallback, match="no native AsyncMongoClient"):
+                            open_client("127.0.0.1", port, timeout=0.1, auth_db="admin")
+                        await asyncio.to_thread(sync_probe)
+                        return
                     client = open_client("127.0.0.1", port, timeout=0.1, auth_db="admin")
                     try:
                         with pytest.raises(ServerSelectionTimeoutError):

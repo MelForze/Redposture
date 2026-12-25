@@ -1,0 +1,21 @@
+[
+  {
+    "file": "postgres18-version.pg",
+    "sha256": "ddffd735588dbd7f8845d51096e2dba780451a6583c8cad9a3e92fc3cff80904",
+    "kind": "fresh-owned-product-response",
+    "captured_utc": "2026-12-25T18:57:38.408156+00:00",
+    "image": "postgres:18",
+    "image_id": "sha256:eb63372c1e05c755f55fa30cbd07aecc443676fc6c0fa90b9002d01537841e1a",
+    "architecture": "arm64",
+    "sanitization": "none; only metadata, no credentials or session keys",
+    "request": "SHOW server_version",
+    "version": "18.7 (Debian 18.7-1.pgdg13+5)",
+    "frame_kinds": [
+      "T",
+      "D",
+      "C",
+      "Z"
+    ],
+    "session_keys_saved": false
+  }
+]

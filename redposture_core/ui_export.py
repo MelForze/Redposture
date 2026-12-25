@@ -8,7 +8,7 @@ import os
 import sqlite3
 import time
 import uuid
-from contextlib import closing
+from contextlib import closing, suppress
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +16,16 @@ from .discovery_spool import contains_spooled
 from .discovery_values import contains_disk_backed, iter_json_chunks
 
 _PAYLOAD_FILE = "\x00redposture_payload_file"
+
+
+def _fdopen_owned(descriptor: int, *args: Any, **kwargs: Any):
+    """Transfer descriptor ownership to a stream, closing it if transfer fails."""
+    try:
+        return os.fdopen(descriptor, *args, **kwargs)
+    except BaseException:
+        with suppress(OSError):
+            os.close(descriptor)
+        raise
 
 
 class UIExport:
@@ -64,18 +74,23 @@ class UIExport:
         if not self.database.exists() and resume:
             raise FileNotFoundError(f"UI export checkpoint not found: {self.database}")
         self.connection = sqlite3.connect(self.database)
-        os.chmod(self.database, 0o600)
-        self.connection.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        self.connection.execute(
-            "CREATE TABLE IF NOT EXISTS records ("
-            "sequence INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT UNIQUE NOT NULL, payload TEXT NOT NULL)"
-        )
-        previous = self.connection.execute("SELECT value FROM meta WHERE key='identity'").fetchone()
-        if previous is not None and previous[0] != identity:
+        try:
+            os.chmod(self.database, 0o600)
+            self.connection.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            self.connection.execute(
+                "CREATE TABLE IF NOT EXISTS records ("
+                "sequence INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT UNIQUE NOT NULL, payload TEXT NOT NULL)"
+            )
+            previous = self.connection.execute("SELECT value FROM meta WHERE key='identity'").fetchone()
+            if previous is not None and previous[0] != identity:
+                raise ValueError("UI export checkpoint belongs to another target or product")
+            self.connection.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('identity',?)", (identity,))
+            self.connection.commit()
+        except BaseException:
+            with suppress(sqlite3.Error):
+                self.connection.rollback()
             self.connection.close()
-            raise ValueError("UI export checkpoint belongs to another target or product")
-        self.connection.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('identity',?)", (identity,))
-        self.connection.commit()
+            raise
         self.target = target
         self.product = product
         self.new_count = 0
@@ -105,7 +120,7 @@ class UIExport:
             payload_file = directory / f"{uuid.uuid4().hex}.json"
             descriptor = os.open(payload_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             try:
-                with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as stream:
+                with _fdopen_owned(descriptor, "w", encoding="utf-8", newline="") as stream:
                     for chunk in iter_json_chunks(item):
                         stream.write(chunk)
             except BaseException:
@@ -114,11 +129,33 @@ class UIExport:
             serialized = json.dumps({_PAYLOAD_FILE: payload_file.name})
         else:
             serialized = json.dumps(item, ensure_ascii=False, separators=(",", ":"), default=str)
-        cursor = self.connection.execute("INSERT OR IGNORE INTO records(key,payload) VALUES (?,?)", (key, serialized))
-        if not cursor.rowcount:
-            return False
+        try:
+            cursor = self.connection.execute(
+                "INSERT OR IGNORE INTO records(key,payload) VALUES (?,?)", (key, serialized)
+            )
+            if not cursor.rowcount:
+                self.connection.rollback()
+                if payload_file is not None:
+                    payload_file.unlink(missing_ok=True)
+                return False
+            self.connection.execute("INSERT OR REPLACE INTO meta(key,value) VALUES ('complete','False')")
+            self.connection.commit()
+        except BaseException as error:
+            # A commit error may be reported after SQLite made the transaction
+            # durable. Roll back any remaining transaction, then retain the part
+            # only when the committed row still references it.
+            try:
+                self.connection.rollback()
+            except sqlite3.Error as cleanup_error:
+                error.add_note(f"UI export rollback failed: {cleanup_error}")
+            try:
+                persisted = self.connection.execute("SELECT payload FROM records WHERE key=?", (key,)).fetchone()
+                if payload_file is not None and (persisted is None or persisted[0] != serialized):
+                    payload_file.unlink(missing_ok=True)
+            except (sqlite3.Error, OSError) as cleanup_error:
+                error.add_note(f"UI export payload cleanup failed: {cleanup_error}")
+            raise
         self.new_count += 1
-        self.connection.commit()
         return True
 
     @property
@@ -127,29 +164,41 @@ class UIExport:
         return int(row[0]) if row is not None else 0
 
     def finish(self, *, complete: bool, reason: str | None = None) -> dict[str, Any]:
-        temporary = self.output.with_suffix(".jsonl.tmp")
-        descriptor = os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            for (payload,) in self.connection.execute("SELECT payload FROM records ORDER BY sequence"):
-                reference = json.loads(payload) if "\\u0000redposture_payload_file" in payload else None
-                if isinstance(reference, dict) and _PAYLOAD_FILE in reference:
-                    name = reference[_PAYLOAD_FILE]
-                    if not isinstance(name, str) or Path(name).name != name:
-                        raise ValueError("invalid UI export payload reference")
-                    with (self.database.with_suffix(".parts") / name).open("r", encoding="utf-8", newline="") as source:
-                        while chunk := source.read(65536):
-                            stream.write(chunk)
-                    stream.write("\n")
-                else:
-                    stream.write(payload + "\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, self.output)
-        self.connection.execute("INSERT OR REPLACE INTO meta(key,value) VALUES ('complete',?)", (str(complete),))
-        self.connection.commit()
+        temporary = self.output.with_name(f"{self.output.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            # Serialize publishers for this checkpoint. The SELECT below then
+            # observes all rows committed before this writer acquires the lock.
+            self.connection.execute("BEGIN IMMEDIATE")
+            descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with _fdopen_owned(descriptor, "w", encoding="utf-8") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                for (payload,) in self.connection.execute("SELECT payload FROM records ORDER BY sequence"):
+                    reference = json.loads(payload) if "\\u0000redposture_payload_file" in payload else None
+                    if isinstance(reference, dict) and _PAYLOAD_FILE in reference:
+                        name = reference[_PAYLOAD_FILE]
+                        if not isinstance(name, str) or Path(name).name != name:
+                            raise ValueError("invalid UI export payload reference")
+                        with (self.database.with_suffix(".parts") / name).open(
+                            "r", encoding="utf-8", newline=""
+                        ) as source:
+                            while chunk := source.read(65536):
+                                stream.write(chunk)
+                        stream.write("\n")
+                    else:
+                        stream.write(payload + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            published_count = self.count
+            os.replace(temporary, self.output)
+            self.connection.execute("INSERT OR REPLACE INTO meta(key,value) VALUES ('complete',?)", (str(complete),))
+            self.connection.commit()
+        except BaseException:
+            with suppress(sqlite3.Error):
+                self.connection.rollback()
+            temporary.unlink(missing_ok=True)
+            raise
         return {
-            "count": self.count,
+            "count": published_count,
             "items": [str(self.output)],
             "path": str(self.output),
             "checkpoint": str(self.database),

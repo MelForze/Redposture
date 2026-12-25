@@ -1,0 +1,16 @@
+{
+  "url" : "spark://0.0.0.0:7077",
+  "workers" : [ ],
+  "aliveworkers" : 0,
+  "cores" : 0,
+  "coresused" : 0,
+  "memory" : 0,
+  "memoryused" : 0,
+  "resources" : [ ],
+  "resourcesused" : [ ],
+  "activeapps" : [ ],
+  "completedapps" : [ ],
+  "activedrivers" : [ ],
+  "completeddrivers" : [ ],
+  "status" : "ALIVE"
+}

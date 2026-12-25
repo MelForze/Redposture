@@ -284,8 +284,10 @@ def validate_execution(plan: dict[str, Any], result: dict[str, Any], index: int)
     if type(result.get("pytest_exit_code")) is not int or result["pytest_exit_code"] != 0:
         raise ShardError(f"shard {index}: pytest did not finish successfully")
     if (
-        result.get("schema") != SCHEMA
-        or result.get("shard_index") != index
+        type(result.get("schema")) is not int
+        or result["schema"] != SCHEMA
+        or type(result.get("shard_index")) is not int
+        or result["shard_index"] != index
         or result.get("plan_sha256") != digest(plan)
     ):
         raise ShardError(f"shard {index}: incompatible result/plan identity")
@@ -416,10 +418,10 @@ def verify_artifacts(plan: dict[str, Any], inputs: Path) -> list[Path]:
             raise ShardError(f"shard {index}: artifact entries must be regular files")
         complete = read_json(directory / "complete.json")
         actual = {name: file_digest(directory / name) for name in sorted(expected_files - {"complete.json"})}
-        if complete != {"schema": SCHEMA, "files": actual}:
+        if type(complete.get("schema")) is not int or complete != {"schema": SCHEMA, "files": actual}:
             raise ShardError(f"shard {index}: incomplete or modified artifact")
         observed_plan = read_json(directory / "plan.json")
-        if observed_plan != plan:
+        if canonical_json(observed_plan) != canonical_json(plan):
             raise ShardError(
                 f"shard {index}: source, Python, commit, configuration or selection differs from the merge job"
             )

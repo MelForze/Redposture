@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import io
 import json
 import tarfile
@@ -14,13 +16,20 @@ from redposture_core.modules.registry import actions
 from redposture_core.storage_discovery import DiscoveryCollector, discover_registry_sources
 
 
-def run(monkeypatch, product, *, denied=None, malformed=False, selected=False, invalid_descriptor=False):
+def run(
+    monkeypatch, product, *, denied=None, layer_fault=None, selected=False, invalid_descriptor=False, nexus_oci=False
+):
     archive = io.BytesIO()
-    with tarfile.open(fileobj=archive, mode="w:gz") as tar:
+    with tarfile.open(fileobj=archive, mode="w") as tar:
         body = b'password="inactive-layer!42"'
         item = tarfile.TarInfo("app.env")
         item.size = len(body)
         tar.addfile(item, io.BytesIO(body))
+    payload = gzip.compress(archive.getvalue(), mtime=0)
+    if layer_fault == "archive_trailer":
+        payload = payload[:-6]
+    hashed = b"another layer" if layer_fault == "digest_mismatch" else payload
+    layer_digest = "sha256:" + hashlib.sha256(hashed).hexdigest()
     routes: dict[str, tuple[str, Any]] = {
         "/v2/_catalog?n=100": ("repository_catalog_pages", {"repositories": ["qa/app"]}),
         "/v2/qa/app/tags/list?n=100": ("tag_catalog_pages", {"tags": ["latest"]}),
@@ -28,11 +37,11 @@ def run(monkeypatch, product, *, denied=None, malformed=False, selected=False, i
             "oci_manifests",
             {
                 "config": {"digest": "sha256:cfg"},
-                "layers": [{"digest": "sha256:layer", "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip"}],
+                "layers": [{"digest": layer_digest, "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip"}],
             },
         ),
         "/v2/qa/app/blobs/sha256:cfg": ("oci_config", {"password": "inactive-config!42"}),
-        "/v2/qa/app/blobs/sha256:layer": ("oci_layer", b"invalid gzip" if malformed else archive.getvalue()),
+        f"/v2/qa/app/blobs/{layer_digest}": ("oci_layer", payload),
         "/api/v2.0/projects?page_size=100&page=1": ("project_catalog_pages", [{"name": "qa"}]),
         "/api/v2.0/projects/qa/repositories?page_size=100&page=1": ("repository_catalog_pages", [{"name": "qa/app"}]),
         "/service/rest/v1/repositories": (
@@ -60,6 +69,8 @@ def run(monkeypatch, product, *, denied=None, malformed=False, selected=False, i
         if kind == denied:
             return 403, b'password="not-a-source!42"', {}, None
         body = data if isinstance(data, bytes) else json.dumps(data).encode()
+        if kind == "oci_layer" and layer_fault == "response_truncated":
+            return 200, body[: len(body) // 2], {"X-RedPosture-Truncated": "true"}, None
         return 200, body, {}, None
 
     monkeypatch.setattr(actions, "_http_request", request)
@@ -72,7 +83,7 @@ def run(monkeypatch, product, *, denied=None, malformed=False, selected=False, i
     prior = {
         "status": "open_no_auth",
         "is_registry": True,
-        **({"is_nexus": True, "probe_status": 404} if product == "nexus" else {}),
+        **({"is_nexus": True, "probe_status": 200 if nexus_oci else 404} if product == "nexus" else {}),
     }
     c = DiscoveryCollector(product, ctx, prior)
     discover_registry_sources(ctx, prior, c, product)
@@ -106,6 +117,41 @@ def test_denied_payload_is_not_counted_as_read_or_parsed(monkeypatch, product, k
     row = next(r for r in result["sources"] if r["id"] == product + "." + kind)
     assert row["denied"] == 1 and row["read"] == 0 and not row["complete"]
     assert all(f["value"] != "not-a-source!42" for f in result["findings"])
+
+
+@pytest.mark.parametrize("product", ["docker-registry", "harbor", "nexus"])
+@pytest.mark.parametrize(
+    ("fault", "reason", "read_count"),
+    [
+        ("archive_trailer", "invalid_archive_or_payload", 1),
+        ("digest_mismatch", "digest_mismatch", 0),
+        ("response_truncated", "response_truncated", 0),
+    ],
+)
+def test_damaged_layer_is_partial_without_invalidating_other_sources(monkeypatch, product, fault, reason, read_count):
+    result, calls = run(monkeypatch, product, layer_fault=fault, nexus_oci=True)
+
+    assert result["status"] == "partial", result["partial_reasons"]
+    assert len(result["partial_reasons"]) == 1
+    assert result["partial_reasons"][0].startswith("image/qa/app/latest/layer/")
+    assert result["partial_reasons"][0].endswith(f": {reason}")
+    rows = {r["id"].removeprefix(product + "."): r for r in result["sources"]}
+    assert rows["oci_layer"]["requested"] == 1 and rows["oci_layer"]["read"] == read_count
+    assert not rows["oci_layer"]["complete"] and rows["oci_layer"]["denied"] == 0
+    for source in ("oci_endpoint", "oci_manifests", "oci_config"):
+        assert rows[source]["complete"], rows[source]
+    assert rows["oci_manifests"]["read"] == rows["oci_config"]["read"] == 1
+    assert sum("/blobs/" in path for path in calls) == 2
+    expected_values = {"inactive-config!42"}
+    if product == "nexus":
+        assert rows["asset_contents"]["read"] == 1 and rows["asset_contents"]["complete"]
+        expected_values.add("inactive-asset!42")
+    if fault == "archive_trailer":
+        # A missing trailer leaves an incomplete source, but the previously
+        # decoded and closed TAR member remains usable.
+        expected_values.add("inactive-layer!42")
+    assert {row["value"] for row in result["findings"]} == expected_values
+    assert len(result["findings"]) == len(expected_values)
 
 
 def test_image_selector_does_not_claim_catalog_was_read(monkeypatch):

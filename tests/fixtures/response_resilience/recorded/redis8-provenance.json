@@ -1,0 +1,15 @@
+[
+  {
+    "file": "redis8-info.resp",
+    "sha256": "93ff973cab47135e8b66c25756ff91c41891ccb7cde4cbb31fce3d5066560f64",
+    "kind": "fresh-owned-product-response",
+    "captured_utc": "2026-12-25T18:57:14.277888+00:00",
+    "image": "redis:8.12-alpine",
+    "image_id": "sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2",
+    "architecture": "arm64",
+    "sanitization": "none; only metadata, no credentials or session keys",
+    "request": "INFO server",
+    "version": "8.12.2",
+    "expected_body_sha256": "b09ee83d53e8d07542d5998560ae84e594c5a6bfe3ddbe51fdd50824e14c535e"
+  }
+]

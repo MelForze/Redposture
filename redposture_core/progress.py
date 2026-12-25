@@ -20,7 +20,7 @@ _ANSI_CYAN = "\033[36m"
 _ANSI_DIM = "\033[2m"
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _ACTIVE_PROGRESS_LOCK = threading.Lock()
-_ACTIVE_PROGRESS_BY_STREAM: dict[int, ProgressBar] = {}
+_ACTIVE_PROGRESS_BY_STREAM: dict[int, list[ProgressBar]] = {}
 
 
 def _progress_enabled(stream: TextIO, *, enabled: bool) -> bool:
@@ -59,31 +59,35 @@ class ProgressBar:
         self._stream = stream or sys.stdout
         self._lock = threading.RLock()
         self._last_len = 0
-        nested_progress_active = _active_progress_for_stream(self._stream) is not None
-        self._enabled = (
-            _progress_enabled(self._stream, enabled=enabled)
-            and self._total > 0
-            and (bool(allow_nested) or not nested_progress_active)
-        )
+        self._enabled = _progress_enabled(self._stream, enabled=enabled) and self._total > 0
         self._leave = bool(leave)
         self._started = time.monotonic()
         self._last_rendered_at = self._started
         self._refresh_interval_s = max(0.0, float(refresh_interval_s or 0.0))
         self._resume_after_output_pending = False
         self._description = self._build_description()
-        self._register_active_progress()
+        self._register_active_progress(allow_nested=allow_nested)
         if self._enabled and render_initial:
-            self._render()
+            try:
+                self._render()
+            except BaseException:
+                self._enabled = False
+                self._unregister_active_progress()
+                raise
 
     def _build_description(self) -> str:
         item_word = self._unit if self._total == 1 else f"{self._unit}s"
         return f"Running redposture against {self._total} {item_word}"
 
-    def _register_active_progress(self) -> None:
+    def _register_active_progress(self, *, allow_nested: bool) -> None:
         if not self._enabled:
             return
         with _ACTIVE_PROGRESS_LOCK:
-            _ACTIVE_PROGRESS_BY_STREAM[id(self._stream)] = self
+            stack = _ACTIVE_PROGRESS_BY_STREAM.setdefault(id(self._stream), [])
+            if not allow_nested and any(progress._enabled for progress in stack):
+                self._enabled = False
+                return
+            stack.append(self)
 
     @property
     def enabled(self) -> bool:
@@ -92,8 +96,11 @@ class ProgressBar:
     def _unregister_active_progress(self) -> None:
         with _ACTIVE_PROGRESS_LOCK:
             key = id(self._stream)
-            current = _ACTIVE_PROGRESS_BY_STREAM.get(key)
-            if current is self:
+            stack = _ACTIVE_PROGRESS_BY_STREAM.get(key)
+            if stack is None:
+                return
+            stack[:] = [progress for progress in stack if progress is not self and progress._enabled]
+            if not stack:
                 _ACTIVE_PROGRESS_BY_STREAM.pop(key, None)
 
     def advance(self, step: int = 1) -> None:
@@ -137,36 +144,36 @@ class ProgressBar:
         self.set_total(self._total + inc)
 
     def close(self) -> None:
-        if not self._enabled:
-            self._unregister_active_progress()
-            return
-        with self._lock:
-            if not self._leave:
-                if self._last_len > 0:
-                    self._stream.write("\r" + (" " * self._last_len) + "\r")
+        try:
+            with self._lock:
+                if not self._enabled:
+                    return
+                self._enabled = False
+                if not self._leave:
+                    if self._last_len > 0:
+                        self._stream.write("\r" + (" " * self._last_len) + "\r")
+                        self._stream.flush()
+                elif self._done >= self._total and self._last_len > 0:
+                    self._stream.write("\n")
                     self._stream.flush()
-                self._enabled = False
-            elif self._done >= self._total and self._last_len > 0:
-                self._stream.write("\n")
-                self._stream.flush()
-                self._enabled = False
-            else:
-                self._done = self._total
-                self._render(final=True)
-                self._enabled = False
-        self._unregister_active_progress()
+                else:
+                    self._done = self._total
+                    self._render(final=True)
+        finally:
+            self._unregister_active_progress()
 
     def abort(self) -> None:
         """Leave an interrupted run at its actual completion percentage."""
-        if not self._enabled:
+        try:
+            with self._lock:
+                if not self._enabled:
+                    return
+                self._enabled = False
+                if self._last_len > 0:
+                    self._stream.write("\n")
+                    self._stream.flush()
+        finally:
             self._unregister_active_progress()
-            return
-        with self._lock:
-            if self._last_len > 0:
-                self._stream.write("\n")
-                self._stream.flush()
-            self._enabled = False
-        self._unregister_active_progress()
 
     def pause_for_output(self) -> None:
         """Temporarily clear the in-place progress row before normal log output."""
@@ -187,9 +194,17 @@ class ProgressBar:
         if not self._enabled:
             return False
         self._lock.acquire()
-        self._resume_after_output_pending = self._last_len > 0
-        if self._resume_after_output_pending:
-            self._pause_for_output_locked()
+        if not self._enabled:
+            self._lock.release()
+            return False
+        try:
+            self._resume_after_output_pending = self._last_len > 0
+            if self._resume_after_output_pending:
+                self._pause_for_output_locked()
+        except BaseException:
+            self._resume_after_output_pending = False
+            self._lock.release()
+            raise
         return True
 
     def end_output(self) -> None:
@@ -394,10 +409,15 @@ def iter_completed_with_progress(
 
 def _active_progress_for_stream(stream: TextIO) -> ProgressBar | None:
     with _ACTIVE_PROGRESS_LOCK:
-        candidate = _ACTIVE_PROGRESS_BY_STREAM.get(id(stream))
-    if candidate is None or not candidate._enabled:
-        return None
-    return candidate
+        stack = _ACTIVE_PROGRESS_BY_STREAM.get(id(stream))
+        if stack is None:
+            return None
+        while stack and not stack[-1]._enabled:
+            stack.pop()
+        if not stack:
+            _ACTIVE_PROGRESS_BY_STREAM.pop(id(stream), None)
+            return None
+        return stack[-1]
 
 
 @contextmanager

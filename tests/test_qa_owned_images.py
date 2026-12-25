@@ -19,7 +19,9 @@ def test_snapshot_only_records_absent_images(tmp_path: Path, monkeypatch: pytest
         calls.append(command)
         if command[-2:] == ["config", "--images"]:
             return subprocess.CompletedProcess(command, 0, "keep:1\nnew:2\nnew:2\n", "")
-        return subprocess.CompletedProcess(command, 0 if command[-1] == "keep:1" else 1, "", "")
+        if command[-1] == "keep:1":
+            return subprocess.CompletedProcess(command, 0, '[{"Id":"sha256:keep"}]', "")
+        return subprocess.CompletedProcess(command, 1, "[]", "Error response from daemon: No such image: new:2")
 
     monkeypatch.setattr(images.subprocess, "run", run)
     monkeypatch.setattr(
@@ -32,8 +34,8 @@ def test_snapshot_only_records_absent_images(tmp_path: Path, monkeypatch: pytest
     assert not any(command[:3] == ["docker", "image", "rm"] for command in calls)
 
 
-def test_cleanup_removes_only_snapshot_references_and_reports_busy_image(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_cleanup_preserves_snapshot_references_without_run_ownership_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     snapshot = tmp_path / "images.json"
     snapshot.write_text('["new:2", "busy:3"]', encoding="utf-8")
@@ -41,14 +43,15 @@ def test_cleanup_removes_only_snapshot_references_and_reports_busy_image(
 
     def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         calls.append(command)
-        if command[-1] == "busy:3":
-            return subprocess.CompletedProcess(command, 1, "", "image is being used by a container")
-        return subprocess.CompletedProcess(command, 0, "", "")
+        return subprocess.CompletedProcess(
+            command, 0, json.dumps([{"Id": "sha256:" + command[-1], "Config": {"Labels": {}}}]), ""
+        )
 
     monkeypatch.setattr(images.subprocess, "run", run)
     monkeypatch.setattr(sys, "argv", ["qa_owned_images.py", "cleanup", str(snapshot)])
-    assert images.main() == 1
-    assert calls == [["docker", "image", "rm", "busy:3"], ["docker", "image", "rm", "new:2"]]
+    assert images.main() == 0
+    assert calls == [["docker", "image", "inspect", "busy:3"], ["docker", "image", "inspect", "new:2"]]
+    assert capsys.readouterr().out.count("ownership by this QA run cannot be proven") == 2
 
 
 def test_cleanup_accepts_image_missing_after_failed_pull(monkeypatch: pytest.MonkeyPatch) -> None:

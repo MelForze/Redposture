@@ -232,7 +232,14 @@ def test_http_sdk_pool_keeps_all_tls_parameters(tmp_path: Path, verify: bool) ->
             assert actual["cert_file"] == options["client_cert"] and actual["key_file"] == options["client_cert_key"]
             assert actual["assert_hostname"] == actual["server_hostname"] == "sni.test"
         finally:
-            httputil._close_pool_manager(manager)
+            closer = getattr(httputil, "_close_pool_manager", None)
+            if callable(closer):
+                closer(manager)
+            else:
+                try:
+                    manager.clear()
+                finally:
+                    httputil.all_managers.pop(manager, None)
     assert set(httputil.all_managers) == previous
 
 

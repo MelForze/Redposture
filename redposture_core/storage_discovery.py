@@ -46,6 +46,8 @@ from .scheduler import NestedSchedulerCancelled
 from .secret_detection import _scan_text, detector_names, fingerprint, is_secret_field_name
 
 FINDING_SPOOL_THRESHOLD = 4096
+_OCI_DIGEST_REFERENCE = re.compile(r"([a-z0-9]+(?:[+._-][a-z0-9]+)*):([A-Za-z0-9=_-]+)")
+_OCI_HEX_LENGTHS = {"sha1": 40, "sha256": 64, "sha512": 128, "blake3": 64}
 _SOURCE_LOCATION: ContextVar[tuple[object, Mapping[str, Any]] | None] = ContextVar(
     "discovery_source_location", default=None
 )
@@ -2671,13 +2673,26 @@ def _scan_registry_manifest(
     children = manifest.get("manifests")
     if isinstance(children, list):
         for child in children:
-            digest = str(child.get("digest") or "") if isinstance(child, Mapping) else ""
-            if digest:
-                _scan_registry_manifest(
-                    collector, getter, repository, digest, seen_blobs, depth=depth + 1, range_getter=range_getter
-                )
-            else:
+            digest = child.get("digest") if isinstance(child, Mapping) else None
+            reference_match = _OCI_DIGEST_REFERENCE.fullmatch(digest) if isinstance(digest, str) else None
+            if reference_match is None:
                 invalid("invalid_child_manifest")
+                continue
+            algorithm, encoded = reference_match.groups()
+            # Well-formed extension algorithms remain opaque OCI references.
+            known_length = _OCI_HEX_LENGTHS.get(algorithm)
+            if known_length is not None and (len(encoded) != known_length or not re.fullmatch(r"[0-9a-f]+", encoded)):
+                invalid("invalid_child_manifest")
+                continue
+            _scan_registry_manifest(
+                collector,
+                getter,
+                repository,
+                reference_match[0],
+                seen_blobs,
+                depth=depth + 1,
+                range_getter=range_getter,
+            )
         return
     for category, descriptors in (
         ("config", [manifest.get("config")]),

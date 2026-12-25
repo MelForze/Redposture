@@ -41,18 +41,105 @@ from pathlib import Path
 root = Path(sys.argv[1]).resolve()
 checkout = Path.cwd()
 boundary_rc, extended_rc, compatibility_rc = map(int, sys.argv[2:])
+errors = []
+
+def read_json(path, section, expected_type, fallback):
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        errors.append({"section": section, "path": str(path), "error": f"cannot read valid JSON: {exc}"})
+        return fallback
+    if not isinstance(value, expected_type):
+        errors.append({
+            "section": section,
+            "path": str(path),
+            "error": f"expected JSON {expected_type.__name__}, got {type(value).__name__}",
+        })
+        return fallback
+    return value
+
 extended_path = root / "extended" / "results.json"
-extended = json.loads(extended_path.read_text()) if extended_path.exists() else []
-compatibility_path = root / "compatibility" / "report.json"
-compatibility = json.loads(compatibility_path.read_text()) if compatibility_path.exists() else {}
-compatibility_cases = json.loads((checkout / "lab/services/version_matrix.json").read_text())["cases"]
-if len(extended) != 5 or any(item["status"] != "passed" for item in extended):
+extended = read_json(extended_path, "extended", list, [])
+if any(not isinstance(item, dict) or not isinstance(item.get("status"), str) for item in extended):
+    errors.append({"section": "extended", "path": str(extended_path), "error": "results must contain status records"})
+    extended = [item for item in extended if isinstance(item, dict)]
     extended_rc = extended_rc or 1
-if (len(compatibility.get("results", [])) != len(compatibility_cases)
-        or compatibility.get("interrupted")
-        or any(item["status"] != "passed" for item in compatibility.get("results", []))):
+if len(extended) != 5 or any(item.get("status") != "passed" for item in extended):
+    extended_rc = extended_rc or 1
+
+compatibility_path = root / "compatibility" / "report.json"
+compatibility = read_json(compatibility_path, "compatibility", dict, {})
+compatibility_cases_path = checkout / "lab/services/version_matrix.json"
+manifest = read_json(compatibility_cases_path, "compatibility manifest", dict, {})
+if "cases" not in manifest:
+    errors.append({
+        "section": "compatibility manifest",
+        "path": str(compatibility_cases_path),
+        "error": "cases field is missing",
+    })
+compatibility_cases = manifest.get("cases", [])
+if not isinstance(compatibility_cases, list):
+    errors.append({
+        "section": "compatibility manifest",
+        "path": str(compatibility_cases_path),
+        "error": "cases must be a JSON array",
+    })
+    compatibility_cases = []
+if "results" not in compatibility:
+    errors.append({"section": "compatibility", "path": str(compatibility_path), "error": "results field is missing"})
+results = compatibility.get("results", [])
+if not isinstance(results, list):
+    errors.append({
+        "section": "compatibility",
+        "path": str(compatibility_path),
+        "error": "results must be a JSON array",
+    })
+    results = []
+else:
+    for index, item in enumerate(results):
+        case = item.get("case") if isinstance(item, dict) else None
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("status"), str)
+            or not isinstance(case, dict)
+            or not all(isinstance(case.get(key), str) for key in ("module", "expected_version", "fixture"))
+        ):
+            errors.append({
+                "section": "compatibility",
+                "path": str(compatibility_path),
+                "error": f"result {index} must contain status and a complete case record",
+            })
+            break
+if not isinstance(compatibility.get("interrupted"), bool):
+    errors.append({
+        "section": "compatibility",
+        "path": str(compatibility_path),
+        "error": "interrupted must be boolean",
+    })
+if (
+    len(results) != len(compatibility_cases)
+    or compatibility.get("interrupted")
+    or any(not isinstance(item, dict) or item.get("status") != "passed" for item in results)
+    or any(not isinstance(case, dict) for case in compatibility_cases)
+):
     compatibility_rc = compatibility_rc or 1
-coverage = json.loads((checkout / "lab/services/coverage.json").read_text())
+if any(error["section"] == "compatibility" for error in errors):
+    compatibility_rc = compatibility_rc or 1
+
+coverage_path = checkout / "lab/services/coverage.json"
+coverage = read_json(coverage_path, "coverage manifest", dict, {})
+if "modules" not in coverage:
+    errors.append({"section": "coverage manifest", "path": str(coverage_path), "error": "modules field is missing"})
+modules = coverage.get("modules", {})
+if not isinstance(modules, dict) or any(
+    not isinstance(info, dict) or not isinstance(info.get("fidelity"), str) for info in modules.values()
+):
+    errors.append({
+        "section": "coverage manifest",
+        "path": str(coverage_path),
+        "error": "modules must map names to fidelity records",
+    })
+    modules = {}
 tested_releases = {
     "airflow": ["2.9.2", "2.9.3", "2.10.5"],
     "elastic": ["Elasticsearch 8.13.4", "Elasticsearch 8.15.0"],
@@ -60,17 +147,25 @@ tested_releases = {
     "postgres": ["16.4", "16.5"],
     "redis": ["7.0.3", "7.0.4", "7.0.5"],
 }
-for result in compatibility.get("results", []):
+for result in results:
+    if (
+        not isinstance(result, dict)
+        or not isinstance(result.get("case"), dict)
+        or not isinstance(result.get("status"), str)
+    ):
+        continue
     case = result["case"]
+    if not all(isinstance(case.get(key), str) for key in ("module", "expected_version", "fixture")):
+        continue
     tested_releases.setdefault(case["module"], []).append({
         "release": case["expected_version"], "fixture": case["fixture"], "status": result["status"],
     })
 remaining_modules = sorted(
-    module for module, info in coverage["modules"].items()
+    module for module, info in modules.items()
     if info["fidelity"] in {"real", "mixed"} and module not in tested_releases
 )
 report = {
-    "status": "passed" if boundary_rc == extended_rc == compatibility_rc == 0 else "failed",
+    "status": "passed" if boundary_rc == extended_rc == compatibility_rc == 0 and not errors else "failed",
     "cve_boundary_exit_code": boundary_rc,
     "extended_exit_code": extended_rc,
     "compatibility_exit_code": compatibility_rc,
@@ -80,9 +175,16 @@ report = {
     "compatibility_results": compatibility,
     "tested_releases": tested_releases,
     "remaining_real_or_mixed_modules": remaining_modules,
-    "release_boundary_cases": sum(item["case"].get("validation_kind") == "cve_boundary" for item in compatibility.get("results", [])),
-    "total_cases": 10 + len(extended) + len(compatibility.get("results", [])),
+    "release_boundary_cases": sum(
+        isinstance(item, dict)
+        and isinstance(item.get("case"), dict)
+        and item["case"].get("validation_kind") == "cve_boundary"
+        for item in results
+    ),
+    "total_cases": 10 + len(extended) + len(results),
 }
+if errors:
+    report["section_errors"] = errors
 (root / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
 lines = [
     "# Real-version QA",
@@ -97,6 +199,12 @@ lines = [
     "- Real/mixed modules still missing multi-release coverage:",
     "  " + ", ".join(remaining_modules) + ".",
 ]
+if errors:
+    lines.extend(["", "## Artifact errors", ""])
+    lines.extend(
+        f"- {error['section']} (`{error['path']}`): {error['error']}"
+        for error in errors
+    )
 (root / "report.md").write_text("\n".join(lines) + "\n")
 print(root / "report.md")
 raise SystemExit(0 if report["status"] == "passed" else 1)

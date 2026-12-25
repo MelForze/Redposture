@@ -29,6 +29,46 @@ jobs:
           python -m pip install --no-deps --no-build-isolation -e .
       - name: Deterministic CLI fuzz
         run: bash scripts/run_cli_param_fuzz.sh
+      - name: Deterministic input fuzz
+        env:
+          REDPOSTURE_INPUT_FUZZ: "1"
+          REDPOSTURE_HYPOTHESIS_PROFILE: redposture-ci
+        run: >-
+          python scripts/run_qa_with_timeout.py 300 -- python -m pytest -vv
+          tests/test_input_json_fuzz.py tests/test_input_tar_fuzz.py
+          tests/test_input_gnu_sparse_tar.py tests/test_input_oci_index_fuzz.py
+          tests/test_input_kafka_frame_fuzz.py
+          tests/test_input_http_response_fuzz.py tests/test_input_report_contract.py
+          tests/test_report_lifecycle_fuzz.py tests/test_report_stream_count.py
+          tests/test_report_console_failure.py tests/test_output_boundary_faults.py
+          tests/test_runtime_cleanup_scenarios.py tests/test_qa_process_reliability_fuzz.py
+          tests/test_qa_resource_fuzz.py
+          tests/test_release_artifact.py::test_release_artifact_verifier_rejects_duplicate_required_members
+          tests/test_audit_trace_boundaries.py tests/test_report_persistence_defects.py
+          tests/test_qa_completion_defects.py tests/test_release_artifact_integrity.py
+          tests/test_coverage_followup_ci_artifacts.py tests/test_coverage_followup_cli.py
+          tests/test_coverage_followup_stream_integrity.py tests/test_coverage_followup_output_shutdown.py
+          tests/test_coverage_followup_qa.py tests/test_coverage_followup_ui_export.py
+          tests/test_coverage_followup_http_json.py tests/test_coverage_followup_downloads.py
+          tests/test_coverage_followup_shell_boundaries.py tests/test_coverage_followup_scheduler.py
+          tests/test_item53_shard_acceptance.py tests/test_item55_grpc.py
+          tests/test_item55_proxy_results.py tests/test_item55_qa_wrapper.py
+          tests/test_item55_shell_lifecycle.py
+          tests/test_item55_proxy_resolution_attribution.py tests/test_item55_minio_wrapper.py
+          tests/test_item55_exporter_wrapper.py
+          tests/test_item34_dependency_diagnostics.py tests/test_item55_ci_shell_remaining.py
+          tests/test_item34_oracle_min_fixture.py
+          tests/test_item55_release_handoff_remaining.py tests/test_item55_matrix_seed_remaining.py
+          tests/test_followup7_http_recovery.py tests/test_followup7_report_cancel.py
+          tests/test_followup7_release_archives.py tests/test_followup7_linux_proc.py
+          tests/test_followup7_qa_preparation.py tests/test_followup7_inventory_corpus.py
+          tests/test_response_diversity_http.py tests/test_response_diversity_inventory.py
+          tests/test_response_diversity_native.py
+          tests/test_combined_faults_http.py tests/test_combined_faults_runtime.py tests/test_combined_faults_storage.py
+          tests/test_resource_soak_http.py tests/test_resource_soak_runtime.py tests/test_resource_soak_storage.py
+          tests/test_metamorphic_http_bytes.py tests/test_metamorphic_inventory_dto.py tests/test_metamorphic_native_bytes.py
+          tests/test_assertion_strength.py
+          --hypothesis-seed=20261223 --durations=10
 
   free-threaded-smoke:
     name: Free-threaded Python 3.13t

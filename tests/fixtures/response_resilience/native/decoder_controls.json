@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "provenance": "synthetic handwritten decoder controls; not recorded service responses",
+  "service_version": null,
+  "build": null,
+  "samples": {
+    "redis_nested": "2a330d0a242d310d0a24300d0a0d0a2a320d0a24320d0a00ff0d0a3a300d0a",
+    "postgres_row": "0003ffffffff0000000000000002c3a9",
+    "zk_buffers": "ffffffff000000000000000200ff6e657874",
+    "grpc_default_unknown": "000000000000000000050801980607",
+    "oracle_empty_data": "0008000006000000"
+  }
+}

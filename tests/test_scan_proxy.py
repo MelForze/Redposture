@@ -27,11 +27,22 @@ class Socket:
         self.closed = True
 
 
+def mongo_pool_module() -> Any:
+    """Return the PyMongo pool module across legacy and split SDK layouts."""
+    try:
+        from pymongo import pool_shared
+    except ImportError:
+        from pymongo import pool
+
+        return pool
+    return pool_shared
+
+
 @pytest.mark.parametrize("failure", (False, True))
 def test_scan_sdk_factories_are_restored_even_on_cancellation(failure: bool) -> None:
     from clickhouse_driver.connection import Connection
-    from pymongo import pool_shared
 
+    pool_shared = mongo_pool_module()
     original = Connection._create_socket, pool_shared._create_connection
     try:
         with scan_proxy.scan_driver_proxy_context(("mongodb", "clickhouse"), proxy()):
@@ -54,8 +65,9 @@ def test_no_proxy_does_not_import_or_patch_drivers(monkeypatch: pytest.MonkeyPat
 def test_mongo_tcp_preserves_deadline_and_does_not_resolve_target_locally(
     monkeypatch: pytest.MonkeyPatch, remaining: float | None
 ) -> None:
-    from pymongo import _csot, pool_shared
+    from pymongo import _csot
 
+    pool_shared = mongo_pool_module()
     calls: list[Any] = []
     sock = Socket()
     monkeypatch.setattr(_csot, "remaining", lambda: remaining)

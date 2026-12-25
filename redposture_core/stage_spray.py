@@ -49,7 +49,7 @@ from .stage_runtime import (
     render_record_with_module,
 )
 from .target_identity import confirmed_target_key
-from .targeting import TargetParsePolicy, stream_scan_target_specs
+from .targeting import TargetParsePolicy, collect_target_input_files, paths_refer_to_same_file, stream_scan_target_specs
 
 _PREFETCHED_SPRAY: ContextVar[Any] = ContextVar("prefetched_spray", default=None)
 
@@ -228,6 +228,22 @@ def _source_file(value: str) -> Path | None:
     except (OSError, ValueError):
         # An unusually long or non-path credential is still a literal.
         return None
+
+
+def _validate_output_input_paths(
+    destinations: Iterable[str | None], protected_inputs: Iterable[str | None], *, targets: str | None
+) -> None:
+    """Reject output paths that alias any explicit or nested target input file."""
+    inputs = [str(path) for path in protected_inputs if path]
+    inputs.extend(collect_target_input_files(targets))
+    input_paths = set(inputs)
+    if any(
+        paths_refer_to_same_file(str(destination), source)
+        for destination in destinations
+        if destination
+        for source in input_paths
+    ):
+        raise ValueError("output/checkpoint must not overwrite an input file")
 
 
 def _source_values(value: str, *, passwords: bool = False) -> list[str]:
@@ -1445,7 +1461,7 @@ def run_spray_stage(args: Any, logger: Any) -> int:
             os.close(descriptor)
             os.unlink(checkpoint)
             temporary_checkpoint = checkpoint
-        if args.output and os.path.abspath(args.output) == os.path.abspath(checkpoint):
+        if args.output and paths_refer_to_same_file(str(args.output), str(checkpoint)):
             raise ValueError("--output and --checkpoint must be different files")
         protected_inputs = [args.pairs, args.tokens, args.module_config]
         for source in (args.users, args.passwords):
@@ -1453,17 +1469,8 @@ def run_spray_stage(args: Any, logger: Any) -> int:
                 path = _source_file(str(source))
                 if path is not None:
                     protected_inputs.append(str(path))
-        if Path(str(args.targets)).is_file():
-            protected_inputs.append(args.targets)
         destinations = [checkpoint, args.output]
-        if any(
-            os.path.realpath(str(destination)) == os.path.realpath(str(source))
-            for destination in destinations
-            if destination
-            for source in protected_inputs
-            if source
-        ):
-            raise ValueError("output/checkpoint must not overwrite an input file")
+        _validate_output_input_paths(destinations, protected_inputs, targets=args.targets)
         journal = AttemptJournal(checkpoint, _input_fingerprint(args, modules, config), args.resume)
         try:
             gate = RateGate(args.origin_rate, args.account_interval, journal=journal)

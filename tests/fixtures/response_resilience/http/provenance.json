@@ -1,0 +1,42 @@
+[
+  {
+    "fixture": "yarn_clusterinfo.json",
+    "kind": "recorded-local-response-body",
+    "source": ".redposture/output-review/captures/new-modules-20261016/yarn_clusterinfo.json",
+    "source_sha256": "a9874460a0f087260376f9d6a08cb50cde07552d6b7c37a7f8531dd5cc0108dc",
+    "http_source": ".redposture/output-review/captures/new-modules-20261016/yarn_clusterinfo.http",
+    "limitations": "Body-only copy. Original HTTP files contain decoded bodies, not original chunk framing. No fresh capture or release acceptance."
+  },
+  {
+    "fixture": "spark_json.json",
+    "kind": "recorded-local-response-body",
+    "source": ".redposture/output-review/captures/new-modules-20261016/spark_json.json",
+    "source_sha256": "9f0c824500c3a8ec3d0b2cfa65422fdffb17c439c99adb04dcf7926653f3648e",
+    "http_source": ".redposture/output-review/captures/new-modules-20261016/spark_json.http",
+    "limitations": "Body-only copy. Original HTTP files contain decoded bodies, not original chunk framing. No fresh capture or release acceptance."
+  },
+  {
+    "fixture": "jupyter_status.json",
+    "kind": "recorded-local-response-body",
+    "source": ".redposture/output-review/captures/new-modules-20261016/jupyter_status.json",
+    "source_sha256": "f48bbaa59bc5ada1e02c846ce77a746a3d3fad3f124d267ded6cf34c3c609e0b",
+    "http_source": null,
+    "limitations": "Body-only copy. Original HTTP files contain decoded bodies, not original chunk framing. No fresh capture or release acceptance."
+  },
+  {
+    "fixture": "jupyter_api.json",
+    "kind": "recorded-local-response-body",
+    "source": ".redposture/output-review/captures/new-modules-20261016/jupyter_api.json",
+    "source_sha256": "aaee2fcf9ddc0b7ab0bd9e50fce4fc677cdfc49f2d01cf563448adc8c54819ef",
+    "http_source": ".redposture/output-review/captures/new-modules-20261016/jupyter_api.http",
+    "limitations": "Body-only copy. Original HTTP files contain decoded bodies, not original chunk framing. No fresh capture or release acceptance."
+  },
+  {
+    "fixture": "nomad_version.json",
+    "kind": "derived-recorded-projection",
+    "source": ".redposture/output-review/captures/new-modules-20261016/nomad_agent_self.json",
+    "source_sha256": "2eefe1273b5e11a54f52a047fe6c94d216539d1fff685131e85afced29166292",
+    "projection": "config.Version only; no agent configuration copied",
+    "limitations": "Body-only historical artifact, no HTTP envelope. No fresh release acceptance."
+  }
+]

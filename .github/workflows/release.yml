@@ -56,6 +56,11 @@ jobs:
       - name: Validate distributions
         run: python -m twine check dist/*
 
+      - name: Admit exact tagged distribution set
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: python scripts/admit_release_bundle.py "$RELEASE_TAG" dist
+
       - name: Smoke-test installed CLI entry point
         run: |
           python -m pip install dist/*.whl

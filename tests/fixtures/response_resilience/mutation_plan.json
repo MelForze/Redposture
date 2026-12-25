@@ -1,0 +1,71 @@
+[
+  {
+    "id": "http-json-bytes-to-text",
+    "source": "redposture_core/clients/http_api.py",
+    "qualname": "HttpResponse.json",
+    "anchor": "return json.loads(self.body)",
+    "replacement": "return json.loads(self.text)",
+    "selection": [
+      "tests/test_response_diversity_http.py::test_direct_json_api_rejects_bad_bytes_without_mutating_response",
+      "tests/test_response_diversity_http.py::test_direct_json_api_preserves_body_and_http_metadata[utf-8]"
+    ],
+    "expected_tests": 3,
+    "failure_selection": ["tests/test_response_diversity_http.py::test_direct_json_api_rejects_bad_bytes_without_mutating_response"],
+    "contract": "Malformed UTF-8 bytes must raise rather than be replaced for JSON; valid UTF-8 remains usable."
+  },
+  {
+    "id": "postgres-tail-guard-disabled",
+    "source": "redposture_core/modules/postgres/actions.py",
+    "qualname": "_pg_parse_data_row",
+    "anchor": "if idx != len(payload):",
+    "replacement": "if False:",
+    "selection": ["tests/test_metamorphic_native_bytes.py::test_datarow_in_frame_trailing_bytes_are_refused_by_both_codecs"],
+    "expected_tests": 3,
+    "failure_selection": ["tests/test_metamorphic_native_bytes.py::test_datarow_in_frame_trailing_bytes_are_refused_by_both_codecs"],
+    "contract": "Legacy and streaming DataRow decoders both refuse undeclared in-frame tails."
+  },
+  {
+    "id": "spool-count-increment-two",
+    "source": "redposture_core/discovery_spool.py",
+    "qualname": "SpoolingRecords.append",
+    "anchor": "self._count += 1",
+    "replacement": "self._count += 2",
+    "selection": ["tests/test_combined_faults_storage.py::test_fragmented_truncated_array_and_rejected_insert_keep_only_completed_row"],
+    "expected_tests": 1,
+    "failure_selection": ["tests/test_combined_faults_storage.py::test_fragmented_truncated_array_and_rejected_insert_keep_only_completed_row"],
+    "contract": "Only accepted complete records contribute once to the spool count."
+  },
+  {
+    "id": "gzip-footer-check-disabled",
+    "source": "redposture_core/clients/http_api.py",
+    "qualname": "decode_http_content",
+    "anchor": "if not decoder.eof:",
+    "replacement": "if False:",
+    "selection": ["tests/test_metamorphic_http_bytes.py::test_malformed_mutation_refuses_only_its_document_and_preserves_independent_sibling[gzip-footer]"],
+    "expected_tests": 1,
+    "failure_selection": ["tests/test_metamorphic_http_bytes.py::test_malformed_mutation_refuses_only_its_document_and_preserves_independent_sibling[gzip-footer]"],
+    "contract": "An incomplete gzip footer cannot become a usable metadata DTO."
+  },
+  {
+    "id": "memory-reader-position-plus-one",
+    "source": "redposture_core/clients/async_clickhouse_detect.py",
+    "qualname": "_MemoryReader._take",
+    "anchor": "self.position = end",
+    "replacement": "self.position = end + 1",
+    "selection": ["tests/test_response_diversity_native.py::test_clickhouse_incomplete_read_does_not_consume_next_value"],
+    "expected_tests": 1,
+    "failure_selection": ["tests/test_response_diversity_native.py::test_clickhouse_incomplete_read_does_not_consume_next_value"],
+    "contract": "Atomic memory reads do not skip bytes, including after an empty read."
+  },
+  {
+    "id": "zookeeper-null-to-empty",
+    "source": "redposture_core/clients/zookeeper.py",
+    "qualname": "_decode_zk_buffer",
+    "anchor": "if size == -1:\n        return None, offset",
+    "replacement": "if size == -1:\n        return b\"\", offset",
+    "selection": ["tests/test_response_diversity_native.py::test_zookeeper_keeper_chained_nullable_buffers_preserve_offset"],
+    "expected_tests": 1,
+    "failure_selection": ["tests/test_response_diversity_native.py::test_zookeeper_keeper_chained_nullable_buffers_preserve_offset"],
+    "contract": "Nullable binary data keeps NULL distinct from empty without changing offsets."
+  }
+]

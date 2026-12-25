@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -12,7 +13,10 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -23,6 +27,7 @@ if str(ROOT) not in sys.path:
 
 from scripts.qa_owned_images import compose_images, missing_images, remove_images  # noqa: E402
 from scripts.qa_owned_volumes import guarded_command  # noqa: E402
+from scripts.qa_process_group import child_exited_unreaped, stop_process_group  # noqa: E402
 
 GITLAB_COMPOSE = ROOT / "lab/services/gitlab-real/docker-compose.yml"
 GITLAB_REGISTRY = "http://127.0.0.1:15003"
@@ -31,31 +36,19 @@ LAB_TOKEN = "glpat-redposture-lab-root-2026"  # Isolated, seeded QA credential.
 STAGE_NAMES = ("full", "versions", "gitlab-blob", "python-matrix")
 
 
+class QAInterrupted(Exception):
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"QA handoff interrupted by signal {signum}")
+        self.signum = signum
+
+
 def _safe_command(command: list[str]) -> str:
     return " ".join(part.replace(LAB_TOKEN, "<lab-token>") for part in command)
 
 
 def _stop_process_group(child: subprocess.Popen[bytes], first_signal: int, *, grace: float = 2.0) -> None:
     """Stop our session's descendants even when its leader has already exited."""
-    try:
-        os.killpg(child.pid, first_signal)
-    except ProcessLookupError:
-        child.wait()
-        return
-    deadline = time.monotonic() + grace
-    while time.monotonic() < deadline:
-        child.poll()  # Reap the leader; it does not represent the entire group.
-        try:
-            os.killpg(child.pid, 0)
-        except ProcessLookupError:
-            child.wait()
-            return
-        time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
-    try:
-        os.killpg(child.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    child.wait()
+    stop_process_group(child, first_signal, grace=grace)
 
 
 def _run_logged(
@@ -68,37 +61,68 @@ def _run_logged(
     command = guarded_command(command, log.parent)
     log.parent.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
+    last_progress = started
     print(f"[start] {_safe_command(command)}", flush=True)
     with log.open("wb") as output:
+        child: subprocess.Popen[bytes] | None = None
+        pending_signal: int | None = None
+
+        def terminate(signum: int, _frame: Any) -> None:
+            nonlocal pending_signal
+            if pending_signal is None:
+                pending_signal = signum
+
+        def raise_for_signal(signum: int) -> None:
+            if signum == signal.SIGINT:
+                raise KeyboardInterrupt
+            if child is not None:
+                _stop_process_group(child, signum)
+            raise QAInterrupted(signum)
+
+        previous = {sig: signal.signal(sig, terminate) for sig in (signal.SIGINT, signal.SIGTERM)}
         try:
-            child = subprocess.Popen(
-                command,
-                cwd=ROOT,
-                env=env,
-                stdout=output,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-        except OSError as exc:
-            output.write(f"could not start: {exc}\n".encode())
-            return 127, time.monotonic() - started
-        try:
+            try:
+                if pending_signal is not None:
+                    raise_for_signal(pending_signal)
+                child = subprocess.Popen(
+                    command,
+                    cwd=ROOT,
+                    env=env,
+                    stdout=output,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                output.write(f"could not start: {exc}\n".encode())
+                return 127, time.monotonic() - started
             while True:
-                try:
-                    remaining = max(0.01, timeout - (time.monotonic() - started))
-                    code = child.wait(timeout=min(30, remaining))
+                if pending_signal is not None:
+                    raise_for_signal(pending_signal)
+                if child_exited_unreaped(child):
+                    if pending_signal is not None:
+                        raise_for_signal(pending_signal)
+                    _stop_process_group(child, signal.SIGTERM, grace=0.25)
+                    code = child.wait()
                     break
-                except subprocess.TimeoutExpired:
-                    elapsed = int(time.monotonic() - started)
+                remaining = max(0.01, timeout - (time.monotonic() - started))
+                if child_exited_unreaped(child, min(0.1, remaining)) or pending_signal is not None:
+                    continue
+                elapsed = int(time.monotonic() - started)
+                if elapsed >= timeout:
+                    _stop_process_group(child, signal.SIGTERM)
+                    output.write(f"\nQA command timed out after {timeout}s\n".encode())
+                    code = 124
+                    break
+                if time.monotonic() - last_progress >= 30:
                     print(f"[running] {log.name}: {elapsed}s; log={log}", flush=True)
-                    if elapsed >= timeout:
-                        _stop_process_group(child, signal.SIGTERM)
-                        output.write(f"\nQA command timed out after {timeout}s\n".encode())
-                        code = 124
-                        break
+                    last_progress = time.monotonic()
         except KeyboardInterrupt:
-            _stop_process_group(child, signal.SIGINT)
+            if child is not None:
+                _stop_process_group(child, signal.SIGINT)
             raise
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
     duration = round(time.monotonic() - started, 2)
     print(f"[done] exit={code} elapsed={duration}s log={log}", flush=True)
     return code, duration
@@ -342,11 +366,31 @@ def _python_matrix(destination: Path) -> dict[str, Any]:
                 "steps": steps,
             }
         )
+    if not results:
+        return {"status": "failed", "reason": "no supported Python CI lockfiles were found", "results": []}
     return {"status": "passed" if all(row["status"] == "passed" for row in results) else "failed", "results": results}
 
 
+@contextmanager
+def _exclusive_destination_lock(destination: Path) -> Iterator[None]:
+    """Serialize handoff ownership by locking the destination directory fd."""
+    destination.mkdir(parents=True, exist_ok=True)
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    directory_fd = os.open(destination, flags)
+    try:
+        fcntl.flock(directory_fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(directory_fd)
+
+
 def _write_report(destination: Path, report: dict[str, Any]) -> None:
-    (destination / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    json_text, markdown_text = _render_report(report)
+    with _exclusive_destination_lock(destination):
+        _publish_report_locked(destination, json_text, markdown_text)
+
+
+def _render_report(report: dict[str, Any]) -> tuple[str, str]:
     lines = [
         "# QA handoff",
         "",
@@ -366,7 +410,78 @@ def _write_report(destination: Path, report: dict[str, Any]) -> None:
         "The full logs and GitLab download artifacts stay in this local, gitignored directory.",
         "",
     ]
-    (destination / "report.md").write_text("\n".join(lines), encoding="utf-8")
+    return json.dumps(report, ensure_ascii=False, indent=2) + "\n", "\n".join(lines)
+
+
+def _publish_report_locked(destination: Path, json_text: str, markdown_text: str) -> None:
+    generation = Path(tempfile.mkdtemp(prefix=".report-generation-", dir=destination))
+    pointer = destination / ".report-current"
+    pointer_tmp = destination / f".report-current-{generation.name}"
+    missing_links: list[Path] = []
+    attempted_links: list[Path] = []
+    try:
+        (generation / ".redposture-handoff-generation").write_text("v1\n", encoding="ascii")
+        (generation / "report.json").write_text(json_text, encoding="utf-8")
+        (generation / "report.md").write_text(markdown_text, encoding="utf-8")
+
+        # Stable root paths point through one generation symlink. Existing files
+        # and unrelated links are left untouched rather than silently replaced.
+        # Validate both stable paths before creating either. A writer can then
+        # roll back only paths that were absent under this process-safe lock.
+        for name in ("report.json", "report.md"):
+            public = destination / name
+            expected = f".report-current/{name}"
+            if public.is_symlink():
+                if os.readlink(public) != expected:
+                    raise FileExistsError(f"refusing to replace unrelated report link: {public}")
+            elif public.exists():
+                raise FileExistsError(f"refusing to replace existing report file: {public}")
+            else:
+                missing_links.append(public)
+
+        for public in missing_links:
+            expected = f".report-current/{public.name}"
+            # Record the attempt before the syscall to handle an interrupt
+            # after link creation but before the call returns to Python.
+            attempted_links.append(public)
+            try:
+                os.symlink(expected, public)
+            except FileExistsError:
+                # Do not adopt or roll back a link installed by an actor that
+                # does not participate in the destination lock.
+                attempted_links.pop()
+                raise
+
+        if pointer.is_symlink():
+            old_target = os.readlink(pointer)
+            old_generation = destination / old_target
+            if (
+                Path(old_target).name != old_target
+                or not old_target.startswith(".report-generation-")
+                or old_generation.is_symlink()
+                or not old_generation.is_dir()
+                or (old_generation / ".redposture-handoff-generation").is_symlink()
+                or not (old_generation / ".redposture-handoff-generation").is_file()
+                or (old_generation / ".redposture-handoff-generation").read_text(encoding="ascii") != "v1\n"
+            ):
+                raise FileExistsError(f"refusing to replace unrelated report pointer: {pointer}")
+        elif pointer.exists():
+            raise FileExistsError(f"refusing to replace existing report pointer: {pointer}")
+        os.symlink(generation.name, pointer_tmp)
+        os.replace(pointer_tmp, pointer)
+    except BaseException as error:
+        try:
+            if pointer_tmp.is_symlink() and os.readlink(pointer_tmp) == generation.name:
+                pointer_tmp.unlink()
+            # A signal can arrive after the kernel has published the pointer.
+            if not (pointer.is_symlink() and os.readlink(pointer) == generation.name):
+                for link in attempted_links:
+                    if link.is_symlink() and os.readlink(link) == f".report-current/{link.name}":
+                        link.unlink()
+                shutil.rmtree(generation)
+        except OSError as cleanup_error:
+            error.add_note(f"failed to remove the unfinished QA report generation: {cleanup_error}")
+        raise
 
 
 def main() -> int:
@@ -383,19 +498,23 @@ def main() -> int:
         for name in names:
             print("-", name)
         return 0
-    if destination.exists() and any(destination.iterdir()):
-        parser.error(f"artifact directory is not empty: {destination}")
-    destination.mkdir(parents=True, exist_ok=True)
-    python = str(ROOT / ".venv/bin/python") if (ROOT / ".venv/bin/python").exists() else sys.executable
-    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    with _exclusive_destination_lock(destination):
+        if any(destination.iterdir()):
+            parser.error(f"artifact directory is not empty: {destination}")
+        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        report: dict[str, Any] = {
+            "revision": revision,
+            "started_utc": datetime.now(timezone.utc).isoformat(),
+            "status": "running",
+            "stages": {},
+        }
+        _publish_report_locked(destination, *_render_report(report))
     prefix = f"redposturehandoff{int(time.time())}{os.getpid()}"
-    report: dict[str, Any] = {
-        "revision": revision,
-        "started_utc": datetime.now(timezone.utc).isoformat(),
-        "status": "running",
-        "stages": {},
-    }
-    _write_report(destination, report)
+    python = str(ROOT / ".venv/bin/python") if (ROOT / ".venv/bin/python").exists() else sys.executable
+    return _run_handoff(names, destination, report, prefix, python)
+
+
+def _run_handoff(names: tuple[str, ...], destination: Path, report: dict[str, Any], prefix: str, python: str) -> int:
     try:
         for name in names:
             stage_dir = destination / name
@@ -410,6 +529,11 @@ def main() -> int:
                 result = {"status": "failed", "reason": f"runner error: {exc}"}
             report["stages"][name] = result
             _write_report(destination, report)
+    except QAInterrupted as exc:
+        report["status"] = "interrupted"
+        report["reason"] = str(exc)
+        _write_report(destination, report)
+        return 128 + exc.signum
     except KeyboardInterrupt:
         report["status"] = "interrupted"
         _write_report(destination, report)

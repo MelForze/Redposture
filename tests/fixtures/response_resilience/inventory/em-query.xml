@@ -1,0 +1,2 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<e:QueryResult xmlns:e="http://www.veeam.com/ent/v1.0"><e:Refs><e:Ref Type="BackupServerReference" UID="urn:fixture:1" Name="fixture 雪" /></e:Refs><e:PagingInfo PageNum="1" PageSize="1" PagesCount="3" /></e:QueryResult>

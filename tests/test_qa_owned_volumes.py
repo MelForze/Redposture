@@ -40,7 +40,13 @@ class Docker:
         raise AssertionError(args)
 
     def add(self, name: str, *, source: str = "", owner: str = "qa") -> None:
-        self.volumes[name] = {"Name": name, "CreatedAt": "new", "Labels": {}}
+        self.volumes[name] = {
+            "Name": name,
+            "CreatedAt": "new",
+            "Driver": "local",
+            "Mountpoint": f"/fixture/volumes/{name}",
+            "Labels": {},
+        }
         self.containers.append(
             {
                 "Id": "c" + name,

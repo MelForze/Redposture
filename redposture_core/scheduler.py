@@ -14,6 +14,7 @@ from concurrent.futures import Future
 from contextlib import contextmanager
 from contextvars import Context, copy_context
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Generic, TypeVar, cast
 
 from .runtime_diagnostics import RuntimeDiagnostics
@@ -221,15 +222,22 @@ class BoundedScheduler(Generic[T, R]):
         )
         source = enumerate(items)
         exhausted = False
+        source_error: Exception | None = None
         in_flight = 0
         drained_normally = False
 
         def _fill() -> None:
-            nonlocal exhausted, in_flight
+            nonlocal exhausted, in_flight, source_error
             while not exhausted and in_flight < self.max_inflight:
                 try:
                     index, item = next(source)
                 except StopIteration:
+                    exhausted = True
+                    break
+                except Exception as exc:
+                    # Preserve results from already submitted work before
+                    # reporting a later source failure to the consumer.
+                    source_error = exc
                     exhausted = True
                     break
                 pool.submit(_Task(index=index, item=item))
@@ -245,6 +253,8 @@ class BoundedScheduler(Generic[T, R]):
                 yield outcome
                 _fill()
             drained_normally = True
+            if source_error is not None:
+                raise source_error
         finally:
             if drained_normally:
                 pool.close()
@@ -275,6 +285,7 @@ class BoundedScheduler(Generic[T, R]):
         source = iter(items)
         pending: deque[T] = deque()
         exhausted = False
+        source_error: Exception | None = None
         inflight = 0
         sequence = itertools.count()
         complete = False
@@ -289,11 +300,17 @@ class BoundedScheduler(Generic[T, R]):
                         except StopIteration:
                             exhausted = True
                             continue
+                        except Exception as exc:
+                            source_error = exc
+                            exhausted = True
+                            continue
                     else:
                         break
                     pool.submit(_Task(next(sequence), item))
                     inflight += 1
                 if not inflight:
+                    if source_error is not None:
+                        raise source_error
                     complete = True
                     return
                 outcome = pool.results.get()
@@ -321,7 +338,7 @@ class BoundedScheduler(Generic[T, R]):
         cancelled: threading.Event | None = None,
         poll_source: bool = False,
         source_wakeup: Callable[[Callable[[], None] | None], None] | None = None,
-    ) -> Iterator[tuple[T, R]]:
+    ) -> Generator[tuple[T, R], None, None]:
         """Run bounded resumable jobs; yielded delays never occupy workers.
 
         Contexts and generators stay attached to a job across pool threads.
@@ -334,6 +351,7 @@ class BoundedScheduler(Generic[T, R]):
         pause_started: dict[int, float] = {}
         source = enumerate(items)
         exhausted = False
+        source_error: Exception | None = None
         running: set[int] = set()
         finished = False
         abandoned = threading.Event()
@@ -376,16 +394,19 @@ class BoundedScheduler(Generic[T, R]):
             observer=self.observer,
         )
 
-        if source_wakeup is not None:
-            pool_ref = weakref.ref(pool)
+        pool_ref = weakref.ref(pool)
 
-            def source_ready() -> None:
-                owner = pool_ref()
-                if owner is not None and not abandoned.is_set():
-                    owner.results.put(_Outcome(index=-1, item=-1, value=(False, _PAUSE_SOURCE)))
+        def source_ready() -> None:
+            owner = pool_ref()
+            if owner is not None and not abandoned.is_set():
+                owner.results.put(_Outcome(index=-1, item=-1, value=(False, _PAUSE_SOURCE)))
 
-            source_wakeup(source_ready)
+        primary_error: BaseException | None = None
         try:
+            if source_wakeup is not None:
+                # Registration can partially succeed before raising. Always
+                # make a best effort to deregister in the cleanup path.
+                source_wakeup(source_ready)
             while True:
                 if cancelled is not None and cancelled.is_set():
                     return
@@ -404,6 +425,10 @@ class BoundedScheduler(Generic[T, R]):
                         except StopIteration:
                             exhausted = True
                             continue
+                        except Exception as exc:
+                            source_error = exc
+                            exhausted = True
+                            break
                         states[index] = (item, copy_context(), None)
                     else:
                         break
@@ -412,6 +437,8 @@ class BoundedScheduler(Generic[T, R]):
                     pool.submit(_Task(index=index, item=index))
                 if not states and exhausted:
                     finished = True
+                    if source_error is not None:
+                        raise source_error
                     return
                 timeout = 0.05
                 if parked:
@@ -448,20 +475,44 @@ class BoundedScheduler(Generic[T, R]):
                 else:
                     heapq.heappush(parked, (time.monotonic() + max(0.0, float(value)), outcome.index))
                     record_pause(outcome.index)
+        except GeneratorExit:
+            # GeneratorExit is the normal signal from an explicit iterator
+            # close. Preserve the established behavior where a cleanup error
+            # is reported to that caller.
+            raise
+        except BaseException as exc:
+            primary_error = exc
+            raise
         finally:
-            if source_wakeup is not None:
-                source_wakeup(None)
-            close_source = getattr(items, "close", None)
-            if poll_source and callable(close_source):
-                close_source()
             abandoned.set()
+            cleanup_errors: list[tuple[str, BaseException]] = []
+
+            def cleanup(label: str, action: Callable[[], Any]) -> None:
+                try:
+                    action()
+                except BaseException as exc:  # noqa: BLE001 - attempt every independent cleanup
+                    cleanup_errors.append((label, exc))
+
+            if source_wakeup is not None:
+                cleanup("source wakeup deregistration", partial(source_wakeup, None))
+            if poll_source:
+
+                def close_owned_source() -> None:
+                    close_source = getattr(items, "close", None)
+                    if callable(close_source):
+                        close_source()
+
+                cleanup("owned source close", close_owned_source)
             if finished:
-                pool.close()
+                try:
+                    pool.close()
+                except BaseException as exc:  # noqa: BLE001 - still cancel and close continuations
+                    cleanup_errors.append(("worker pool close", exc))
+                    cleanup("worker pool cancellation", pool.cancel)
             else:
-                pool.cancel()
+                cleanup("worker pool cancellation", pool.cancel)
             # Close idle and just-completed continuations. An executing call
             # owns its Context and closes itself in step's finally on return.
-            cleanup_error: BaseException | None = None
             for _index, (_item, context, generator) in list(states.items()):
                 if generator is not None and not getattr(generator, "gi_running", False):
                     try:
@@ -469,15 +520,22 @@ class BoundedScheduler(Generic[T, R]):
                     except BaseException as exc:  # noqa: BLE001 - close every independent lifecycle
                         if isinstance(exc, RuntimeError) and "already entered" in str(exc):
                             continue
-                        if cleanup_error is None:
-                            cleanup_error = exc
+                        cleanup_errors.append(("paused job close", exc))
             for index in tuple(pause_started):
-                end_pause(index)
+                cleanup("paused job accounting", partial(end_pause, index))
             states.clear()
             waiting.clear()
             ready.clear()
-            if cleanup_error is not None:
-                raise cleanup_error
+            if cleanup_errors:
+                if primary_error is not None:
+                    for label, secondary in cleanup_errors:
+                        primary_error.add_note(f"{label} failed during scheduler cleanup: {secondary!r}")
+                else:
+                    label, error = cleanup_errors[0]
+                    error.add_note(f"{label} failed during scheduler cleanup")
+                    for secondary_label, secondary in cleanup_errors[1:]:
+                        error.add_note(f"{secondary_label} also failed during scheduler cleanup: {secondary!r}")
+                    raise error
 
     def map_ordered(
         self,
@@ -743,6 +801,7 @@ class SharedNestedScheduler:
         cancelled = threading.Event()
         source = enumerate(items)
         exhausted = False
+        source_error: Exception | None = None
         in_flight = 0
         effective_limit = self.max_workers if per_key_limit is None else min(self.max_workers, int(per_key_limit))
         # Do not queue more work for a keyed target than its concurrency limit.
@@ -751,11 +810,15 @@ class SharedNestedScheduler:
         local_window = max(1, effective_limit) if limiter is not None else self.max_workers * 2
 
         def _fill() -> None:
-            nonlocal exhausted, in_flight
+            nonlocal exhausted, in_flight, source_error
             while not exhausted and in_flight < local_window:
                 try:
                     index, item = next(source)
                 except StopIteration:
+                    exhausted = True
+                    break
+                except Exception as exc:
+                    source_error = exc
                     exhausted = True
                     break
                 self._submit(
@@ -782,6 +845,8 @@ class SharedNestedScheduler:
                     raise outcome.error
                 yield outcome.item, cast(R, outcome.value)
                 _fill()
+            if source_error is not None:
+                raise source_error
         finally:
             # Queued work from an abandoned iterator is skipped by the shared
             # workers. Active calls remain daemonized and cannot hold CLI exit.
@@ -832,6 +897,7 @@ class SharedNestedScheduler:
         source = iter(items)
         follow_up: deque[T] = deque()
         source_exhausted = False
+        source_error: Exception | None = None
         in_flight = 0
         sequence = itertools.count()
         effective_limit = self.max_workers if per_key_limit is None else min(self.max_workers, int(per_key_limit))
@@ -851,11 +917,15 @@ class SharedNestedScheduler:
             raise StopIteration
 
         def _fill() -> None:
-            nonlocal in_flight
+            nonlocal in_flight, source_error, source_exhausted
             while in_flight < local_window:
                 try:
                     item = _next_item()
                 except StopIteration:
+                    break
+                except Exception as exc:
+                    source_error = exc
+                    source_exhausted = True
                     break
                 self._submit(
                     _SharedTask(
@@ -883,6 +953,8 @@ class SharedNestedScheduler:
                 if generated is not None:
                     follow_up.extend(generated)
                 _fill()
+            if source_error is not None:
+                raise source_error
         finally:
             cancelled.set()
             self._unregister_completion(cast(queue.Queue[_Outcome[Any, Any]], completion))

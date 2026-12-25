@@ -46,6 +46,28 @@ def test_memory_child_cannot_silently_run_a_smaller_count(tmp_path: Path) -> Non
         run_memory_workload(fixture, "work", 100_000)
 
 
+def test_memory_child_rejects_proof_printed_before_nonzero_exit(tmp_path: Path) -> None:
+    fixture = tmp_path / "workload.py"
+    fixture.write_text(
+        """import json
+
+def work(count):
+    print(json.dumps({"count": count}), flush=True)
+    raise RuntimeError("failed after printing proof")
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(AssertionError, match="failed after printing proof"):
+        run_memory_workload(fixture, "work", 100_000)
+
+
+def test_memory_child_rejects_non_object_success_proof(tmp_path: Path) -> None:
+    fixture = tmp_path / "workload.py"
+    fixture.write_text('def work(count):\n    return [{"count": count}]\n', encoding="utf-8")
+    with pytest.raises(AssertionError):
+        run_memory_workload(fixture, "work", 100_000)
+
+
 def test_memory_supervisor_timeout_cleans_owned_disk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import subprocess
 

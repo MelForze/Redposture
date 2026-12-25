@@ -209,7 +209,8 @@ def test_health_unknown_enum_is_retained_as_numeric_value() -> None:
     response = grpc_health_pb2.HealthCheckResponse()
     response.status = 42
     assert grpc._parse_health_message(response.SerializeToString()) == "42"
-    assert grpc._parse_health_message(b"") is None
+    # A valid proto3 default enum serializes to an empty message.
+    assert grpc._parse_health_message(b"") == "UNKNOWN"
     assert grpc._parse_health_message(b"\xff") is None
 
 

@@ -84,8 +84,8 @@ def test_portable_partial_write_is_cleaned_without_overwriting_an_existing_file(
     real_fdopen = os.fdopen
 
     class FailedWrite:
-        def __init__(self, fd, mode):
-            self.file = real_fdopen(fd, mode)
+        def __init__(self, fd, mode, *, closefd=True):
+            self.file = real_fdopen(fd, mode, closefd=closefd)
 
         def __enter__(self):
             return self
@@ -101,6 +101,40 @@ def test_portable_partial_write_is_cleaned_without_overwriting_an_existing_file(
     monkeypatch.setattr(download_paths.os, "fdopen", FailedWrite)
     second = download(monkeypatch, tmp_path)
     assert not second.get("object_downloads") and "controlled disk full" in second["object_op_error"]
+    assert old_path.read_bytes() == b"existing"
+    assert list((tmp_path / "minio-downloads").rglob("*.pdf")) == [old_path.resolve()]
+
+
+@pytest.mark.parametrize("capability", [None, "O_NOFOLLOW", "open"], ids=["default", "portable-flag", "portable-dirfd"])
+def test_short_write_removes_incomplete_download_and_keeps_existing_file(monkeypatch, tmp_path, capability):
+    if capability is not None:
+        remove_capability(monkeypatch, capability)
+    original = download(monkeypatch, tmp_path, body=b"existing")
+    old_path = Path(original["object_downloads"][0]["path"])
+    real_fdopen = os.fdopen
+
+    class ShortWrite:
+        def __init__(self, fd, mode, *, closefd=True):
+            self.file = real_fdopen(fd, mode, closefd=closefd)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            self.file.close()
+
+        def write(self, body):
+            count = max(1, len(body) // 2)
+            self.file.write(body[:count])
+            self.file.flush()
+            return count
+
+    monkeypatch.setattr(download_paths.os, "fdopen", ShortWrite)
+    result = download(monkeypatch, tmp_path)
+
+    assert not result.get("object_downloads")
+    assert "write failed" in result["object_op_error"]
+    assert "incomplete download write" in result["object_op_error"]
     assert old_path.read_bytes() == b"existing"
     assert list((tmp_path / "minio-downloads").rglob("*.pdf")) == [old_path.resolve()]
 

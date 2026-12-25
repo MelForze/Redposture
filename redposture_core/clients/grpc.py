@@ -20,6 +20,7 @@ from typing import Any
 
 from google.protobuf import descriptor_pb2, descriptor_pool, json_format, message_factory
 from google.protobuf.message import DecodeError
+from google.protobuf.unknown_fields import UnknownFieldSet
 from h2.connection import H2Connection
 from h2.events import ConnectionTerminated, DataReceived, ResponseReceived, StreamEnded, StreamReset, TrailersReceived
 
@@ -262,11 +263,11 @@ def _grpc_reflection_symbol_payload(symbol: str) -> bytes:
 
 
 def _parse_health_message(message_bytes: bytes) -> str | None:
-    if not message_bytes:
-        return None
     try:
         response = grpc_health_pb2.HealthCheckResponse()
         response.ParseFromString(message_bytes)
+        if any(field.field_number == 1 and field.wire_type != 0 for field in UnknownFieldSet(response)):
+            return None
     except Exception:
         return None
     enum_desc = grpc_health_pb2.HealthCheckResponse.ServingStatus

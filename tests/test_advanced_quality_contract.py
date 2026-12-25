@@ -24,7 +24,8 @@ def test_minimum_dependency_profile_tracks_declared_project_floor() -> None:
     for name, version in _project_minima().items():
         assert f"'{name}=={version}'" in script
     assert '"${PYTHON_BIN}" -m pip check' in script
-    assert '"${PYTHON_BIN}" -m pytest -q' in script
+    assert '"${PYTHON_BIN}" "$ROOT_DIR/scripts/run_qa_with_timeout.py" 5400 --' in script
+    assert '"${PYTHON_BIN}" -u "$ROOT_DIR/scripts/run_dependency_tests.py"' in script
     assert '--upgrade-strategy eager "${ROOT_DIR}[dev,kafka-codecs]"' in script
 
 

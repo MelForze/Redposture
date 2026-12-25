@@ -66,6 +66,7 @@ class JSONScalarStream:
         self.string_parts: list[str] = []
         self._string_chars = 0
         self._key: DiskJSONKey | None = None
+        self._unexposed_keys: dict[int, DiskJSONKey] = {}
         self.string_path: JSONPath = ()
         self.hex_digits = ""
         self.high_surrogate: int | None = None
@@ -86,6 +87,12 @@ class JSONScalarStream:
             return (*frame.path, frame.key)
         return (*frame.path, frame.index)
 
+    def _expose_path(self, path: JSONPath) -> None:
+        """Record when a disk-backed object key has escaped through a callback."""
+        if self._unexposed_keys:
+            for part in path:
+                self._unexposed_keys.pop(id(part), None)
+
     def _complete_value(self) -> None:
         if not self.stack:
             self.root_state = "done"
@@ -95,6 +102,9 @@ class JSONScalarStream:
             if frame.state != "value":
                 raise ValueError("unexpected object value")
             frame.state = "comma_or_end"
+            unexposed = self._unexposed_keys.pop(id(frame.key), None)
+            if unexposed is not None:
+                unexposed.close()
             frame.key = None
         else:
             if frame.state not in {"value_or_end", "value_required"}:
@@ -110,6 +120,7 @@ class JSONScalarStream:
                 raise ValueError("JSON nesting limit")
             path = self._path()
             if self.on_container is not None:
+                self._expose_path(path)
                 self.on_container(path, "object" if char == "{" else "array")
             self.stack.append(
                 _Frame("object" if char == "{" else "array", path, "key_or_end" if char == "{" else "value_or_end")
@@ -157,6 +168,7 @@ class JSONScalarStream:
                         self._key = DiskJSONKey()
                     self._key.append_text(value)
                 else:
+                    self._expose_path(self.string_path)
                     self.on_string(self.string_path, value, False)
                 self.string_parts.clear()
                 self._string_chars = 0
@@ -168,11 +180,13 @@ class JSONScalarStream:
                 self._key.append_text("".join(self.string_parts))
                 self._key.finish()
                 frame.key = self._key
+                self._unexposed_keys[id(self._key)] = self._key
                 self._key = None
             else:
                 frame.key = "".join(self.string_parts)
             frame.state = "colon"
         else:
+            self._expose_path(self.string_path)
             self.on_string(self.string_path, "".join(self.string_parts), True)
             self._complete_value()
         self.string_mode = None
@@ -261,6 +275,7 @@ class JSONScalarStream:
 
     def _finish_number(self) -> None:
         if self.on_primitive is not None:
+            self._expose_path(self.number_path)
             self.on_primitive((self.number_path, json.loads("".join(self.number_chars))))
         self.number_state = None
         self.number_chars.clear()
@@ -269,6 +284,7 @@ class JSONScalarStream:
     def _close_container(self) -> None:
         frame = self.stack.pop()
         if self.on_container_end is not None:
+            self._expose_path(frame.path)
             self.on_container_end(frame.path, frame.kind)
         self._complete_value()
 
@@ -282,6 +298,7 @@ class JSONScalarStream:
             self.literal_index += 1
             if self.literal_index == len(self.literal):
                 if self.on_primitive is not None:
+                    self._expose_path(self.literal_path)
                     self.on_primitive((self.literal_path, {"true": True, "false": False, "null": None}[self.literal]))
                 self.literal = None
                 self._complete_value()
@@ -336,6 +353,8 @@ class JSONScalarStream:
                 raise ValueError("invalid JSON array delimiter")
 
     def feed(self, chunk: bytes) -> None:
+        if self.root_state == "failed":
+            raise ValueError("incomplete JSON response")
         try:
             text = self.decoder.decode(chunk)
             index, next_check = 0, 0
@@ -356,8 +375,8 @@ class JSONScalarStream:
                         continue
                 self._character(text[index])
                 index += 1
-        except BaseException:
-            self.close()
+        except BaseException as error:
+            self._abort(error)
             raise
 
     def close(self) -> None:
@@ -365,16 +384,43 @@ class JSONScalarStream:
         if self._key is not None:
             self._key.close()
             self._key = None
+        for key in self._unexposed_keys.values():
+            key.close()
+        self._unexposed_keys.clear()
+        for frame in self.stack:
+            frame.key = None
         self.string_parts.clear()
         self._string_chars = 0
 
+    def _abort(self, error: BaseException) -> None:
+        self.root_state = "failed"
+        try:
+            self.close()
+        except OSError as cleanup_error:
+            error.add_note(f"unfinished JSON key cleanup failed: {cleanup_error}")
+        finally:
+            self.decoder.reset()
+            # Tracebacks can retain a frame even after it leaves the stack.
+            # Drop its references without closing keys handed to callbacks.
+            for frame in self.stack:
+                frame.key = None
+                frame.path = ()
+            self.stack.clear()
+            self.string_path = self.literal_path = self.number_path = ()
+            self.number_state = None
+            self.number_chars.clear()
+
     def finish(self) -> None:
-        for char in self.decoder.decode(b"", final=True):
-            self._character(char)
-        if self.number_state in {"zero", "int", "frac", "exp_int"} and not self.stack:
-            self._finish_number()
-        if self.root_state != "done" or self.stack or self.string_mode is not None or self.literal is not None:
-            raise ValueError("incomplete JSON response")
+        try:
+            for char in self.decoder.decode(b"", final=True):
+                self._character(char)
+            if self.number_state in {"zero", "int", "frac", "exp_int"} and not self.stack:
+                self._finish_number()
+            if self.root_state != "done" or self.stack or self.string_mode is not None or self.literal is not None:
+                raise ValueError("incomplete JSON response")
+        except BaseException as error:
+            self._abort(error)
+            raise
 
 
 class SingleStringFieldStream:
@@ -490,16 +536,32 @@ class SingleStringFieldStream:
             raise ValueError("trailing JSON data")
 
     def feed(self, chunk: bytes) -> None:
-        for char in self.decoder.decode(chunk):
-            self._character(char)
-        # Downstream readers own lexical completion (a quote, PEM footer,
-        # XML close tag). Do not strand a completed finding in this decoder's
-        # small buffer until an unrelated next response chunk arrives.
-        self._flush()
+        if self.state == "failed":
+            raise ValueError("incomplete JSON response")
+        try:
+            for char in self.decoder.decode(chunk):
+                self._character(char)
+            # Downstream readers own lexical completion (a quote, PEM footer,
+            # XML close tag). Flush promptly after each successful feed.
+            self._flush()
+        except BaseException:
+            self._abort()
+            raise
+
+    def _abort(self) -> None:
+        self.decoder.reset()
+        self.text.clear()
+        self.hex_digits = ""
+        self.high_surrogate = None
+        self.state = "failed"
 
     def finish(self) -> None:
-        for char in self.decoder.decode(b"", final=True):
-            self._character(char)
-        if self.state != "done":
-            raise ValueError("incomplete JSON response")
-        self._flush()
+        try:
+            for char in self.decoder.decode(b"", final=True):
+                self._character(char)
+            if self.state != "done":
+                raise ValueError("incomplete JSON response")
+            self._flush()
+        except BaseException:
+            self._abort()
+            raise

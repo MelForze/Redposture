@@ -16,6 +16,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+from tempfile import TemporaryFile
 from typing import Any, cast
 
 from ..detection_io import DetectCall as _DetectCall
@@ -739,15 +740,21 @@ def _identify_non_kafka_prelude(raw: bytes) -> str | None:
     return None
 
 
-def _recv_kafka_frame(sock: socket.socket, *, budget: KafkaDiscoveryReadBudget | None = None) -> bytes:
+def _recv_kafka_frame(
+    sock: socket.socket,
+    *,
+    budget: KafkaDiscoveryReadBudget | None = None,
+    confirmed_kafka: bool = False,
+) -> bytes:
+    steps = _recv_kafka_frame_detect_steps(sock, budget=budget, confirmed_kafka=confirmed_kafka)
     if budget is None or budget.deadline is None:
-        return _run_detect_sync(_recv_kafka_frame_detect_steps(sock, budget=budget))
+        return _run_detect_sync(steps)
     budget.check_time()
     previous_timeout = sock.gettimeout()
     remaining_time = max(0.001, budget.deadline - time.monotonic())
     sock.settimeout(min(previous_timeout, remaining_time) if previous_timeout is not None else remaining_time)
     try:
-        return _run_detect_sync(_recv_kafka_frame_detect_steps(sock, budget=budget))
+        return _run_detect_sync(steps)
     except TimeoutError as exc:
         if time.monotonic() >= budget.deadline:
             raise KafkaDiscoveryBudgetExceeded("discover_time") from exc
@@ -756,15 +763,21 @@ def _recv_kafka_frame(sock: socket.socket, *, budget: KafkaDiscoveryReadBudget |
         sock.settimeout(previous_timeout)
 
 
-def _recv_kafka_frame_detect_steps(sock: socket.socket, *, budget: KafkaDiscoveryReadBudget | None = None):
+def _recv_kafka_frame_detect_steps(
+    sock: socket.socket,
+    *,
+    budget: KafkaDiscoveryReadBudget | None = None,
+    confirmed_kafka: bool = False,
+):
     if budget is not None:
         budget.begin_frame()
         budget.check_time()
         budget.take(4)
     raw_size = yield _DetectCall(_recv_exact, (sock, 4), {})
-    if _is_tls_record_prelude(raw_size):
+    inspect_prelude = budget is None or not confirmed_kafka
+    if inspect_prelude and _is_tls_record_prelude(raw_size):
         raise _TlsProbeError(f"plaintext read returned TLS record prelude: {raw_size!r}")
-    non_kafka_kind = _identify_non_kafka_prelude(raw_size)
+    non_kafka_kind = _identify_non_kafka_prelude(raw_size) if inspect_prelude else None
     if non_kafka_kind is not None:
         peek = b""
         previous_timeout = yield _DetectCall(sock.gettimeout, (), {})
@@ -797,15 +810,23 @@ def _recv_kafka_frame_detect_steps(sock: socket.socket, *, budget: KafkaDiscover
 
 
 def _recv_spooled_frame(sock: socket.socket, size: int, budget: KafkaDiscoveryReadBudget) -> SpoolBytes:
-    frame = SpoolBytes()
-    remaining = size
-    while remaining:
-        budget.check_time()
-        chunk = sock.recv(min(65536, remaining))
-        if not chunk:
-            raise ConnectionError("unexpected EOF while receiving Kafka frame")
-        frame.write(chunk)
-        remaining -= len(chunk)
+    spool_file = TemporaryFile()
+    try:
+        frame = SpoolBytes(spool_file)
+        remaining = size
+        while remaining:
+            budget.check_time()
+            chunk = sock.recv(min(65536, remaining))
+            if not chunk:
+                raise ConnectionError("unexpected EOF while receiving Kafka frame")
+            frame.write(chunk)
+            remaining -= len(chunk)
+    except BaseException as error:
+        try:
+            spool_file.close()
+        except BaseException as cleanup_error:
+            error.add_note(f"failed to close incomplete Kafka frame spool: {cleanup_error}")
+        raise
     return frame
 
 
@@ -843,6 +864,7 @@ def _send_kafka_request(
     client_id: str,
     body: bytes = b"",
     budget: KafkaDiscoveryReadBudget | None = None,
+    confirmed_kafka: bool = False,
 ) -> bytes:
     if budget is not None:
         budget.check_time()
@@ -860,6 +882,7 @@ def _send_kafka_request(
                 client_id=client_id,
                 body=body,
                 budget=budget,
+                confirmed_kafka=confirmed_kafka,
             )
         )
     except TimeoutError as exc:
@@ -880,10 +903,14 @@ def _send_kafka_request_detect_steps(
     client_id: str,
     body: bytes = b"",
     budget: KafkaDiscoveryReadBudget | None = None,
+    confirmed_kafka: bool = False,
 ):
     frame = _build_request_header(api_key, api_version, correlation_id, client_id) + body
     yield _DetectCall(sock.sendall, (struct.pack(">i", len(frame)) + frame,), {})
-    return (yield _DetectCall(_recv_kafka_frame, (sock,), {"budget": budget} if budget is not None else {}))
+    read_kwargs: dict[str, Any] = {"budget": budget} if budget is not None else {}
+    if confirmed_kafka:
+        read_kwargs["confirmed_kafka"] = True
+    return (yield _DetectCall(_recv_kafka_frame, (sock,), read_kwargs))
 
 
 class _KafkaReader:
@@ -1796,6 +1823,7 @@ def _read_partition_messages_on_leader(
     """
     if deadline is not None and time.monotonic() >= deadline:
         return [], correlation, "discover_time"
+    read_options: dict[str, Any] = {"budget": budget} if budget is not None else {}
     try:
         list_offsets_payload = _send_kafka_request(
             leader_sock,
@@ -1804,7 +1832,7 @@ def _read_partition_messages_on_leader(
             correlation_id=correlation,
             client_id=KAFKA_CLIENT_ID,
             body=_build_list_offsets_request_body(topic, partition, time_value=-2),
-            **({"budget": budget} if budget is not None else {}),
+            **read_options,
         )
     except KafkaDiscoveryBudgetExceeded as exc:
         return [], correlation + 1, str(exc)
@@ -1817,6 +1845,10 @@ def _read_partition_messages_on_leader(
     if deadline is not None and time.monotonic() >= deadline:
         return [], correlation, "discover_time"
 
+    # ListOffsets has returned a correlated Kafka response on this socket.
+    # Large discovery Fetch lengths can now be read without prelude sniffing.
+    if budget is not None:
+        read_options["confirmed_kafka"] = True
     items: list[Any] = SpoolingValues() if budget is not None else []
     next_offset = earliest_offset
     snapshot_end: int | None = None
@@ -1837,7 +1869,7 @@ def _read_partition_messages_on_leader(
                     max_bytes=(KAFKA_DISCOVERY_FETCH_MAX_BYTES if budget is not None else KAFKA_FETCH_MAX_BYTES),
                     api_version=fetch_api_version,
                 ),
-                **({"budget": budget} if budget is not None else {}),
+                **read_options,
             )
         except KafkaDiscoveryBudgetExceeded as exc:
             return items, correlation + 1, str(exc)

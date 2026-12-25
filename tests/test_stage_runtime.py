@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+from collections.abc import Iterable
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1192,10 +1193,10 @@ def test_line_output_sink_emit_stream_file_streams_in_bounded_batches(tmp_path) 
     batches: list[int] = []
 
     class _Sink(LineOutputSink):
-        def emit_many(self, lines):
+        def emit_many_ack(self, lines: Iterable[str]) -> bool:
             lines = [line for line in lines if line]
             batches.append(len(lines))
-            emitted.extend(lines)
+            return super().emit_many_ack(lines)
 
     sink = _Sink(None, emitted.append)
     count = sink.emit_stream_file(str(src), batch=2)

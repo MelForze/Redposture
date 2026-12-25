@@ -42,5 +42,6 @@ fi
 
 cd "${ROOT_DIR}"
 "${PYTHON_BIN}" -m pip check
-"${PYTHON_BIN}" -m pytest -q
+"${PYTHON_BIN}" "$ROOT_DIR/scripts/run_qa_with_timeout.py" 5400 -- \
+  "${PYTHON_BIN}" -u "$ROOT_DIR/scripts/run_dependency_tests.py"
 "${VENV_DIR}/bin/redposture" --version

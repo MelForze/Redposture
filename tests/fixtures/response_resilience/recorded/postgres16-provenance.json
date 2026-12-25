@@ -1,0 +1,21 @@
+[
+  {
+    "file": "postgres16-version.pg",
+    "sha256": "a1b9ff2fda544e99bfc7792de066be82abc7d83aea0c7684b903417d1f79b4ca",
+    "kind": "fresh-owned-product-response",
+    "captured_utc": "2026-12-25T18:57:20.645711+00:00",
+    "image": "postgres:16-alpine",
+    "image_id": "sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d",
+    "architecture": "arm64",
+    "sanitization": "none; only metadata, no credentials or session keys",
+    "request": "SHOW server_version",
+    "version": "16.16",
+    "frame_kinds": [
+      "T",
+      "D",
+      "C",
+      "Z"
+    ],
+    "session_keys_saved": false
+  }
+]

@@ -69,6 +69,11 @@ fi
   echo "| Check | Exit | Seconds | Log |"
   echo "| --- | ---: | ---: | --- |"
 } > "$REPORT"
+report_rc=$?
+if [[ "$report_rc" -ne 0 ]]; then
+  printf '[error] could not write pre-push report header: %s\n' "$REPORT" >&2
+  exit 2
+fi
 git status --short > "$OUT_DIR/git-status.txt"
 
 show_progress() {
@@ -105,7 +110,14 @@ run_step() {
     result=2
   fi
   elapsed=$(( $(date +%s) - started ))
-  printf '| %s | %s | %s | [%s.log](%s.log) |\n' "$name" "$result" "$elapsed" "$name" "$name" >> "$REPORT"
+  if ! printf '| %s | %s | %s | [%s.log](%s.log) |\n' "$name" "$result" "$elapsed" "$name" "$name" >> "$REPORT"; then
+    printf '[error] could not append %s result to report: %s\n' "$name" "$REPORT" >&2
+    if [[ "$result" -ne 0 ]]; then
+      printf '[failed] %s (exit %s, %ss). Report append also failed.\n' "$name" "$result" "$elapsed" >&2
+      return "$result"
+    fi
+    return 2
+  fi
   if [[ "$result" -ne 0 ]]; then
     printf '[failed] %s (exit %s, %ss). Last 20 log lines:\n' "$name" "$result" "$elapsed" >&2
     tail -n 20 "$OUT_DIR/$name.log" >&2
@@ -128,5 +140,16 @@ if [[ "$PARALLEL_TESTS" -eq 1 ]]; then
   export REDPOSTURE_CI_PARALLEL_LOG_DIR="$OUT_DIR/parallel-tests"
 fi
 run_step ci-matrix "${matrix[@]}" || exit $?
-printf '\nAll requested checks passed. No commit, tag, or push was created.\n' >> "$REPORT"
+if grep -Fq '[!] skipped missing Python interpreters:' "$OUT_DIR/ci-matrix.log"; then
+  if ! printf '\n- CI matrix completeness: partial; missing Python interpreters were skipped by --allow-missing.\n' >> "$REPORT" ||
+     ! printf '\nAll available checks passed; the CI matrix was partial because Python interpreters were skipped. No commit, tag, or push was created.\n' >> "$REPORT"; then
+    printf '[error] could not write final pre-push report: %s\n' "$REPORT" >&2
+    exit 2
+  fi
+else
+  if ! printf '\nAll requested checks passed. No commit, tag, or push was created.\n' >> "$REPORT"; then
+    printf '[error] could not write final pre-push report: %s\n' "$REPORT" >&2
+    exit 2
+  fi
+fi
 printf 'Report: %s\n' "$REPORT"

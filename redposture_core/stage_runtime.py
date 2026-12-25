@@ -423,6 +423,7 @@ class LineOutputSink:
         self._handle: Any = None
         self._lock = threading.Lock()
         self._closed = False
+        self._failed_rollback: tuple[int | None, str] | None = None
 
     def _prepare_unlocked(self) -> None:
         if not self.output_path or self._handle is not None:
@@ -466,12 +467,18 @@ class LineOutputSink:
         with self._lock:
             if self._closed:
                 return False
+            self._ensure_output_available()
             if self.output_path:
                 self._prepare_unlocked()
-                for line in console_lines:
-                    line = normalize_report_line_for_storage(line)
-                    self._handle.write(line + "\n")
-                self._handle.flush()
+                checkpoint = self._output_checkpoint()
+                try:
+                    for line in console_lines:
+                        line = normalize_report_line_for_storage(line)
+                        self._handle.write(line + "\n")
+                    self._handle.flush()
+                except BaseException as exc:
+                    self._rollback_after_failure(checkpoint, exc)
+                    raise
             # Emit to console inside the lock too: without it a second thread's
             # `print()` can splice its output into the first thread's partial
             # write on POSIX (write(2) is atomic per-syscall but Python's
@@ -487,20 +494,40 @@ class LineOutputSink:
         with self._lock:
             if self._closed:
                 return
+            self._ensure_output_available()
             if self.output_path:
                 self._prepare_unlocked()
-            for chunk in chunks:
-                if not chunk:
-                    continue
+            checkpoint = self._output_checkpoint()
+            disk_committed = False
+            stdout_started = False
+            stdout_terminated = False
+            try:
+                for chunk in chunks:
+                    if not chunk:
+                        continue
+                    if self._handle is not None:
+                        self._handle.write(chunk)
+                    stdout_started = True
+                    sys.stdout.write(chunk)
                 if self._handle is not None:
-                    self._handle.write(chunk)
-                sys.stdout.write(chunk)
-            if self._handle is not None:
-                self._handle.write("\n")
-                self._handle.flush()
-            sys.stdout.write("\n")
-            sys.stdout.flush()
-            self.output_written = True
+                    self._handle.write("\n")
+                    self._handle.flush()
+                    disk_committed = True
+                stdout_started = True
+                sys.stdout.write("\n")
+                stdout_terminated = True
+                sys.stdout.flush()
+                self.output_written = True
+            except BaseException as exc:
+                if not disk_committed:
+                    self._rollback_after_failure(checkpoint, exc)
+                if stdout_started and not stdout_terminated:
+                    try:
+                        sys.stdout.write("\n")
+                        sys.stdout.flush()
+                    except BaseException:
+                        pass
+                raise
 
     @observe_phase("write")
     def emit_discovery_value(
@@ -546,8 +573,11 @@ class LineOutputSink:
         with self._lock:
             if self._closed:
                 return False
+            self._ensure_output_available()
             if self.output_path:
                 self._prepare_unlocked()
+            checkpoint = self._output_checkpoint()
+            chunks = self._guard_stream_chunks(chunks, checkpoint)
             with suspend_active_progress_for_output(sys.stdout):
                 for index, chunk in enumerate(chunks):
                     if not chunk:
@@ -584,14 +614,20 @@ class LineOutputSink:
             self.output_written = True
             return True
 
-    @observe_phase("write")
     def emit_text_chunks(self, chunks: Iterable[str]) -> None:
         """Tee one long plain TXT row while retaining only a bounded fragment."""
+        self._write_text_chunks(chunks)
+
+    @observe_phase("write")
+    def _write_text_chunks(self, chunks: Iterable[str]) -> bool:
         with self._lock:
             if self._closed:
-                return
+                return False
+            self._ensure_output_available()
             if self.output_path:
                 self._prepare_unlocked()
+            checkpoint = self._output_checkpoint()
+            chunks = self._guard_stream_chunks(chunks, checkpoint)
             with suspend_active_progress_for_output(sys.stdout):
                 continuation_color = "white"
                 for index, raw in enumerate(chunks):
@@ -644,6 +680,66 @@ class LineOutputSink:
                 sys.stdout.write("\n")
                 sys.stdout.flush()
             self.output_written = True
+            return True
+
+    def _output_checkpoint(self) -> int | None:
+        if self._handle is None:
+            return None
+        try:
+            return self._handle.tell()
+        except (AttributeError, OSError):
+            return None
+
+    def _rollback_output(self, checkpoint: int | None) -> None:
+        if self._handle is None or checkpoint is None:
+            raise OSError("report checkpoint unavailable for rollback")
+        self._handle.seek(checkpoint)
+        self._handle.truncate(checkpoint)
+        self._handle.seek(checkpoint)
+        self._handle.flush()
+
+    def _rollback_after_failure(self, checkpoint: int | None, original: BaseException) -> None:
+        if self._handle is None:
+            return
+        try:
+            self._rollback_output(checkpoint)
+        except BaseException as error:
+            detail = f"{type(error).__name__}: {error}"
+            self._failed_rollback = (checkpoint, detail)
+            original.add_note(f"report rollback failed ({detail}). Writes require restoring the checkpoint first.")
+
+    def _ensure_output_available(self) -> None:
+        if self._failed_rollback is None:
+            return
+        checkpoint, detail = self._failed_rollback
+        try:
+            self._rollback_output(checkpoint)
+        except (OSError, ValueError, AttributeError) as error:
+            raise OSError(f"report output is unavailable after a failed rollback ({detail})") from error
+        self._failed_rollback = None
+
+    def _guard_stream_chunks(self, chunks: Iterable[str], checkpoint: int | None) -> Iterator[str]:
+        iterator = iter(chunks)
+        started = False
+        while True:
+            try:
+                chunk = next(iterator)
+            except StopIteration:
+                return
+            except BaseException as exc:
+                if started:
+                    self._rollback_after_failure(checkpoint, exc)
+                    try:
+                        sys.stdout.write("\n")
+                        sys.stdout.flush()
+                    except BaseException:
+                        pass
+                raise
+            # Keep the yield outside the exception handler: a consumer-side
+            # write error may finalize this generator later, after the lock is
+            # released and a subsequent record has already been committed.
+            started = started or bool(chunk)
+            yield chunk
 
     def emit_stream_file(self, path: str, *, batch: int = 1000) -> int:
         """Stream a file of pre-formatted lines to the sink without materialising it.
@@ -653,6 +749,9 @@ class LineOutputSink:
         batches, so memory stays bounded regardless of the listing size. Returns the
         number of lines emitted.
         """
+        with self._lock:
+            if self._closed:
+                return 0
         emitted = 0
         try:
             handle = open(path, encoding="utf-8")
@@ -664,7 +763,8 @@ class LineOutputSink:
             while raw := handle.readline(65_536):
                 if len(raw) == 65_536 and not raw.endswith("\n"):
                     if buffer:
-                        self.emit_many(buffer)
+                        if not self.emit_many_ack(buffer):
+                            return emitted
                         emitted += len(buffer)
                         buffer = []
                         buffer_chars = 0
@@ -676,7 +776,8 @@ class LineOutputSink:
                             if following.endswith("\n"):
                                 break
 
-                    self.emit_text_chunks(fragments(raw))
+                    if not self._write_text_chunks(fragments(raw)):
+                        return emitted
                     emitted += 1
                     continue
                 line = raw.rstrip("\n")
@@ -685,12 +786,12 @@ class LineOutputSink:
                 buffer.append(line)
                 buffer_chars += len(line)
                 if len(buffer) >= max(1, batch) or buffer_chars >= 1024 * 1024:
-                    self.emit_many(buffer)
+                    if not self.emit_many_ack(buffer):
+                        return emitted
                     emitted += len(buffer)
                     buffer = []
                     buffer_chars = 0
-            if buffer:
-                self.emit_many(buffer)
+            if buffer and self.emit_many_ack(buffer):
                 emitted += len(buffer)
         finally:
             handle.close()
@@ -2684,6 +2785,7 @@ class AuditCommandRunner:
 
         self._live_emit = _emit_live if plan.output_format == "txt" else None
         completed = False
+        primary_error: BaseException | None = None
         try:
             report_emit = None
             if bool(getattr(self.args, "debug", False)):
@@ -2693,6 +2795,9 @@ class AuditCommandRunner:
                 result = self._run_prepared_plan(plan, sink)
             completed = True
             return result
+        except BaseException as exc:
+            primary_error = exc
+            raise
         finally:
             self._audit_cancelled.set()
             live_cancelled.set()
@@ -2704,7 +2809,12 @@ class AuditCommandRunner:
             if self._nested_scheduler is not None:
                 if completed:
                     self._nested_scheduler.close()
-            sink.close()
+            try:
+                sink.close()
+            except BaseException as close_error:
+                if primary_error is None:
+                    raise
+                primary_error.add_note(f"report sink close failed: {close_error!r}")
             if self.console is not None and bool(getattr(self.args, "debug", False)):
                 tls_stats = tls_context_cache_stats()
                 debug_method = getattr(self.console, "debug", None)
@@ -3412,10 +3522,29 @@ class AuditCommandRunner:
                     _finalize_record(record)
             raise
         finally:
+            active_error = sys.exc_info()[1]
+            cleanup_errors: list[tuple[str, BaseException]] = []
             close_outcomes = getattr(outcomes, "close", None)
             if callable(close_outcomes):
-                close_outcomes()
-            progress.close()
+                try:
+                    close_outcomes()
+                except BaseException as exc:  # noqa: BLE001 - attempt every independent cleanup
+                    cleanup_errors.append(("outcome iterator close", exc))
+            try:
+                progress.close()
+            except BaseException as exc:  # noqa: BLE001 - preserve the pipeline error and outcome cleanup
+                cleanup_errors.append(("progress close", exc))
+
+            if active_error is not None:
+                for label, error in cleanup_errors:
+                    active_error.add_note(f"{label} failed during pipeline cleanup: {type(error).__name__}: {error}")
+            elif cleanup_errors:
+                _label, primary_cleanup_error = cleanup_errors[0]
+                for label, error in cleanup_errors[1:]:
+                    primary_cleanup_error.add_note(
+                        f"{label} also failed during pipeline cleanup: {type(error).__name__}: {error}"
+                    )
+                raise primary_cleanup_error
         if debug_emit is not None:
             debug_emit(
                 format_pass_marker(

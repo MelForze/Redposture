@@ -584,6 +584,8 @@ def _pg_parse_data_row(payload: bytes) -> list[str | None]:
             raise ValueError("invalid DataRow value length")
         row.append(payload[idx : idx + size].decode("utf-8", errors="replace"))
         idx += size
+    if idx != len(payload):
+        raise ValueError("unexpected bytes after DataRow values")
     return row
 
 

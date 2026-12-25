@@ -8,6 +8,7 @@ import re
 import stat
 from contextlib import ExitStack
 from pathlib import Path
+from typing import BinaryIO
 
 
 def identity_component(value: str) -> str:
@@ -22,11 +23,24 @@ def write_unique_file(destination: str, body: bytes) -> str:
     for suffix in range(1, 1000000):
         candidate = path if suffix == 1 else path.with_name(f"{path.name}-{suffix}")
         try:
-            with candidate.open("xb") as handle:
-                handle.write(body)
-            return str(candidate)
+            handle = candidate.open("xb")
         except FileExistsError:
             continue
+        created: os.stat_result | None = None
+        try:
+            with handle:
+                created = os.fstat(handle.fileno())
+                _write_object_body(handle, body)
+        except BaseException:
+            if created is not None:
+                try:
+                    existing = candidate.lstat()
+                    if (existing.st_dev, existing.st_ino) == (created.st_dev, created.st_ino):
+                        candidate.unlink()
+                except OSError:
+                    pass
+            raise
+        return str(candidate)
     raise OSError("download destination suffix limit exceeded")
 
 
@@ -95,6 +109,12 @@ def _portable_object_parent(base: Path, components: list[str]) -> Path:
     return current
 
 
+def _write_object_body(handle: BinaryIO, body: bytes) -> None:
+    written = handle.write(body)
+    if written != len(body):
+        raise OSError(f"incomplete download write ({written} of {len(body)} bytes)")
+
+
 def _write_object_download_portable(endpoint: str, bucket: str, key: str, body: bytes) -> str:
     """Keep exclusive creation on platforms without directory handles.
 
@@ -140,18 +160,23 @@ def _write_object_download_portable(endpoint: str, bucket: str, key: str, body: 
             )
         except FileExistsError:
             continue
-        created = os.fstat(descriptor)
+        created: os.stat_result | None = None
         try:
-            with os.fdopen(descriptor, "wb") as handle:
-                _portable_object_parent(base, actual)
-                handle.write(body)
+            with ExitStack() as owner:
+                # Retain descriptor ownership even if the file wrapper fails.
+                owner.callback(os.close, descriptor)
+                created = os.fstat(descriptor)
+                with os.fdopen(descriptor, "wb", closefd=False) as handle:
+                    _portable_object_parent(base, actual)
+                    _write_object_body(handle, body)
         except BaseException:
-            try:
-                existing = candidate.lstat()
-                if (existing.st_dev, existing.st_ino) == (created.st_dev, created.st_ino):
-                    candidate.unlink()
-            except OSError:
-                pass
+            if created is not None:
+                try:
+                    existing = candidate.lstat()
+                    if (existing.st_dev, existing.st_ino) == (created.st_dev, created.st_ino):
+                        candidate.unlink()
+                except OSError:
+                    pass
             raise
         return str(Path(*actual, selected))
     raise OSError("download destination suffix limit exceeded")
@@ -206,17 +231,21 @@ def write_object_download(endpoint: str, bucket: str, key: str, body: bytes) -> 
                 )
             except FileExistsError:
                 continue
-            created = os.fstat(descriptor)
+            created: os.stat_result | None = None
             try:
-                with os.fdopen(descriptor, "wb") as handle:
-                    handle.write(body)
+                with ExitStack() as owner:
+                    owner.callback(os.close, descriptor)
+                    created = os.fstat(descriptor)
+                    with os.fdopen(descriptor, "wb", closefd=False) as handle:
+                        _write_object_body(handle, body)
             except BaseException:
-                try:
-                    existing = os.stat(selected, dir_fd=current, follow_symlinks=False)
-                    if (existing.st_dev, existing.st_ino) == (created.st_dev, created.st_ino):
-                        os.unlink(selected, dir_fd=current)
-                except OSError:
-                    pass
+                if created is not None:
+                    try:
+                        existing = os.stat(selected, dir_fd=current, follow_symlinks=False)
+                        if (existing.st_dev, existing.st_ino) == (created.st_dev, created.st_ino):
+                            os.unlink(selected, dir_fd=current)
+                    except OSError:
+                        pass
                 raise
             return str(Path(*actual, selected))
     raise OSError("download destination suffix limit exceeded")

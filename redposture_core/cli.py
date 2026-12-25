@@ -26,6 +26,8 @@ from .module_registry import (
 )
 from .network_proxy import RuntimeNetworkConfig, parse_proxy_config, proxy_socket_context
 from .progress import CommandProgressOwner
+from .targeting import collect_target_input_files
+from .targeting import paths_refer_to_same_file as _paths_refer_to_same_file
 
 
 class _TerminationRequested(BaseException):
@@ -148,17 +150,6 @@ def _run_command(args: Any, logger: AttemptLogger) -> int:
     return 2
 
 
-def _paths_refer_to_same_file(first: str, second: str) -> bool:
-    first_path = os.path.normcase(os.path.realpath(os.path.abspath(os.path.expanduser(first))))
-    second_path = os.path.normcase(os.path.realpath(os.path.abspath(os.path.expanduser(second))))
-    if first_path == second_path:
-        return True
-    try:
-        return os.path.samefile(first_path, second_path)
-    except (FileNotFoundError, OSError):
-        return False
-
-
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     log_path = str(getattr(args, "log", "") or "").strip()
@@ -166,6 +157,21 @@ def main(argv: list[str] | None = None) -> int:
     if log_path and output_path and _paths_refer_to_same_file(output_path, log_path):
         print("[error] --output/--save and --log must refer to different files", file=sys.stderr)
         return 2
+    destinations = [output_path, log_path, str(getattr(args, "checkpoint", "") or "").strip()]
+    if any(destinations):
+        try:
+            target_files = collect_target_input_files(getattr(args, "targets", None))
+        except (OSError, ValueError) as exc:
+            print(f"[error] failed to read target inputs: {exc}", file=sys.stderr)
+            return 2
+        if any(
+            _paths_refer_to_same_file(destination, source)
+            for destination in destinations
+            if destination
+            for source in target_files
+        ):
+            print("[error] output, log and checkpoint must not overwrite a target input file", file=sys.stderr)
+            return 2
 
     set_console_no_color(bool(getattr(args, "no_color", False)))
     logger = AttemptLogger()
@@ -188,10 +194,7 @@ def main(argv: list[str] | None = None) -> int:
 
     def _teardown_tee(exc_type=None, exc=None, tb=None):
         if tee_ctx is not None:
-            try:
-                tee_ctx.__exit__(exc_type, exc, tb)
-            except Exception:
-                pass
+            tee_ctx.__exit__(exc_type, exc, tb)
 
     try:
         proxy_cfg = None
@@ -216,7 +219,24 @@ def main(argv: list[str] | None = None) -> int:
             print("[!] terminated by signal (SIGTERM)", file=sys.stderr)
             return 143
     finally:
-        progress_owner.close()
-        set_console_no_color(False)
-        logger.close()
-        _teardown_tee()
+        active_error = sys.exc_info()[1]
+        cleanup_errors: list[tuple[str, BaseException]] = []
+        for label, cleanup in (
+            ("progress", progress_owner.close),
+            ("console color state", lambda: set_console_no_color(False)),
+            ("logger", logger.close),
+            ("console log", _teardown_tee),
+        ):
+            try:
+                cleanup()
+            except BaseException as exc:  # noqa: BLE001 - attempt every independent command cleanup
+                cleanup_errors.append((label, exc))
+        if active_error is not None:
+            for label, cleanup_error in cleanup_errors:
+                active_error.add_note(f"{label} failed during CLI cleanup: {cleanup_error!r}")
+        elif cleanup_errors:
+            label, cleanup_error = cleanup_errors[0]
+            cleanup_error.add_note(f"{label} failed during CLI cleanup")
+            for other_label, other_error in cleanup_errors[1:]:
+                cleanup_error.add_note(f"{other_label} also failed during CLI cleanup: {other_error!r}")
+            raise cleanup_error

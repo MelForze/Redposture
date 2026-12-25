@@ -5,6 +5,24 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+_AUDIT_RECORD_FIELDS = frozenset(
+    {
+        "host",
+        "port",
+        "service",
+        "status",
+        "auth_required",
+        "module",
+        "target",
+        "transport",
+        "stages",
+        "credential_attempts",
+        "credentials",
+        "capabilities",
+        "render_events",
+    }
+)
+
 
 @dataclass(frozen=True)
 class TargetSpec:
@@ -36,7 +54,7 @@ class TargetSpec:
         return cls(
             raw=str(payload.get("raw") or payload.get("host") or ""),
             host=str(payload.get("host") or payload.get("raw") or ""),
-            port=_optional_int(payload.get("port")),
+            port=_optional_port(payload.get("port")),
             scheme=_optional_str(payload.get("scheme")),
             path=str(payload.get("path") or ""),
             query=str(payload.get("query") or ""),
@@ -65,12 +83,27 @@ class StageTrace:
 
     @classmethod
     def from_mapping(cls, payload: dict[str, Any]) -> StageTrace:
+        error = _optional_str(payload.get("error"))
+        diagnostics: list[str] = []
+        numbers: dict[str, int] = {}
+        for field_name, default in (("attempt", 1), ("duration_ms", 0)):
+            raw = payload.get(field_name)
+            value = _exact_int(raw)
+            if value is None or value < default:
+                if raw is not None:
+                    diagnostics.append(
+                        f"stage_trace.{field_name}: expected an integer >= {default}, received {type(raw).__name__}"
+                    )
+                value = default
+            numbers[field_name] = value
+        if diagnostics:
+            error = " | ".join([error, *diagnostics] if error else diagnostics)
         return cls(
             stage_name=str(payload.get("stage_name") or payload.get("stage") or "unknown"),
-            attempt=int(payload.get("attempt") or 1),
-            duration_ms=int(payload.get("duration_ms") or 0),
+            attempt=numbers["attempt"],
+            duration_ms=numbers["duration_ms"],
             result=str(payload.get("result") or "ok"),
-            error=_optional_str(payload.get("error")),
+            error=error,
         )
 
 
@@ -129,6 +162,24 @@ class CredentialAttempt:
 class CapabilitySet:
     values: dict[str, bool | None] = field(default_factory=dict)
     error: str | None = None
+
+    def __post_init__(self) -> None:
+        invalid = {
+            name: f"capabilities.{name}: unsupported boolean value type={type(value).__name__}; expected bool or null"
+            for name, value in self.values.items()
+            if value is not None and not isinstance(value, bool)
+        }
+        if invalid:
+            object.__setattr__(self, "values", self.values | dict.fromkeys(invalid))
+            errors = ([self.error] if self.error else []) + list(invalid.values())
+            object.__setattr__(self, "error", "; ".join(errors))
+
+    @classmethod
+    def from_mapping(cls, payload: dict[str, Any]) -> CapabilitySet:
+        return cls(
+            values={name: value for name, value in payload.items() if name != "error"},
+            error=_optional_str(payload.get("error")),
+        )
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = dict(self.values)
@@ -203,7 +254,7 @@ class AuditRecord:
         """
 
         stages_raw = payload.get("stages")
-        credentials_raw = payload.get("credential_attempts") or payload.get("credentials")
+        credentials_raw = payload.get("credential_attempts", payload.get("credentials"))
         capabilities_raw = payload.get("capabilities")
         render_events_raw = payload.get("render_events")
         target_raw = payload.get("target")
@@ -215,22 +266,7 @@ class AuditRecord:
         else:
             target = str(target_raw)
 
-        known_fields = {
-            "host",
-            "port",
-            "service",
-            "status",
-            "auth_required",
-            "module",
-            "target",
-            "transport",
-            "stages",
-            "credential_attempts",
-            "credentials",
-            "capabilities",
-            "render_events",
-        }
-        extra = {key: value for key, value in payload.items() if key not in known_fields}
+        extra = {key: value for key, value in payload.items() if key not in _AUDIT_RECORD_FIELDS}
         validation_error = _boolean_validation_error(payload.get("auth_required"), "auth_required")
         if validation_error:
             previous_errors = extra.get("state_validation_errors")
@@ -242,14 +278,7 @@ class AuditRecord:
         # coerce to 0 (rendering as "host:0" downstream). Convert legitimately
         # zero-or-missing values to a stub port so the render stays informative,
         # and log a debug marker in `extra` so operators can trace the origin.
-        raw_port: Any = payload.get("port")
-        if raw_port in (None, ""):
-            resolved_port = 0
-        else:
-            try:
-                resolved_port = int(raw_port)
-            except (TypeError, ValueError):
-                resolved_port = 0
+        resolved_port = _optional_port(payload.get("port")) or 0
         if resolved_port == 0 and "port_missing_marker" not in extra:
             extra["port_missing_marker"] = f"module={module or 'unknown'} payload_missing_port"
         return cls(
@@ -271,7 +300,7 @@ class AuditRecord:
                 for item in (credentials_raw if isinstance(credentials_raw, list) else [])
                 if isinstance(item, dict)
             ),
-            capabilities=CapabilitySet(dict(capabilities_raw)) if isinstance(capabilities_raw, dict) else None,
+            capabilities=CapabilitySet.from_mapping(capabilities_raw) if isinstance(capabilities_raw, dict) else None,
             render_events=tuple(
                 RenderEvent.from_mapping(item)
                 for item in (render_events_raw if isinstance(render_events_raw, list) else [])
@@ -302,7 +331,7 @@ class AuditRecord:
             payload["capabilities"] = self.capabilities.to_dict()
         if self.render_events:
             payload["render_events"] = [event.to_dict() for event in self.render_events]
-        payload.update(self.extra)
+        payload.update((key, value) for key, value in self.extra.items() if key not in _AUDIT_RECORD_FIELDS)
         return payload
 
 
@@ -336,10 +365,20 @@ def _boolean_validation_error(value: Any, field_name: str) -> str | None:
     )
 
 
-def _optional_int(value: Any) -> int | None:
-    if value is None or value == "":
+def _exact_int(value: object) -> int | None:
+    if isinstance(value, bool):
         return None
-    return int(value)
+    if isinstance(value, (int, str)) or (isinstance(value, float) and value.is_integer()):
+        try:
+            return int(value)
+        except ValueError:
+            return None
+    return None
+
+
+def _optional_port(value: object) -> int | None:
+    port = _exact_int(value)
+    return port if port is not None and 0 <= port <= 65535 else None
 
 
 __all__ = [

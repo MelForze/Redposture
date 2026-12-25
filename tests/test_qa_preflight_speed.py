@@ -215,8 +215,8 @@ def test_port_probe_reports_errors_and_conflicts_without_mutations(
         if exit_code:
             raise subprocess.CalledProcessError(exit_code, command, stderr="daemon unavailable")
         if command[1] == "ps":
-            return subprocess.CompletedProcess(command, 0, "owned-id\n", "")
-        assert command == ["docker", "inspect", "owned-id"]
+            return subprocess.CompletedProcess(command, 0, "ffffffffffff\n", "")
+        assert command == ["docker", "inspect", "ffffffffffff"]
         output = (
             "{broken"
             if invalid_json

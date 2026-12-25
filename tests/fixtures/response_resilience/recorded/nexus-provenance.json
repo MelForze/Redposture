@@ -1,0 +1,42 @@
+[
+  {
+    "file": "nexus-0.body",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "kind": "fresh-owned-product-response",
+    "captured_utc": "2026-12-25T18:59:16.801862+00:00",
+    "image": "sonatype/nexus3:3.72.0",
+    "image_id": "sha256:c2c60fb29799b10e398615f6dcbf53f7e0a86650ee28f180585dacc3a7889a0d",
+    "architecture": "amd64",
+    "sanitization": "none; only metadata, no credentials or session keys",
+    "request": "GET /service/rest/v1/status",
+    "status": 200,
+    "headers": {
+      "Connection": "close",
+      "Date": "Fri, 25 Dec 2026 18:59:15 GMT",
+      "Server": "Nexus/3.72.0-04 (OSS)",
+      "X-Content-Type-Options": "nosniff"
+    },
+    "framing": "body dechunked by stdlib http.client; not raw HTTP chunk framing"
+  },
+  {
+    "file": "nexus-1.body",
+    "sha256": "392ab96cea8be1ce1c613ccf8bf296a734193ef2529f77cdccbb6af5c5888779",
+    "kind": "fresh-owned-product-response",
+    "captured_utc": "2026-12-25T18:59:16.802284+00:00",
+    "image": "sonatype/nexus3:3.72.0",
+    "image_id": "sha256:c2c60fb29799b10e398615f6dcbf53f7e0a86650ee28f180585dacc3a7889a0d",
+    "architecture": "amd64",
+    "sanitization": "none; only metadata, no credentials or session keys",
+    "request": "GET /service/rest/v1/repositories",
+    "status": 200,
+    "headers": {
+      "Connection": "close",
+      "Date": "Fri, 25 Dec 2026 18:59:16 GMT",
+      "Server": "Nexus/3.72.0-04 (OSS)",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Type": "application/json",
+      "Content-Length": "1270"
+    },
+    "framing": "body dechunked by stdlib http.client; not raw HTTP chunk framing"
+  }
+]

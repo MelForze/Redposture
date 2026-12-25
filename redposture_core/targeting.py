@@ -25,6 +25,60 @@ def _clean_target_token(value: str) -> str:
     return value[start:].rstrip()
 
 
+def _looks_like_target_file(candidate: str) -> bool:
+    lowered = candidate.lower()
+    if candidate.startswith((".", "/", "~")) or "\\" in candidate or "/" in candidate:
+        return True
+    return lowered.endswith((".txt", ".list", ".hosts", ".csv"))
+
+
+def paths_refer_to_same_file(first: str, second: str) -> bool:
+    first_path = os.path.normcase(os.path.realpath(os.path.abspath(os.path.expanduser(first))))
+    second_path = os.path.normcase(os.path.realpath(os.path.abspath(os.path.expanduser(second))))
+    if first_path == second_path:
+        return True
+    try:
+        return os.path.samefile(first_path, second_path)
+    except OSError:
+        return False
+
+
+def collect_target_input_files(targets: str | None) -> tuple[str, ...]:
+    """Return existing target-list files referenced directly or recursively.
+
+    Paths are expanded and resolved so callers can guard output destinations
+    against relative paths, symlink aliases, and ``~/...`` inputs. The walk
+    follows the same comma, comment, and nested-file rules as target parsing.
+    """
+    if not targets:
+        return ()
+    files: list[str] = []
+    processed: set[str] = set()
+
+    def consume(raw_token: str) -> None:
+        item = _clean_target_token(str(raw_token or ""))
+        if not item:
+            return
+        expanded_path = os.path.expanduser(item)
+        if not _looks_like_target_file(item) or not os.path.isfile(expanded_path):
+            return
+        real = os.path.realpath(expanded_path)
+        if real in processed:
+            return
+        processed.add(real)
+        files.append(real)
+        with open(real, encoding="utf-8") as stream:
+            for raw_line in stream:
+                clean = raw_line.split("#", 1)[0].strip()
+                if clean:
+                    for part in clean.split(","):
+                        consume(part)
+
+    for token in targets.split(","):
+        consume(token)
+    return tuple(files)
+
+
 def normalize_scan_host(value: str) -> str | None:
     raw = _clean_target_token(value or "")
     if not raw:
@@ -880,18 +934,9 @@ def _consume_target_tokens(
         if not item:
             return
 
-        # B6 fix: only treat a token as a file-of-targets when it clearly looks
-        # like a path (contains `/`, `\`, starts with `.`, or ends with a
-        # common list extension). Previously `-t localhost` silently read a
-        # local file named `./localhost` instead of scanning that hostname.
-        def _looks_like_target_file(candidate: str) -> bool:
-            lowered = candidate.lower()
-            if candidate.startswith((".", "/", "~")) or "\\" in candidate or "/" in candidate:
-                return True
-            return lowered.endswith((".txt", ".list", ".hosts", ".csv"))
-
-        if _looks_like_target_file(item) and os.path.isfile(item):
-            real = os.path.realpath(item)
+        expanded_path = os.path.expanduser(item)
+        if _looks_like_target_file(item) and os.path.isfile(expanded_path):
+            real = os.path.realpath(expanded_path)
             if real in processed_files:
                 return
             processed_files.add(real)

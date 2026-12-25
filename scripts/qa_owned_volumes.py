@@ -96,20 +96,53 @@ class VolumeLedger:
 
     def cleanup(self) -> None:
         existing = set(self.run("volume", "ls", "-q").split())
-        errors = []
-        for name, proof in self.state.get("volumes", {}).items():
-            if name in self.state["baseline"] or name not in existing:
-                continue
-            actual = json.loads(self.run("volume", "inspect", name))[0]
-            if any(actual.get(key) != proof.get(key) for key in ("CreatedAt", "Driver", "Mountpoint", "Labels")):
-                errors.append(f"{name}: volume identity changed")
-                continue
-            if self.run("ps", "-aq", "--filter", "volume=" + name).strip():
-                errors.append(f"{name}: volume still in use")
-                continue
-            self.run("volume", "rm", name)  # No --force; Docker also checks use atomically.
+        errors: list[str] = []
         self.state["cleanup_errors"] = errors
-        self._save()
+        outcomes = self.state.setdefault("cleanup", {})
+        identity_fields = ("Name", "CreatedAt", "Driver", "Mountpoint", "Labels")
+        for name, proof in self.state.get("volumes", {}).items():
+            if name in self.state["baseline"]:
+                outcomes[name] = {"status": "preserved", "reason": "baseline volume"}
+            elif name not in existing:
+                if outcomes.get(name, {}).get("status") != "removed":
+                    outcomes[name] = {"status": "absent"}
+            else:
+                try:
+                    if self.run("ps", "-aq", "--filter", "volume=" + name).strip():
+                        raise RuntimeError("volume still in use")
+                    # Check identity after the in-use query so a replaced name
+                    # during that query cannot authorize the subsequent remove.
+                    inspected = json.loads(self.run("volume", "inspect", name))
+                    if not isinstance(inspected, list) or len(inspected) != 1 or not isinstance(inspected[0], dict):
+                        raise RuntimeError("invalid volume identity evidence")
+                    actual = inspected[0]
+                    if not set(identity_fields) <= actual.keys() or not all(
+                        isinstance(actual[key], str) and actual[key] for key in ("Name", "CreatedAt", "Driver")
+                    ):
+                        raise RuntimeError("volume identity unavailable")
+                    if actual["Name"] != name or any(
+                        key not in proof or actual[key] != proof[key] for key in identity_fields
+                    ):
+                        raise RuntimeError("volume identity changed or baseline evidence incomplete")
+                    self.run("volume", "rm", name)  # No --force; Docker checks use atomically.
+                    outcomes[name] = {"status": "removed"}
+                except BaseException as exc:
+                    reason = str(exc) or type(exc).__name__
+                    if (
+                        isinstance(exc, subprocess.CalledProcessError)
+                        and isinstance(exc.stderr, str)
+                        and exc.stderr.strip()
+                    ):
+                        reason += f": {exc.stderr.strip()}"
+                    errors.append(f"{name}: {reason}")
+                    outcomes[name] = {"status": "error", "error": reason}
+                    if not isinstance(exc, Exception):
+                        try:
+                            self._save()
+                        except OSError as save_error:
+                            exc.add_note(f"volume cleanup journal write failed: {save_error}")
+                        raise
+            self._save()
         if errors:
             raise RuntimeError("; ".join(errors))
 

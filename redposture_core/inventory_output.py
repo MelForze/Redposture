@@ -239,7 +239,8 @@ def write_discovery(stream: TextIO, module: str, row: Mapping[str, Any], *, colo
         for chunk in iter_json_chunks(finding.get("object_path")):
             stream.write(paint(chunk, "orange"))
         stream.write("\n")
-    state = str(data.get("status", "unavailable"))
+    raw_state = data.get("status", "unavailable")
+    state = "unavailable" if raw_state is None else str(raw_state)
     state_shade = "bright_green" if state == "complete" else "orange"
     count = len(findings)
     for reason in data.get("partial_reasons", []):

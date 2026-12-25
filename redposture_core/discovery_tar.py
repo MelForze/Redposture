@@ -729,8 +729,10 @@ class StreamingTarArchive:
             mapping.put(decoded_key, value)
         spool.execute("DELETE FROM raw")
         if "GNU.sparse.size" in mapping and "GNU.sparse.map" not in mapping:
+            if len(offsets) != len(lengths):
+                raise tarfile.ReadError("unpaired GNU sparse offset and length")
             sparse = _Sparse(spool)
-            for (offset, _), (length, _) in zip(offsets, lengths, strict=False):
+            for (offset, _), (length, _) in zip(offsets, lengths, strict=True):
                 sparse.append(offset, length)
             return sparse
         return None
@@ -772,12 +774,31 @@ class StreamingTarArchive:
                         _TAR.nti(block[position : position + 12]),
                         _TAR.nti(block[position + 12 : position + 24]),
                     )
-                except ValueError:
-                    break
-                if offset and length:
+                except (ValueError, tarfile.HeaderError) as exc:
+                    raise tarfile.ReadError("invalid GNU sparse extent") from exc
+                if length:
                     sparse.append(offset, length)
             extended = bool(block[504])
         member.sparse, member.size = sparse, original_size
+
+    def _validate_sparse(self, member: TarStreamMember, stored_size: int) -> None:
+        """Reject sparse maps that cannot fit their logical and physical members."""
+        if stored_size < 0:
+            raise tarfile.ReadError("invalid sparse stored size")
+        previous_end = 0
+        data_size = 0
+        assert member.sparse is not None
+        for offset, length in member.sparse:
+            if offset < 0 or length < 0 or offset > member.size or offset + length > member.size:
+                raise tarfile.ReadError("sparse extent exceeds logical member size")
+            if length == 0:
+                continue
+            if offset < previous_end:
+                raise tarfile.ReadError("overlapping or unordered sparse extents")
+            previous_end = offset + length
+            data_size += length
+        if data_size != stored_size:
+            raise tarfile.ReadError("sparse extents do not match stored member size")
 
     def _sparse_map(self, value: _Text) -> _Sparse:
         spool = self._active_spool
@@ -890,6 +911,7 @@ class StreamingTarArchive:
                 if sparse is not None:
                     sparse.scope = -1  # Transfer extent-row ownership to this action.
         stored_size = member.size
+        physical_size = stored_size
         if stored_size < 0:
             raise tarfile.ReadError("negative TAR member size")
         if member.type == tarfile.GNUTYPE_SPARSE:
@@ -940,12 +962,16 @@ class StreamingTarArchive:
                             physical_size = 0
                         if physical_size < 0:
                             raise tarfile.ReadError("negative TAR member size")
+                        stored_size = physical_size
                         self._next_header = data_header
                         if member.isreg() or member.type not in tarfile.SUPPORTED_TYPES:
                             self._next_header += ((physical_size + _BLOCK - 1) // _BLOCK) * _BLOCK
                     spool.execute("DELETE FROM pax WHERE scope=?", (scope,))
             if kind != tarfile.XGLTYPE:
                 member.offset = int(offset)
+        if member.sparse is not None:
+            sparse_map_size = member.offset_data - data_header
+            self._validate_sparse(member, stored_size - sparse_map_size)
         spool.execute("DELETE FROM actions")
         if member.size < 0:
             raise tarfile.ReadError("negative TAR member size")

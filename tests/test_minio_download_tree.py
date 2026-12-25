@@ -282,8 +282,8 @@ def test_failed_disk_write_removes_only_its_own_partial_file(monkeypatch, tmp_pa
     real_fdopen = download_paths.os.fdopen
 
     class FailedWrite:
-        def __init__(self, descriptor, mode):
-            self.handle = real_fdopen(descriptor, mode)
+        def __init__(self, descriptor, mode, *, closefd=True):
+            self.handle = real_fdopen(descriptor, mode, closefd=closefd)
 
         def __enter__(self):
             return self

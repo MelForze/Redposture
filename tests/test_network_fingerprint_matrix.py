@@ -368,9 +368,21 @@ def _native_response(product: str, sock: socket.socket, initial: bytes) -> None:
             body = b"# Server\r\nredis_version:7.0.3\r\n"
             sock.sendall(f"${len(body)}\r\n".encode() + body + b"\r\n")
     elif product == "oracle":
-        _read_exact(sock, struct.unpack(">H", initial[:2])[0] - 4)
-        body = b"\x00\x00(DESCRIPTION=(ERR=0)(VERSION=TNSLSNR for Linux: Version 23.6.0.0.0)(SERVICE_NAME=FREEPDB1))"
-        sock.sendall(struct.pack(">HHBBH", 8 + len(body), 0, 6, 0, 0) + body)
+        request_length = struct.unpack(">H", initial[:2])[0]
+        request = initial + _read_exact(sock, request_length - len(initial))
+        if any(f"(COMMAND={command})".encode() in request for command in ("status", "services", "version")):
+            # Listener commands receive DATA; service CONNECT needs ACCEPT/REFUSE.
+            body = (
+                b"\x00\x00(DESCRIPTION=(ERR=0)(VERSION=TNSLSNR for Linux: Version 23.6.0.0.0)(SERVICE_NAME=FREEPDB1))"
+            )
+            sock.sendall(struct.pack(">HHBBH", 8 + len(body), 0, 6, 0, 0) + body)
+        else:
+            # A database service CONNECT is refused explicitly. Returning a
+            # listener banner DATA packet here leaves oracledb awaiting a valid
+            # connection response and can strand the async accuracy case.
+            reason = b"ORA-12514: listener does not currently know of service requested in connect descriptor"
+            body = struct.pack(">BBH", 1, 0, len(reason)) + reason
+            sock.sendall(struct.pack(">HHBBH", 8 + len(body), 0, 4, 0, 0) + body)
     elif product == "kafka":
         while True:
             request = _read_exact(sock, struct.unpack(">i", initial)[0])

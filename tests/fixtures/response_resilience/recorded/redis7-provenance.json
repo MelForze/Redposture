@@ -1,0 +1,15 @@
+[
+  {
+    "file": "redis7-info.resp",
+    "sha256": "c5e6ef2b14290a01ada8f5e9b00812a3124c5ac2bc78f7120e8ab5b790ecb467",
+    "kind": "fresh-owned-product-response",
+    "captured_utc": "2026-12-25T18:56:53.182873+00:00",
+    "image": "redis:7-alpine",
+    "image_id": "sha256:8da19c7399dca900c6822a1cf30f9d2285585e2c4b457ff4095b0f4500054d3f",
+    "architecture": "arm64",
+    "sanitization": "none; only metadata, no credentials or session keys",
+    "request": "INFO server",
+    "version": "7.4.12",
+    "expected_body_sha256": "6fe7b125bd7e9617c09d053ad0e4ae9981de370b6c398174df03ee7fcb4c3c2f"
+  }
+]

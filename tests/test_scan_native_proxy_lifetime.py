@@ -35,7 +35,11 @@ def test_retained_mongodb_pool_blocks_before_dns_after_hooks_restore(monkeypatch
         from pymongo.synchronous.pool import Pool
     except ImportError:
         from pymongo.pool import Pool
-    from pymongo.pool_options import PoolOptions
+    try:
+        from pymongo.pool_options import PoolOptions
+    except ImportError:
+        # PyMongo 4.7 defines PoolOptions in the legacy pool module.
+        from pymongo.pool import PoolOptions
 
     calls: list[str] = []
     with scan_proxy.scan_driver_proxy_context(("mongodb",), proxy()):

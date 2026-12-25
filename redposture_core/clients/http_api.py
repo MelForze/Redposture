@@ -88,7 +88,7 @@ class HttpResponse:
         return self.body.decode("utf-8", errors="replace")
 
     def json(self) -> Any:
-        return json.loads(self.text)
+        return json.loads(self.body)
 
     @property
     def redirected(self) -> bool:
@@ -101,14 +101,21 @@ def decode_http_content(response: HttpResponse, *, max_bytes: int) -> HttpRespon
     if response.error or response.truncated or encoding.strip().lower() != "gzip":
         return response
     limit = max(0, int(max_bytes))
+    body = bytearray()
     try:
         decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
-        body = decoder.decompress(response.body, limit + 1)
-        if len(body) <= limit:
-            body += decoder.flush(limit + 1 - len(body))
-        if len(body) > limit:
-            return replace(response, body=b"", truncated=True, error="decompressed HTTP response exceeds limit")
-        if not decoder.eof or decoder.unused_data:
+        compressed = memoryview(response.body)
+        # Bound each unused_data copy even when the response has many small members.
+        for offset in range(0, len(compressed), 4096):
+            segment: memoryview | bytes = compressed[offset : offset + 4096]
+            while segment:
+                if decoder.eof:
+                    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                body.extend(decoder.decompress(segment, limit + 1 - len(body)))
+                if len(body) > limit:
+                    return replace(response, body=b"", truncated=True, error="decompressed HTTP response exceeds limit")
+                segment = decoder.unused_data
+        if not decoder.eof:
             return replace(response, body=b"", error="invalid gzip HTTP response")
     except zlib.error:
         return replace(response, body=b"", error="invalid gzip HTTP response")
@@ -117,7 +124,7 @@ def decode_http_content(response: HttpResponse, *, max_bytes: int) -> HttpRespon
         for key, value in response.headers.items()
         if key.lower() not in {"content-encoding", "content-length"}
     }
-    return replace(response, body=body, headers=headers)
+    return replace(response, body=bytes(body), headers=headers)
 
 
 @dataclass(frozen=True)

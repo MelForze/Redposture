@@ -118,8 +118,25 @@ if [[ "$PLAN_ONLY" -eq 1 ]]; then
   exit 0
 fi
 
-# Reject a reused section before doing any work. Otherwise a long full run can
-# reach its final Docker section only to discover an old log in this directory.
+# A caller may pre-create an empty artifact directory (run_qa_handoff.sh does
+# this for its parent directory) and may append distinct sections in later
+# invocations. Reserve the directory atomically so concurrent first runs do
+# not both claim it, then use a persistent marker to distinguish that intended
+# continuation from an old directory containing another run's artifacts.
+mkdir -p "${ARTIFACT_DIR}"
+RESERVATION="${ARTIFACT_DIR}/.run_full_local_qa.active"
+if ! mkdir "${RESERVATION}" 2>/dev/null; then
+  echo "[error] QA artifact directory is already reserved: ${ARTIFACT_DIR}" >&2
+  exit 2
+fi
+release_reservation() {
+  rmdir "${RESERVATION}" 2>/dev/null || true
+}
+trap release_reservation EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Keep the existing section-specific diagnostic before the directory check.
 for section in "${SELECTED[@]}"; do
   log="${ARTIFACT_DIR}/sections/${section}.log"
   if [[ -e "$log" ]]; then
@@ -127,6 +144,31 @@ for section in "${SELECTED[@]}"; do
     exit 2
   fi
 done
+
+OWNER_MARKER="${ARTIFACT_DIR}/.run_full_local_qa.owner"
+OWNER_VALUE="redposture-full-local-qa-v1"
+if [[ -e "${OWNER_MARKER}" ]]; then
+  if [[ ! -f "${OWNER_MARKER}" ]] || [[ "$(cat "${OWNER_MARKER}")" != "${OWNER_VALUE}" ]]; then
+    echo "[error] QA artifact directory has an invalid ownership marker: ${OWNER_MARKER}" >&2
+    exit 2
+  fi
+else
+  existing_entry=""
+  shopt -s dotglob nullglob
+  for entry in "${ARTIFACT_DIR}"/*; do
+    [[ "${entry}" == "${RESERVATION}" ]] && continue
+    if [[ "${entry}" == "${ARTIFACT_DIR}/sections" && -d "${entry}" ]] && [[ -z "$(ls -A "${entry}")" ]]; then
+      continue
+    fi
+    existing_entry="${entry}"
+    break
+  done
+  if [[ -n "${existing_entry}" ]]; then
+    echo "[error] QA artifact directory is not owned by this runner: ${existing_entry}" >&2
+    exit 2
+  fi
+  printf '%s\n' "${OWNER_VALUE}" > "${OWNER_MARKER}"
+fi
 
 export REDPOSTURE_QA_PROJECT_PREFIX="${REDPOSTURE_QA_PROJECT_PREFIX:-redpostureqa$$}"
 export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-${REDPOSTURE_QA_PROJECT_PREFIX}-matrix}"
